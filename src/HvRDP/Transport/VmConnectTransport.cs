@@ -1,0 +1,207 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+
+namespace HvRDP.Transport;
+
+/// <summary>
+/// Loopback-locked (<c>127.0.0.1:2179</c>) Hyper-V VMConnect transport:
+/// verifies VMMS peer ownership, sends <c>RDP_PRECONNECTION_PDU_V2</c> in cleartext,
+/// and upgrades to SChannel TLS 1.2/1.3 while capturing the server certificate public key for CredSSP binding.
+/// </summary>
+internal sealed class VmConnectTransport : IAsyncDisposable
+{
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private Socket? _socket;
+    private NetworkStream? _networkStream;
+    private SslStream? _sslStream;
+    private byte[] _serverPublicKey = [];
+    private byte[] _serverCertificateDer = [];
+    private uint _verifiedVmmsPid;
+    private int _localPort;
+    private int _disposed;
+
+    public ReadOnlySpan<byte> ServerPublicKey => _serverPublicKey;
+    public ReadOnlySpan<byte> ServerCertificateDer => _serverCertificateDer;
+    public uint VerifiedVmmsPid => _verifiedVmmsPid;
+    public int LocalPort => _localPort;
+
+    /// <summary>
+    /// Encodes <c>RDP_PRECONNECTION_PDU_V2</c> (<c>MS-RDPBCGR §2.2.1.3.2</c>).
+    /// </summary>
+    public static byte[] BuildPreconnectionPduV2(Guid vmId, bool enhancedMode)
+    {
+        if (vmId == Guid.Empty)
+            throw new ArgumentException("VmId cannot be Guid.Empty.", nameof(vmId));
+
+        string vmGuidText = vmId.ToString("D");
+        string pcbText = enhancedMode ? string.Concat(vmGuidText, ";EnhancedMode=1") : vmGuidText;
+
+        // cchPCB includes the trailing UTF-16LE null terminator.
+        ushort cchPcb = checked((ushort)(pcbText.Length + 1));
+        uint cbSize = checked((uint)(18 + cchPcb * 2));
+
+        byte[] pdu = new byte[cbSize];
+        Span<byte> span = pdu;
+        BinaryPrimitives.WriteUInt32LittleEndian(span[0..4], cbSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(span[4..8], 0u); // flags
+        BinaryPrimitives.WriteUInt32LittleEndian(span[8..12], 2u); // version = RDP_PRECONNECTION_PDU_V2
+        BinaryPrimitives.WriteUInt32LittleEndian(span[12..16], 0u); // id
+        BinaryPrimitives.WriteUInt16LittleEndian(span[16..18], cchPcb);
+
+        int written = Encoding.Unicode.GetBytes(pcbText.AsSpan(), span[18..]);
+        BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(18 + written, 2), 0);
+        return pdu;
+    }
+
+    public async Task ConnectAndUpgradeTlsAsync(Guid vmId, bool enhancedMode, IHvRdpPacketTap? packetTap, CancellationToken cancellationToken)
+    {
+        _verifiedVmmsPid = VmmsPeerVerifier.VerifyVmmsServiceAndListener();
+
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+        {
+            NoDelay = true,
+        };
+
+        try
+        {
+            await socket.ConnectAsync(IPAddress.Loopback, HvRdpLimits.VmConnectPort, cancellationToken).ConfigureAwait(false);
+            if (socket.LocalEndPoint is not IPEndPoint localEp || !IPAddress.Loopback.Equals(localEp.Address))
+            {
+                throw new HvRdpProtocolException(
+                    HvRdpErrorCode.VmmsVerificationFailed,
+                    "Connected socket local endpoint is not IPv4 loopback 127.0.0.1.");
+            }
+
+            _localPort = localEp.Port;
+            VmmsPeerVerifier.VerifyEstablishedLoopbackPeer(_localPort, _verifiedVmmsPid);
+
+            byte[] pcbPdu = BuildPreconnectionPduV2(vmId, enhancedMode);
+            packetTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "PCB_V2", pcbPdu);
+
+            var netStream = new NetworkStream(socket, ownsSocket: false);
+            await netStream.WriteAsync(pcbPdu, cancellationToken).ConfigureAwait(false);
+            await netStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+            var sslStream = new SslStream(netStream, leaveInnerStreamOpen: false);
+            var sslOptions = new SslClientAuthenticationOptions
+            {
+                TargetHost = HvRdpLimits.LoopbackHost,
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                RemoteCertificateValidationCallback = ValidateVmmsServerCertificate,
+            };
+
+            try
+            {
+                await sslStream.AuthenticateAsClientAsync(sslOptions, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HvRdpProtocolException)
+            {
+                throw;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                throw new HvRdpProtocolException(
+                    HvRdpErrorCode.TlsHandshakeFailed,
+                    $"VMMS outer TLS handshake failed: {ex.Message}",
+                    ex);
+            }
+
+            if (_serverPublicKey.Length == 0)
+            {
+                throw new HvRdpProtocolException(
+                    HvRdpErrorCode.TlsHandshakeFailed,
+                    "VMMS outer TLS handshake completed without capturing server SubjectPublicKey.");
+            }
+
+            _socket = socket;
+            _networkStream = netStream;
+            _sslStream = sslStream;
+        }
+        catch
+        {
+            try { socket.Dispose(); } catch { }
+            throw;
+        }
+    }
+
+    private bool ValidateVmmsServerCertificate(
+        object sender,
+        X509Certificate? certificate,
+        X509Chain? chain,
+        SslPolicyErrors sslPolicyErrors)
+    {
+        _ = sender;
+        _ = chain;
+        _ = sslPolicyErrors;
+
+        if (certificate is null)
+            return false;
+
+        // Re-verify that the local loopback socket is still owned by %SystemRoot%\System32\vmms.exe.
+        VmmsPeerVerifier.VerifyEstablishedLoopbackPeer(_localPort, _verifiedVmmsPid);
+
+        // [MS-CSSP] §3.1.5: SubjectPublicKey is the raw BIT STRING payload of SubjectPublicKeyInfo.
+        byte[] pubKey = certificate.GetPublicKey();
+        if (pubKey.Length == 0)
+            return false;
+
+        _serverPublicKey = pubKey;
+        _serverCertificateDer = certificate.Export(X509ContentType.Cert);
+        return true;
+    }
+
+    public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        var ssl = _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
+        return ssl.ReadAsync(buffer, cancellationToken);
+    }
+
+    public async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+    {
+        var ssl = _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await ssl.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            await ssl.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public void Abort()
+    {
+        try { _socket?.Shutdown(SocketShutdown.Both); } catch { }
+        try { _socket?.Close(); } catch { }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        Abort();
+        if (_sslStream is not null)
+        {
+            try { await _sslStream.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
+        if (_networkStream is not null)
+        {
+            try { await _networkStream.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
+        try { _socket?.Dispose(); } catch { }
+        _writeLock.Dispose();
+    }
+}

@@ -297,6 +297,98 @@ internal sealed unsafe class FrameCompositor : IDisposable
     }
 
     /// <summary>
+    /// Writes a BGRA32 sub-rectangle (<paramref name="subRectPixels"/> starting at row 0, col 0 of the sub-rectangle)
+    /// into <paramref name="destRect"/> of a <paramref name="desktopWidth"/>x<paramref name="desktopHeight"/> desktop.
+    /// If the compositor does not yet have a base frame at this desktop resolution, clears the pending buffer to opaque black first.
+    /// </summary>
+    public bool SubmitSubRectBgra32(
+        int desktopWidth,
+        int desktopHeight,
+        HvRdpRect destRect,
+        ReadOnlySpan<byte> subRectPixels,
+        int subRectStride,
+        int subRectSourceHeight,
+        bool bottomUp)
+    {
+        if (!CheckedRect.TryValidateSurface(desktopWidth, desktopHeight, HvRdpLimits.MaxFrameBufferBytes, out int deskStride, out int deskBytes))
+            return false;
+        if (!CheckedRect.TryClamp(destRect.Left, destRect.Top, destRect.Right, destRect.Bottom, desktopWidth, desktopHeight, out HvRdpRect clamped))
+            return false;
+
+        int copyW = clamped.Width;
+        int copyH = clamped.Height;
+        int offsetX = clamped.Left - destRect.Left;
+        int offsetY = clamped.Top - destRect.Top;
+
+        if (subRectStride < (offsetX + copyW) * 4 || subRectSourceHeight < offsetY + copyH)
+            return false;
+        if ((long)subRectStride * (subRectSourceHeight - 1) + (offsetX + copyW) * 4 > subRectPixels.Length)
+            return false;
+
+        if (!TryBeginReservation(desktopWidth, desktopHeight, out bool needsFull))
+            return false;
+
+        try
+        {
+            if (_pending is null)
+                return false;
+
+            if (needsFull)
+            {
+                var fullRect = new HvRdpRect(0, 0, desktopWidth, desktopHeight);
+                _pending.UnderlayWidth = 0;
+                _pending.UnderlayHeight = 0;
+                _pending.ValidPixelSeq = 0;
+                _pending.ValidWidth = 0;
+                _pending.ValidHeight = 0;
+                new Span<byte>(_pending.Pixels, deskBytes).Clear();
+                FillOpaqueAlphaRect(_pending.Pixels, deskStride, fullRect);
+                _pendingFull = true;
+                _pendingWidth = desktopWidth;
+                _pendingHeight = desktopHeight;
+                _pendingBounds = fullRect;
+                _pendingRects.Clear();
+                _pendingReady = true;
+            }
+            else if (!_pendingReady || _pendingWidth != desktopWidth || _pendingHeight != desktopHeight)
+            {
+                _pendingFull = false;
+                _pendingWidth = desktopWidth;
+                _pendingHeight = desktopHeight;
+                _pendingRects.Clear();
+                _pendingBounds = default;
+            }
+
+            fixed (byte* srcBase = subRectPixels)
+            {
+                int rowBytes = copyW * 4;
+                for (int r = 0; r < copyH; r++)
+                {
+                    int srcY = bottomUp ? (subRectSourceHeight - 1 - (offsetY + r)) : (offsetY + r);
+                    byte* srcRow = srcBase + (long)srcY * subRectStride + (long)offsetX * 4;
+                    byte* dstRow = _pending.Pixels + (long)(clamped.Top + r) * deskStride + (long)clamped.Left * 4;
+                    Buffer.MemoryCopy(srcRow, dstRow, rowBytes, rowBytes);
+                }
+            }
+
+            FillOpaqueAlphaRect(_pending.Pixels, deskStride, clamped);
+
+            if (!_pendingFull)
+            {
+                AppendCoalescedRect(_pendingRects, clamped);
+                _pendingBounds = _pendingReady ? _pendingBounds.UnionBounds(clamped) : clamped;
+            }
+
+            _pendingReady = true;
+            return true;
+        }
+        finally
+        {
+            CommitReservation();
+        }
+    }
+
+    /// <summary>
     /// Produces the next immutable <see cref="HvRdpFrame"/> with one active caller lease, or null if no frame/cursor update is ready.
     /// </summary>
     public HvRdpFrame? ProduceNextFrame()
