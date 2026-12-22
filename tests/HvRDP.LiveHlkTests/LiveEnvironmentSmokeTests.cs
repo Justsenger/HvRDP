@@ -241,6 +241,121 @@ public sealed class LiveEnvironmentSmokeTests
         Assert.AreEqual(baselineBytes, FrameLeasePool.TotalAllocatedUnmanagedBytes, "Unmanaged frame pool byte count leaked!");
     }
 
+    [TestMethod]
+    public async Task LiveVm_EnhancedSessionQualityMode_SoftwareCodecsClearCodecAndProgressiveZeroCopyGpu()
+    {
+        string? rawVmId = Environment.GetEnvironmentVariable("HVRDP_LIVE_VM_ID");
+        if (string.IsNullOrWhiteSpace(rawVmId) || !Guid.TryParse(rawVmId, out Guid vmId))
+            return;
+
+        long baselineAllocs = FrameLeasePool.ActiveUnmanagedAllocations;
+        long baselineBytes = FrameLeasePool.TotalAllocatedUnmanagedBytes;
+
+        var tap = new DiagnosticPacketTap();
+        var connectedTcs = new TaskCompletionSource<HvRdpConnectedInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gpuFrameTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnectedTcs = new TaskCompletionSource<HvRdpDisconnectInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Quality mode sets RDPGFX_CAPS_FLAG_AVC_DISABLED, forcing Windows RDS to transmit
+        // lossless/high-sharpness ClearCodec + RFX Progressive over VMBus rdpgfx!
+        var session = new HvRdpSession(new HvRdpSessionOptions
+        {
+            VmId = vmId,
+            EnhancedMode = true,
+            Width = 1024,
+            Height = 768,
+            Quality = HvRdpQualityMode.Quality,
+            ConnectTimeout = TimeSpan.FromSeconds(20),
+            PacketTap = tap,
+        });
+
+        session.Connected += info => connectedTcs.TrySetResult(info);
+        session.Disconnected += info => disconnectedTcs.TrySetResult(info);
+
+        int gpuSignals = 0;
+        using IDisposable gpuSub = session.SubscribeGpuFrames(
+            () => gpuFrameTcs.TrySetResult(Interlocked.Increment(ref gpuSignals)),
+            out IHvRdpGpuFrameReader gpuReader);
+
+        try
+        {
+            session.Start();
+
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            Task firstConnectOrDisc = await Task.WhenAny(connectedTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+            if (firstConnectOrDisc == disconnectedTcs.Task)
+            {
+                HvRdpDisconnectInfo earlyDisc = await disconnectedTcs.Task;
+                Assert.Fail($"Quality session disconnected before Connected: {earlyDisc} | Trace={tap.DumpSummary()}");
+            }
+
+            _ = await connectedTcs.Task;
+            Task gpuOrDisc = await Task.WhenAny(gpuFrameTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+            if (gpuOrDisc == disconnectedTcs.Task)
+            {
+                HvRdpDisconnectInfo midDisc = await disconnectedTcs.Task;
+                Assert.Fail($"Quality session disconnected before first GPU frame: {midDisc} | Trace={tap.DumpSummary()}");
+            }
+
+            long nonBlackGpuPixels = 0;
+            int gpuWidth = 0;
+            int gpuHeight = 0;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                using (HvRdpGpuFrame? gf = gpuReader.TakeLatest())
+                {
+                    if (gf is not null)
+                    {
+                        gpuWidth = gf.Width;
+                        gpuHeight = gf.Height;
+                        nonBlackGpuPixels = ReadSharedGpuFrameNonBlackCount(gf);
+                        if (nonBlackGpuPixels > 64)
+                            break;
+                    }
+                }
+
+                _ = session.Input.SendPointer(320, 320);
+                await Task.Delay(80, timeoutCts.Token);
+            }
+
+            uint mask = session.ObservedGfxCodecMask;
+            const uint softwareMask =
+                RdpgfxObservedCodecBits.Uncompressed |
+                RdpgfxObservedCodecBits.ClearCodec |
+                RdpgfxObservedCodecBits.Progressive |
+                RdpgfxObservedCodecBits.Planar |
+                RdpgfxObservedCodecBits.CaVideo;
+            const uint avcHevcMask =
+                RdpgfxObservedCodecBits.Avc420 |
+                RdpgfxObservedCodecBits.Avc444 |
+                RdpgfxObservedCodecBits.Hevc420;
+
+            Assert.IsGreaterThan(0u, session.NegotiatedGfxVersion);
+            Assert.AreNotEqual(0u, mask & softwareMask, $"Expected software rdpgfx codecs in Quality mode, got mask=0x{mask:X2}.");
+            Assert.AreEqual(0u, mask & avcHevcMask, $"Expected zero AVC/HEVC frames when AVC_DISABLED is negotiated in Quality mode, got mask=0x{mask:X2}.");
+            Assert.IsGreaterThan(64L, nonBlackGpuPixels, $"Expected non-black GPU pixels from M3 software codecs (ver=0x{session.NegotiatedGfxVersion:X8}, mask=0x{mask:X2}).");
+
+            using (HvRdpFrame? snap = session.CaptureFrame())
+            {
+                Assert.IsNotNull(snap);
+                Assert.AreEqual(gpuWidth, snap.Width);
+                Assert.AreEqual(gpuHeight, snap.Height);
+                Assert.IsGreaterThan(64L, CountNonBlackPixels(snap.Pixels));
+            }
+        }
+        finally
+        {
+            await session.DisposeAsync();
+        }
+
+        HvRdpDisconnectInfo disc = await disconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(disc.CancelledByCaller || disc.ErrorCode == HvRdpErrorCode.None, $"Unexpected disconnect: {disc}");
+
+        Assert.AreEqual(baselineAllocs, FrameLeasePool.ActiveUnmanagedAllocations, "Unmanaged frame pool allocation count leaked!");
+        Assert.AreEqual(baselineBytes, FrameLeasePool.TotalAllocatedUnmanagedBytes, "Unmanaged frame pool byte count leaked!");
+    }
+
     private static unsafe long ReadSharedGpuFrameNonBlackCount(HvRdpGpuFrame gf)
     {
         Span<uint> levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
