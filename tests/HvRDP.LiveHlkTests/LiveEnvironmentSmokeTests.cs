@@ -56,7 +56,7 @@ public sealed class LiveEnvironmentSmokeTests
             int n = Interlocked.Increment(ref totalFrames);
             firstAnyFrameTcs.TrySetResult(n);
             long nonBlack = CountNonBlackPixels(frame.Pixels);
-            if (nonBlack > 64)
+            if (nonBlack > 256)
                 nonBlackFrameTcs.TrySetResult((frame.Width, frame.Height, nonBlack));
         };
 
@@ -145,97 +145,120 @@ public sealed class LiveEnvironmentSmokeTests
         long baselineAllocs = FrameLeasePool.ActiveUnmanagedAllocations;
         long baselineBytes = FrameLeasePool.TotalAllocatedUnmanagedBytes;
 
-        var tap = new DiagnosticPacketTap();
-        var connectedTcs = new TaskCompletionSource<HvRdpConnectedInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var gpuFrameTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var disconnectedTcs = new TaskCompletionSource<HvRdpDisconnectInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        var session = new HvRdpSession(new HvRdpSessionOptions
+        for (int attempt = 0; ; attempt++)
         {
-            VmId = vmId,
-            EnhancedMode = true,
-            Width = 1024,
-            Height = 768,
-            Quality = HvRdpQualityMode.FrameRate,
-            ConnectTimeout = TimeSpan.FromSeconds(20),
-            PacketTap = tap,
-        });
+            var tap = new DiagnosticPacketTap();
+            var connectedTcs = new TaskCompletionSource<HvRdpConnectedInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var gpuFrameTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var disconnectedTcs = new TaskCompletionSource<HvRdpDisconnectInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        session.Connected += info => connectedTcs.TrySetResult(info);
-        session.Disconnected += info => disconnectedTcs.TrySetResult(info);
-
-        int gpuSignals = 0;
-        using IDisposable gpuSub = session.SubscribeGpuFrames(
-            () => gpuFrameTcs.TrySetResult(Interlocked.Increment(ref gpuSignals)),
-            out IHvRdpGpuFrameReader gpuReader);
-
-        try
-        {
-            session.Start();
-
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-            Task firstConnectOrDisc = await Task.WhenAny(connectedTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
-            if (firstConnectOrDisc == disconnectedTcs.Task)
+            var session = new HvRdpSession(new HvRdpSessionOptions
             {
-                HvRdpDisconnectInfo earlyDisc = await disconnectedTcs.Task;
-                Assert.Fail($"Enhanced session disconnected before Connected: {earlyDisc} | Trace={tap.DumpSummary()}");
-            }
+                VmId = vmId,
+                EnhancedMode = true,
+                Width = 1024,
+                Height = 768,
+                Quality = HvRdpQualityMode.FrameRate,
+                ConnectTimeout = TimeSpan.FromSeconds(20),
+                PacketTap = tap,
+            });
 
-            HvRdpConnectedInfo connected = await connectedTcs.Task;
-            Assert.IsTrue(connected.EnhancedMode);
+            session.Connected += info => connectedTcs.TrySetResult(info);
+            session.Disconnected += info => disconnectedTcs.TrySetResult(info);
 
-            Task gpuOrDisc = await Task.WhenAny(gpuFrameTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
-            if (gpuOrDisc == disconnectedTcs.Task)
+            int gpuSignals = 0;
+            using IDisposable gpuSub = session.SubscribeGpuFrames(
+                () => gpuFrameTcs.TrySetResult(Interlocked.Increment(ref gpuSignals)),
+                out IHvRdpGpuFrameReader gpuReader);
+
+            try
             {
-                HvRdpDisconnectInfo midDisc = await disconnectedTcs.Task;
-                Assert.Fail($"Enhanced session disconnected before first GPU frame: {midDisc} | Trace={tap.DumpSummary()}");
-            }
+                session.Start();
 
-            // Wait up to 4s for a non-black GPU frame (nudging pointer if display was asleep)
-            long nonBlackGpuPixels = 0;
-            int gpuWidth = 0;
-            int gpuHeight = 0;
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (sw.Elapsed < TimeSpan.FromSeconds(5))
-            {
-                using (HvRdpGpuFrame? gf = gpuReader.TakeLatest())
+                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+                Task firstConnectOrDisc = await Task.WhenAny(connectedTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+                if (firstConnectOrDisc == disconnectedTcs.Task)
                 {
-                    if (gf is not null)
+                    HvRdpDisconnectInfo earlyDisc = await disconnectedTcs.Task;
+                    if (attempt < 2 && IsTransientGuestRdpIddTeardown(earlyDisc))
                     {
-                        gpuWidth = gf.Width;
-                        gpuHeight = gf.Height;
-                        nonBlackGpuPixels = ReadSharedGpuFrameNonBlackCount(gf);
-                        if (nonBlackGpuPixels > 64)
-                            break;
+                        await session.DisposeAsync();
+                        await Task.Delay(600);
+                        continue;
                     }
+                    Assert.Fail($"Enhanced session disconnected before Connected: {earlyDisc} | Trace={tap.DumpSummary()}");
                 }
 
-                _ = session.Input.SendPointer(300, 300);
-                await Task.Delay(80, timeoutCts.Token);
+                HvRdpConnectedInfo connected = await connectedTcs.Task;
+                Assert.IsTrue(connected.EnhancedMode);
+
+                Task gpuOrDisc = await Task.WhenAny(gpuFrameTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+                if (gpuOrDisc == disconnectedTcs.Task)
+                {
+                    HvRdpDisconnectInfo midDisc = await disconnectedTcs.Task;
+                    if (attempt < 2 && IsTransientGuestRdpIddTeardown(midDisc))
+                    {
+                        await session.DisposeAsync();
+                        await Task.Delay(600);
+                        continue;
+                    }
+                    Assert.Fail($"Enhanced session disconnected before first GPU frame: {midDisc} | Trace={tap.DumpSummary()}");
+                }
+
+                // Wait up to 5s for a painted desktop GPU frame (beyond pre-LogonUI blinking caret)
+                long nonBlackGpuPixels = 0;
+                int gpuWidth = 0;
+                int gpuHeight = 0;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (sw.Elapsed < TimeSpan.FromSeconds(5) && !disconnectedTcs.Task.IsCompleted)
+                {
+                    using (HvRdpGpuFrame? gf = gpuReader.TakeLatest())
+                    {
+                        if (gf is not null)
+                        {
+                            gpuWidth = gf.Width;
+                            gpuHeight = gf.Height;
+                            nonBlackGpuPixels = ReadSharedGpuFrameNonBlackCount(gf);
+                            if (nonBlackGpuPixels > 4096)
+                                break;
+                        }
+                    }
+
+                    _ = session.Input.SendPointer(300, 300);
+                    await Task.Delay(80, timeoutCts.Token);
+                }
+
+                if (disconnectedTcs.Task.IsCompleted && attempt < 2 && IsTransientGuestRdpIddTeardown(await disconnectedTcs.Task))
+                {
+                    await session.DisposeAsync();
+                    await Task.Delay(600);
+                    continue;
+                }
+
+                Assert.IsGreaterThan(0u, session.NegotiatedGfxVersion, $"Expected negotiated rdpgfx version > 0. Trace={tap.DumpSummary()}");
+                Assert.IsGreaterThan(0u, session.ObservedGfxCodecMask, $"Expected hardware/software rdpgfx codec mask > 0. Trace={tap.DumpSummary()}");
+                Assert.IsGreaterThan(0, gpuWidth);
+                Assert.IsGreaterThan(0, gpuHeight);
+                Assert.IsGreaterThan(4096L, nonBlackGpuPixels, $"Expected painted zero-copy GPU texture pixels (ver=0x{session.NegotiatedGfxVersion:X8}, mask=0x{session.ObservedGfxCodecMask:X2}).");
+
+                // Verify on-demand CaptureFrame() works seamlessly during active zero-copy GPU delivery
+                using (HvRdpFrame? snap = session.CaptureFrame())
+                {
+                    Assert.IsNotNull(snap);
+                    Assert.AreEqual(gpuWidth, snap.Width);
+                    Assert.AreEqual(gpuHeight, snap.Height);
+                    Assert.IsGreaterThan(4096L, CountNonBlackPixels(snap.Pixels), $"CaptureFrame nonBlack={CountNonBlackPixels(snap.Pixels)} vs gpuNonBlack={nonBlackGpuPixels}, snapSeq={snap.Sequence}, ver=0x{session.NegotiatedGfxVersion:X8}, mask=0x{session.ObservedGfxCodecMask:X2}");
+                }
             }
-
-            Assert.IsGreaterThan(0u, session.NegotiatedGfxVersion, $"Expected negotiated rdpgfx version > 0. Trace={tap.DumpSummary()}");
-            Assert.IsGreaterThan(0u, session.ObservedGfxCodecMask, $"Expected hardware/software rdpgfx codec mask > 0. Trace={tap.DumpSummary()}");
-            Assert.IsGreaterThan(0, gpuWidth);
-            Assert.IsGreaterThan(0, gpuHeight);
-            Assert.IsGreaterThan(64L, nonBlackGpuPixels, $"Expected non-black zero-copy GPU texture pixels (ver=0x{session.NegotiatedGfxVersion:X8}, mask=0x{session.ObservedGfxCodecMask:X2}).");
-
-            // Verify on-demand CaptureFrame() works seamlessly during active zero-copy GPU delivery
-            using (HvRdpFrame? snap = session.CaptureFrame())
+            finally
             {
-                Assert.IsNotNull(snap);
-                Assert.AreEqual(gpuWidth, snap.Width);
-                Assert.AreEqual(gpuHeight, snap.Height);
-                Assert.IsGreaterThan(64L, CountNonBlackPixels(snap.Pixels));
+                await session.DisposeAsync();
             }
-        }
-        finally
-        {
-            await session.DisposeAsync();
-        }
 
-        HvRdpDisconnectInfo disc = await disconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.IsTrue(disc.CancelledByCaller || disc.ErrorCode == HvRdpErrorCode.None, $"Unexpected disconnect: {disc}");
+            HvRdpDisconnectInfo disc = await disconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsTrue(disc.CancelledByCaller || disc.ErrorCode == HvRdpErrorCode.None, $"Unexpected disconnect: {disc}");
+            break;
+        }
 
         Assert.AreEqual(baselineAllocs, FrameLeasePool.ActiveUnmanagedAllocations, "Unmanaged frame pool allocation count leaked!");
         Assert.AreEqual(baselineBytes, FrameLeasePool.TotalAllocatedUnmanagedBytes, "Unmanaged frame pool byte count leaked!");
@@ -251,106 +274,129 @@ public sealed class LiveEnvironmentSmokeTests
         long baselineAllocs = FrameLeasePool.ActiveUnmanagedAllocations;
         long baselineBytes = FrameLeasePool.TotalAllocatedUnmanagedBytes;
 
-        var tap = new DiagnosticPacketTap();
-        var connectedTcs = new TaskCompletionSource<HvRdpConnectedInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var gpuFrameTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var disconnectedTcs = new TaskCompletionSource<HvRdpDisconnectInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        // Quality mode sets RDPGFX_CAPS_FLAG_AVC_DISABLED, forcing Windows RDS to transmit
-        // lossless/high-sharpness ClearCodec + RFX Progressive over VMBus rdpgfx!
-        var session = new HvRdpSession(new HvRdpSessionOptions
+        for (int attempt = 0; ; attempt++)
         {
-            VmId = vmId,
-            EnhancedMode = true,
-            Width = 1024,
-            Height = 768,
-            Quality = HvRdpQualityMode.Quality,
-            ConnectTimeout = TimeSpan.FromSeconds(20),
-            PacketTap = tap,
-        });
+            var tap = new DiagnosticPacketTap();
+            var connectedTcs = new TaskCompletionSource<HvRdpConnectedInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var gpuFrameTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var disconnectedTcs = new TaskCompletionSource<HvRdpDisconnectInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        session.Connected += info => connectedTcs.TrySetResult(info);
-        session.Disconnected += info => disconnectedTcs.TrySetResult(info);
-
-        int gpuSignals = 0;
-        using IDisposable gpuSub = session.SubscribeGpuFrames(
-            () => gpuFrameTcs.TrySetResult(Interlocked.Increment(ref gpuSignals)),
-            out IHvRdpGpuFrameReader gpuReader);
-
-        try
-        {
-            session.Start();
-
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-            Task firstConnectOrDisc = await Task.WhenAny(connectedTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
-            if (firstConnectOrDisc == disconnectedTcs.Task)
+            // Quality mode sets RDPGFX_CAPS_FLAG_AVC_DISABLED, forcing Windows RDS to transmit
+            // lossless/high-sharpness ClearCodec + RFX Progressive over VMBus rdpgfx!
+            var session = new HvRdpSession(new HvRdpSessionOptions
             {
-                HvRdpDisconnectInfo earlyDisc = await disconnectedTcs.Task;
-                Assert.Fail($"Quality session disconnected before Connected: {earlyDisc} | Trace={tap.DumpSummary()}");
-            }
+                VmId = vmId,
+                EnhancedMode = true,
+                Width = 1024,
+                Height = 768,
+                Quality = HvRdpQualityMode.Quality,
+                ConnectTimeout = TimeSpan.FromSeconds(20),
+                PacketTap = tap,
+            });
 
-            _ = await connectedTcs.Task;
-            Task gpuOrDisc = await Task.WhenAny(gpuFrameTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
-            if (gpuOrDisc == disconnectedTcs.Task)
-            {
-                HvRdpDisconnectInfo midDisc = await disconnectedTcs.Task;
-                Assert.Fail($"Quality session disconnected before first GPU frame: {midDisc} | Trace={tap.DumpSummary()}");
-            }
+            session.Connected += info => connectedTcs.TrySetResult(info);
+            session.Disconnected += info => disconnectedTcs.TrySetResult(info);
 
-            long nonBlackGpuPixels = 0;
-            int gpuWidth = 0;
-            int gpuHeight = 0;
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (sw.Elapsed < TimeSpan.FromSeconds(5))
+            int gpuSignals = 0;
+            using IDisposable gpuSub = session.SubscribeGpuFrames(
+                () => gpuFrameTcs.TrySetResult(Interlocked.Increment(ref gpuSignals)),
+                out IHvRdpGpuFrameReader gpuReader);
+
+            try
             {
-                using (HvRdpGpuFrame? gf = gpuReader.TakeLatest())
+                session.Start();
+
+                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+                Task firstConnectOrDisc = await Task.WhenAny(connectedTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+                if (firstConnectOrDisc == disconnectedTcs.Task)
                 {
-                    if (gf is not null)
+                    HvRdpDisconnectInfo earlyDisc = await disconnectedTcs.Task;
+                    if (attempt < 2 && IsTransientGuestRdpIddTeardown(earlyDisc))
                     {
-                        gpuWidth = gf.Width;
-                        gpuHeight = gf.Height;
-                        nonBlackGpuPixels = ReadSharedGpuFrameNonBlackCount(gf);
-                        if (nonBlackGpuPixels > 64)
-                            break;
+                        await session.DisposeAsync();
+                        await Task.Delay(600);
+                        continue;
                     }
+                    Assert.Fail($"Quality session disconnected before Connected: {earlyDisc} | Trace={tap.DumpSummary()}");
                 }
 
-                _ = session.Input.SendPointer(320, 320);
-                await Task.Delay(80, timeoutCts.Token);
+                _ = await connectedTcs.Task;
+                Task gpuOrDisc = await Task.WhenAny(gpuFrameTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+                if (gpuOrDisc == disconnectedTcs.Task)
+                {
+                    HvRdpDisconnectInfo midDisc = await disconnectedTcs.Task;
+                    if (attempt < 2 && IsTransientGuestRdpIddTeardown(midDisc))
+                    {
+                        await session.DisposeAsync();
+                        await Task.Delay(600);
+                        continue;
+                    }
+                    Assert.Fail($"Quality session disconnected before first GPU frame: {midDisc} | Trace={tap.DumpSummary()}");
+                }
+
+                long nonBlackGpuPixels = 0;
+                int gpuWidth = 0;
+                int gpuHeight = 0;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (sw.Elapsed < TimeSpan.FromSeconds(5) && !disconnectedTcs.Task.IsCompleted)
+                {
+                    using (HvRdpGpuFrame? gf = gpuReader.TakeLatest())
+                    {
+                        if (gf is not null)
+                        {
+                            gpuWidth = gf.Width;
+                            gpuHeight = gf.Height;
+                            nonBlackGpuPixels = ReadSharedGpuFrameNonBlackCount(gf);
+                            if (nonBlackGpuPixels > 4096)
+                                break;
+                        }
+                    }
+
+                    _ = session.Input.SendPointer(320, 320);
+                    await Task.Delay(80, timeoutCts.Token);
+                }
+
+                if (disconnectedTcs.Task.IsCompleted && attempt < 2 && IsTransientGuestRdpIddTeardown(await disconnectedTcs.Task))
+                {
+                    await session.DisposeAsync();
+                    await Task.Delay(600);
+                    continue;
+                }
+
+                uint mask = session.ObservedGfxCodecMask;
+                const uint softwareMask =
+                    RdpgfxObservedCodecBits.Uncompressed |
+                    RdpgfxObservedCodecBits.ClearCodec |
+                    RdpgfxObservedCodecBits.Progressive |
+                    RdpgfxObservedCodecBits.Planar |
+                    RdpgfxObservedCodecBits.CaVideo;
+                const uint avcHevcMask =
+                    RdpgfxObservedCodecBits.Avc420 |
+                    RdpgfxObservedCodecBits.Avc444 |
+                    RdpgfxObservedCodecBits.Hevc420;
+
+                Assert.IsGreaterThan(0u, session.NegotiatedGfxVersion);
+                Assert.AreNotEqual(0u, mask & softwareMask, $"Expected software rdpgfx codecs in Quality mode, got mask=0x{mask:X2}.");
+                Assert.AreEqual(0u, mask & avcHevcMask, $"Expected zero AVC/HEVC frames when AVC_DISABLED is negotiated in Quality mode, got mask=0x{mask:X2}.");
+                Assert.IsGreaterThan(4096L, nonBlackGpuPixels, $"Expected painted GPU pixels from M3 software codecs (ver=0x{session.NegotiatedGfxVersion:X8}, mask=0x{mask:X2}).");
+
+                using (HvRdpFrame? snap = session.CaptureFrame())
+                {
+                    Assert.IsNotNull(snap);
+                    Assert.AreEqual(gpuWidth, snap.Width);
+                    Assert.AreEqual(gpuHeight, snap.Height);
+                    Assert.IsGreaterThan(4096L, CountNonBlackPixels(snap.Pixels), $"CaptureFrame nonBlack={CountNonBlackPixels(snap.Pixels)} vs gpuNonBlack={nonBlackGpuPixels}, snapSeq={snap.Sequence}, ver=0x{session.NegotiatedGfxVersion:X8}, mask=0x{session.ObservedGfxCodecMask:X2}");
+                }
             }
-
-            uint mask = session.ObservedGfxCodecMask;
-            const uint softwareMask =
-                RdpgfxObservedCodecBits.Uncompressed |
-                RdpgfxObservedCodecBits.ClearCodec |
-                RdpgfxObservedCodecBits.Progressive |
-                RdpgfxObservedCodecBits.Planar |
-                RdpgfxObservedCodecBits.CaVideo;
-            const uint avcHevcMask =
-                RdpgfxObservedCodecBits.Avc420 |
-                RdpgfxObservedCodecBits.Avc444 |
-                RdpgfxObservedCodecBits.Hevc420;
-
-            Assert.IsGreaterThan(0u, session.NegotiatedGfxVersion);
-            Assert.AreNotEqual(0u, mask & softwareMask, $"Expected software rdpgfx codecs in Quality mode, got mask=0x{mask:X2}.");
-            Assert.AreEqual(0u, mask & avcHevcMask, $"Expected zero AVC/HEVC frames when AVC_DISABLED is negotiated in Quality mode, got mask=0x{mask:X2}.");
-            Assert.IsGreaterThan(64L, nonBlackGpuPixels, $"Expected non-black GPU pixels from M3 software codecs (ver=0x{session.NegotiatedGfxVersion:X8}, mask=0x{mask:X2}).");
-
-            using (HvRdpFrame? snap = session.CaptureFrame())
+            finally
             {
-                Assert.IsNotNull(snap);
-                Assert.AreEqual(gpuWidth, snap.Width);
-                Assert.AreEqual(gpuHeight, snap.Height);
-                Assert.IsGreaterThan(64L, CountNonBlackPixels(snap.Pixels));
+                await session.DisposeAsync();
             }
-        }
-        finally
-        {
-            await session.DisposeAsync();
-        }
 
-        HvRdpDisconnectInfo disc = await disconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.IsTrue(disc.CancelledByCaller || disc.ErrorCode == HvRdpErrorCode.None, $"Unexpected disconnect: {disc}");
+            HvRdpDisconnectInfo disc = await disconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsTrue(disc.CancelledByCaller || disc.ErrorCode == HvRdpErrorCode.None, $"Unexpected disconnect: {disc}");
+            break;
+        }
 
         Assert.AreEqual(baselineAllocs, FrameLeasePool.ActiveUnmanagedAllocations, "Unmanaged frame pool allocation count leaked!");
         Assert.AreEqual(baselineBytes, FrameLeasePool.TotalAllocatedUnmanagedBytes, "Unmanaged frame pool byte count leaked!");
@@ -366,133 +412,167 @@ public sealed class LiveEnvironmentSmokeTests
         long baselineAllocs = FrameLeasePool.ActiveUnmanagedAllocations;
         long baselineBytes = FrameLeasePool.TotalAllocatedUnmanagedBytes;
 
-        var tap = new DiagnosticPacketTap();
-        var connectedTcs = new TaskCompletionSource<HvRdpConnectedInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var loginCompletedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var disconnectedTcs = new TaskCompletionSource<HvRdpDisconnectInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var resizeRejectedTcs = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var clipAvailableTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var firstGpuTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        // Connect with odd width 1365x768 @ 150% DPI to verify odd->even 1364x768 alignment & DPI handshake on live guest
-        var session = new HvRdpSession(new HvRdpSessionOptions
+        for (int attempt = 0; ; attempt++)
         {
-            VmId = vmId,
-            EnhancedMode = true,
-            Width = 1365,
-            Height = 768,
-            DesktopScale = 150,
-            Quality = HvRdpQualityMode.Balanced,
-            RedirectClipboard = true,
-            RedirectFileClipboard = true,
-            RedirectAudioOutput = true,
-            RedirectAudioInput = true,
-            ConnectTimeout = TimeSpan.FromSeconds(20),
-            PacketTap = tap,
-        });
+            var tap = new DiagnosticPacketTap();
+            var connectedTcs = new TaskCompletionSource<HvRdpConnectedInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var loginCompletedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var disconnectedTcs = new TaskCompletionSource<HvRdpDisconnectInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resizeRejectedTcs = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var clipAvailableTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var firstGpuTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        Assert.IsNotNull(session.Clipboard);
-        Assert.IsNotNull(session.AudioOutput);
-        Assert.IsNotNull(session.AudioInput);
-
-        session.Connected += info => connectedTcs.TrySetResult(info);
-        session.LoginCompleted += () => loginCompletedTcs.TrySetResult(true);
-        session.Disconnected += info => disconnectedTcs.TrySetResult(info);
-        session.ResizeRejected += err => resizeRejectedTcs.TrySetResult(err);
-        session.Clipboard.AvailabilityChanged += avail =>
-        {
-            if (avail)
-                clipAvailableTcs.TrySetResult(true);
-        };
-
-        int gpuCount = 0;
-        using IDisposable gpuSub = session.SubscribeGpuFrames(
-            () => firstGpuTcs.TrySetResult(Interlocked.Increment(ref gpuCount)),
-            out IHvRdpGpuFrameReader gpuReader);
-
-        try
-        {
-            session.Start();
-
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-            HvRdpConnectedInfo conn = await connectedTcs.Task.WaitAsync(timeoutCts.Token);
-            Assert.IsTrue(conn.EnhancedMode);
-            Assert.IsTrue(conn.SupportsUnicodeInput);
-            Assert.IsTrue(conn.SupportsRelativePointer);
-
-            _ = await firstGpuTcs.Task.WaitAsync(timeoutCts.Token);
-
-            // Verify odd width 1365x768 @ 150% settled to exact even 1364x768 non-black GPU texture
-            int initialW = 0;
-            int initialH = 0;
-            long nonBlack = 0;
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (sw.Elapsed < TimeSpan.FromSeconds(5))
+            // Connect with odd width 1365x768 @ 150% DPI to verify odd->even 1364x768 alignment & DPI handshake on live guest
+            var session = new HvRdpSession(new HvRdpSessionOptions
             {
-                using (HvRdpGpuFrame? gf = gpuReader.TakeLatest())
+                VmId = vmId,
+                EnhancedMode = true,
+                Width = 1365,
+                Height = 768,
+                DesktopScale = 150,
+                Quality = HvRdpQualityMode.Balanced,
+                RedirectClipboard = true,
+                RedirectFileClipboard = true,
+                RedirectAudioOutput = true,
+                RedirectAudioInput = true,
+                ConnectTimeout = TimeSpan.FromSeconds(20),
+                PacketTap = tap,
+            });
+
+            Assert.IsNotNull(session.Clipboard);
+            Assert.IsNotNull(session.AudioOutput);
+            Assert.IsNotNull(session.AudioInput);
+
+            session.Connected += info => connectedTcs.TrySetResult(info);
+            session.LoginCompleted += () => loginCompletedTcs.TrySetResult(true);
+            session.Disconnected += info => disconnectedTcs.TrySetResult(info);
+            session.ResizeRejected += err => resizeRejectedTcs.TrySetResult(err);
+            session.Clipboard.AvailabilityChanged += avail =>
+            {
+                if (avail)
+                    clipAvailableTcs.TrySetResult(true);
+            };
+
+            int gpuCount = 0;
+            using IDisposable gpuSub = session.SubscribeGpuFrames(
+                () => firstGpuTcs.TrySetResult(Interlocked.Increment(ref gpuCount)),
+                out IHvRdpGpuFrameReader gpuReader);
+
+            try
+            {
+                session.Start();
+
+                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+                Task connOrDisc = await Task.WhenAny(connectedTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+                if (connOrDisc == disconnectedTcs.Task)
                 {
-                    if (gf is not null)
+                    HvRdpDisconnectInfo earlyDisc = await disconnectedTcs.Task;
+                    if (attempt < 2 && IsTransientGuestRdpIddTeardown(earlyDisc))
                     {
-                        initialW = gf.Width;
-                        initialH = gf.Height;
-                        nonBlack = ReadSharedGpuFrameNonBlackCount(gf);
-                        if (nonBlack > 64)
+                        await session.DisposeAsync();
+                        await Task.Delay(600);
+                        continue;
+                    }
+                    Assert.Fail($"M4 session disconnected before Connected: {earlyDisc} | Trace={tap.DumpSummary()}");
+                }
+
+                HvRdpConnectedInfo conn = await connectedTcs.Task;
+                Assert.IsTrue(conn.EnhancedMode);
+                Assert.IsTrue(conn.SupportsUnicodeInput);
+
+                Task gpuOrDisc = await Task.WhenAny(firstGpuTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+                if (gpuOrDisc == disconnectedTcs.Task)
+                {
+                    HvRdpDisconnectInfo midDisc = await disconnectedTcs.Task;
+                    if (attempt < 2 && IsTransientGuestRdpIddTeardown(midDisc))
+                    {
+                        await session.DisposeAsync();
+                        await Task.Delay(600);
+                        continue;
+                    }
+                    Assert.Fail($"M4 session disconnected before first GPU frame: {midDisc} | Trace={tap.DumpSummary()}");
+                }
+
+                // Verify odd width 1365x768 @ 150% settled to exact even 1364x768 painted GPU texture
+                int initialW = 0;
+                int initialH = 0;
+                long nonBlack = 0;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (sw.Elapsed < TimeSpan.FromSeconds(5) && !disconnectedTcs.Task.IsCompleted)
+                {
+                    using (HvRdpGpuFrame? gf = gpuReader.TakeLatest())
+                    {
+                        if (gf is not null)
+                        {
+                            initialW = gf.Width;
+                            initialH = gf.Height;
+                            nonBlack = ReadSharedGpuFrameNonBlackCount(gf);
+                            if (nonBlack > 4096)
+                                break;
+                        }
+                    }
+                    _ = session.Input.SendPointer(300, 300);
+                    await Task.Delay(80, timeoutCts.Token);
+                }
+
+                if (disconnectedTcs.Task.IsCompleted && attempt < 2 && IsTransientGuestRdpIddTeardown(await disconnectedTcs.Task))
+                {
+                    await session.DisposeAsync();
+                    await Task.Delay(600);
+                    continue;
+                }
+
+                Assert.AreEqual(1364, initialW, $"Expected odd width 1365 to settle to 1364x768. Trace={tap.DumpSummary()}");
+                Assert.AreEqual(768, initialH);
+                Assert.IsGreaterThan(4096L, nonBlack);
+
+                // Issue dynamic resize to 1280x720 @ 125%:
+                // - If guest is logged into desktop (disp DVC open), guest resizes dynamically to 1280x720.
+                // - If guest is sitting at Windows RDP LogonUI before user sign-in, DispChannel emits ResizeRejected(ERROR_NOT_READY = 0x15) without dropping the connection!
+                Assert.IsTrue(session.Input.RequestResize(1280, 720, desktopScale: 125));
+
+                var resizeCheckSw = System.Diagnostics.Stopwatch.StartNew();
+                bool dynamicallyResized = false;
+                while (resizeCheckSw.Elapsed < TimeSpan.FromSeconds(4) && !resizeRejectedTcs.Task.IsCompleted)
+                {
+                    using (HvRdpGpuFrame? gf = gpuReader.TakeLatest())
+                    {
+                        if (gf is { Width: 1280, Height: 720 } && ReadSharedGpuFrameNonBlackCount(gf) > 4096)
+                        {
+                            dynamicallyResized = true;
                             break;
+                        }
                     }
+                    await Task.Delay(60, timeoutCts.Token);
                 }
-                _ = session.Input.SendPointer(300, 300);
-                await Task.Delay(80, timeoutCts.Token);
-            }
 
-            Assert.AreEqual(1364, initialW, $"Expected odd width 1365 to settle to 1364x768. Trace={tap.DumpSummary()}");
-            Assert.AreEqual(768, initialH);
-            Assert.IsGreaterThan(64L, nonBlack);
-
-            // Issue dynamic resize to 1280x720 @ 125%:
-            // - If guest is logged into desktop (disp DVC open), guest resizes dynamically to 1280x720.
-            // - If guest is sitting at Windows RDP LogonUI before user sign-in, DispChannel emits ResizeRejected(ERROR_NOT_READY = 0x15) without dropping the connection!
-            Assert.IsTrue(session.Input.RequestResize(1280, 720, desktopScale: 125));
-
-            var resizeCheckSw = System.Diagnostics.Stopwatch.StartNew();
-            bool dynamicallyResized = false;
-            while (resizeCheckSw.Elapsed < TimeSpan.FromSeconds(4) && !resizeRejectedTcs.Task.IsCompleted)
-            {
-                using (HvRdpGpuFrame? gf = gpuReader.TakeLatest())
+                if (!dynamicallyResized)
                 {
-                    if (gf is { Width: 1280, Height: 720 } && ReadSharedGpuFrameNonBlackCount(gf) > 64)
-                    {
-                        dynamicallyResized = true;
-                        break;
-                    }
+                    Assert.IsFalse(loginCompletedTcs.Task.IsCompleted, "Logged-in desktop failed to dynamically resize over disp DVC.");
+                    uint rejectedCode = await resizeRejectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                    Assert.AreEqual(0x15u, rejectedCode); // ERROR_NOT_READY while at LogonUI
                 }
-                await Task.Delay(60, timeoutCts.Token);
-            }
 
-            if (!dynamicallyResized)
+                if (session.Clipboard.IsAvailable || clipAvailableTcs.Task.IsCompleted)
+                {
+                    Assert.IsTrue(session.Clipboard.SetClipboard(new HvRdpClipboardSnapshot(Text: "HvRDP-M4-Live-Clipboard")));
+                }
+
+                // Exercise Unicode + RelativePointer (capability-gated across Win10/Win11) over live Enhanced Session
+                Assert.AreEqual(conn.SupportsRelativePointer, session.Input.SendRelativePointer(8, -4));
+                Assert.IsTrue(session.Input.SendUnicodeKey('A', down: true));
+                Assert.IsTrue(session.Input.SendUnicodeKey('A', down: false));
+                await Task.Delay(150, timeoutCts.Token);
+            }
+            finally
             {
-                Assert.IsFalse(loginCompletedTcs.Task.IsCompleted, "Logged-in desktop failed to dynamically resize over disp DVC.");
-                uint rejectedCode = await resizeRejectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
-                Assert.AreEqual(0x15u, rejectedCode); // ERROR_NOT_READY while at LogonUI
+                await session.DisposeAsync();
             }
 
-            if (session.Clipboard.IsAvailable || clipAvailableTcs.Task.IsCompleted)
-            {
-                Assert.IsTrue(session.Clipboard.SetClipboard(new HvRdpClipboardSnapshot(Text: "HvRDP-M4-Live-Clipboard")));
-            }
-
-            // Exercise Unicode + RelativePointer over live Enhanced Session
-            Assert.IsTrue(session.Input.SendRelativePointer(8, -4));
-            Assert.IsTrue(session.Input.SendUnicodeKey('A', down: true));
-            Assert.IsTrue(session.Input.SendUnicodeKey('A', down: false));
-            await Task.Delay(150, timeoutCts.Token);
+            HvRdpDisconnectInfo disc = await disconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsTrue(disc.CancelledByCaller || disc.ErrorCode == HvRdpErrorCode.None, $"Unexpected disconnect: {disc}");
+            break;
         }
-        finally
-        {
-            await session.DisposeAsync();
-        }
-
-        HvRdpDisconnectInfo disc = await disconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.IsTrue(disc.CancelledByCaller || disc.ErrorCode == HvRdpErrorCode.None, $"Unexpected disconnect: {disc}");
 
         Assert.AreEqual(baselineAllocs, FrameLeasePool.ActiveUnmanagedAllocations, "Unmanaged frame pool allocation count leaked!");
         Assert.AreEqual(baselineBytes, FrameLeasePool.TotalAllocatedUnmanagedBytes, "Unmanaged frame pool byte count leaked!");
@@ -578,6 +658,9 @@ public sealed class LiveEnvironmentSmokeTests
             return dstStg;
         }
     }
+
+    private static bool IsTransientGuestRdpIddTeardown(HvRdpDisconnectInfo disc)
+        => !disc.CancelledByCaller && disc.NativeSubCode is 0x11u or 0x12u; // ERRINFO_CLOSE_STACK_ON_DRIVER_FAILURE / ERRINFO_WIN32K_DISCONNECT
 
     private static long CountNonBlackPixels(ReadOnlySpan<byte> bgra)
     {

@@ -5,6 +5,7 @@
     <Authors>HvRDP Contributors</Authors>
     <Description>Zero-dependency pure C# NativeAOT Hyper-V local VMMS RDP &amp; D3D11 hardware graphics engine.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
     <RootNamespace>HvRDP</RootNamespace>
     <AssemblyName>HvRDP</AssemblyName>
     <IsAotCompatible>true</IsAotCompatible>
@@ -13,6 +14,10 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IsPackable>true</IsPackable>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="HvRDP.UnitTests" />

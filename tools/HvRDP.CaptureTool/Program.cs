@@ -109,7 +109,6 @@ internal static class Program
             session.FrameReceived += frame =>
             {
                 int count = Interlocked.Increment(ref framesReceived);
-                tap.OnFrameCommitted(frame.Sequence, frame.Width, frame.Height, frame.Pixels);
                 if (count <= 5 || count % 20 == 0)
                     Console.WriteLine($"Captured frame #{frame.Sequence} ({frame.Width}x{frame.Height})");
             };
