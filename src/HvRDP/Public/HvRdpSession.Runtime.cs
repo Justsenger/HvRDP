@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using HvRDP.Channels;
 using HvRDP.Codecs;
+using HvRDP.Graphics.D3D11;
 using HvRDP.Memory;
 using HvRDP.Protocol;
 using HvRDP.Security;
@@ -36,6 +37,8 @@ public sealed partial class HvRdpSession
     private static partial bool CloseKernelHandle(nint hObject);
 
     private readonly SemaphoreSlim _dispatcherSignal = new(0, int.MaxValue);
+    private readonly object _gfxInitGate = new();
+    private GfxSurfacePipeline? _gfxPipeline;
     private VmConnectTransport? _activeTransport;
     private nint _nativeStopEvent;
     private int _loginCompletedPending;
@@ -46,6 +49,49 @@ public sealed partial class HvRdpSession
     private ushort _activeUserChannelId;
     private ushort _activeIoChannelId;
     private IRdpSecurityLayer? _activeSecurityLayer;
+
+    private GfxSurfacePipeline? EnsureGfxPipeline()
+    {
+        if (!_options.EnhancedMode || Volatile.Read(ref _disposed) != 0)
+            return null;
+
+        GfxSurfacePipeline? existing = Volatile.Read(ref _gfxPipeline);
+        if (existing is not null)
+            return existing;
+
+        lock (_gfxInitGate)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return null;
+            if (_gfxPipeline is not null)
+                return _gfxPipeline;
+
+            var created = new GfxSurfacePipeline(
+                _compositor,
+                SignalDispatcher,
+                RecordObservedCodecMaskInternal,
+                OnGpuOutputDimensionsReady,
+                softwareCodecs: null,
+                forceSoftwareRendering: _options.ForceSoftwareRendering,
+                forceDisableH264: _options.ForceDisableH264,
+                forceDisableHevc: _options.ForceDisableHevc);
+
+            Volatile.Write(ref _gfxPipeline, created);
+            return created;
+        }
+    }
+
+    private void OnGpuOutputDimensionsReady(int width, int height)
+    {
+        Volatile.Write(ref _desktopWidth, width);
+        Volatile.Write(ref _desktopHeight, height);
+        Volatile.Write(ref _displayReady, 1);
+    }
+
+    partial void SyncGpuToCpuIfNeeded()
+    {
+        _ = Volatile.Read(ref _gfxPipeline)?.SyncGpuToCpuIfNeeded((ulong)Environment.TickCount64);
+    }
 
     partial void SignalSessionStopCore()
     {
@@ -64,6 +110,14 @@ public sealed partial class HvRdpSession
 
     partial void DisposeRuntimeResourcesCore()
     {
+        GfxSurfacePipeline? gfx;
+        lock (_gfxInitGate)
+        {
+            gfx = _gfxPipeline;
+            _gfxPipeline = null;
+        }
+        gfx?.Dispose();
+
         nint evt = Interlocked.Exchange(ref _nativeStopEvent, 0);
         if (evt != 0)
             _ = CloseKernelHandle(evt);
@@ -97,7 +151,10 @@ public sealed partial class HvRdpSession
 
     private partial IDisposable SubscribeGpuFramesCore(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader)
     {
-        _ = onGpuFrameAvailable;
+        GfxSurfacePipeline? gfx = EnsureGfxPipeline();
+        if (gfx is not null && gfx.IsHardwareD3D11)
+            return gfx.SubscribeGpuFrames(onGpuFrameAvailable, out reader);
+
         var sub = new NullGpuSubscription();
         reader = sub;
         return sub;
@@ -138,6 +195,15 @@ public sealed partial class HvRdpSession
                     SignalDispatcher,
                     ReportBackgroundFatalError);
                 drdynvc.RegisterListener(fbrChannel);
+            }
+            else
+            {
+                GfxSurfacePipeline? gfx = EnsureGfxPipeline();
+                if (gfx is not null)
+                {
+                    var rdpgfx = new RdpgfxChannel(gfx, _options.Quality, SetNegotiatedGfxVersionInternal);
+                    drdynvc.RegisterListener(rdpgfx);
+                }
             }
 
             // Phase 1: Bounded Connect + CredSSP + X.224 + MCS + Activation Handshake
@@ -632,7 +698,9 @@ public sealed partial class HvRdpSession
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            await _dispatcherSignal.WaitAsync(cancellationToken).ConfigureAwait(false);
+            int waitMs = Volatile.Read(ref _gfxPipeline)?.GetResizeGateWaitTimeoutMs((ulong)Environment.TickCount64) ?? Timeout.Infinite;
+            _ = await _dispatcherSignal.WaitAsync(waitMs, cancellationToken).ConfigureAwait(false);
+            _ = Volatile.Read(ref _gfxPipeline)?.GetResizeGateWaitTimeoutMs((ulong)Environment.TickCount64);
             DrainPendingCallbacksOutsideLocks();
         }
     }

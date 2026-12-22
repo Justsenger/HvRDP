@@ -1,0 +1,2360 @@
+using HvRDP.Codecs;
+using HvRDP.Memory;
+using static HvRDP.Graphics.D3D11.D3D11ComInterop;
+
+namespace HvRDP.Graphics.D3D11;
+
+internal static class RdpgfxCapsFlags
+{
+    public const uint ThinClient = 0x00000001u;
+    public const uint SmallCache = 0x00000002u;
+    public const uint Avc420Enabled = 0x00000010u;
+    public const uint AvcDisabled = 0x00000020u;
+    public const uint AvcThinClient = 0x00000040u;
+    public const uint ScaledMapDisable = 0x00000080u;
+    public const uint ScpDisable = 0x00000100u;
+    public const uint HevcEnable = 0x00000400u;
+    public const uint AvcMmEnable = 0x00000800u;
+    public const uint HevcI444 = 0x00002000u;
+}
+
+internal static class RdpgfxCapVersions
+{
+    public const uint V80 = 0x00080004u;
+    public const uint V81 = 0x00080105u;
+    public const uint V100 = 0x000A0002u;
+    public const uint V101 = 0x000A0100u;
+    public const uint V102 = 0x000A0200u;
+    public const uint V103 = 0x000A0301u;
+    public const uint V104 = 0x000A0400u;
+    public const uint V107 = 0x000A0701u;
+    public const uint V111 = 0x000B0101u;
+    public const uint V112 = 0x000B0200u;
+    public const uint V113 = 0x000B0300u;
+    public const uint V115 = 0x000B0500u;
+}
+
+internal static class RdpgfxCodecIds
+{
+    public const ushort Uncompressed = 0x0000;
+    public const ushort CaVideo = 0x0003;
+    public const ushort ClearCodec = 0x0008;
+    public const ushort CaProgressive = 0x0009;
+    public const ushort Planar = 0x000A;
+    public const ushort Avc420 = 0x000B;
+    public const ushort Alpha = 0x000C;
+    public const ushort CaProgressiveV2 = 0x000D;
+    public const ushort Avc444 = 0x000E;
+    public const ushort Avc444V2 = 0x000F;
+    public const ushort Hevc420 = 0x0010;
+}
+
+internal static class RdpgfxObservedCodecBits
+{
+    public const uint Uncompressed = 0x01u;
+    public const uint ClearCodec = 0x02u;
+    public const uint Progressive = 0x04u;
+    public const uint Planar = 0x08u;
+    public const uint CaVideo = 0x10u;
+    public const uint Avc420 = 0x20u;
+    public const uint Avc444 = 0x40u;
+    public const uint Hevc420 = 0x80u;
+}
+
+internal enum GfxSurfacePixelFormat : byte
+{
+    Xrgb8888 = 0x20,
+    Argb8888 = 0x21,
+}
+
+/// <summary>
+/// Pluggable software codec provider for <c>rdpgfx</c> CPU-decoded codecs (wired in M3 for ClearCodec, Planar, RFX Progressive, and CAVIDEO).
+/// </summary>
+internal interface IGfxSoftwareCodecProvider : IDisposable
+{
+    void ResetCodecs(int width, int height);
+    void CreateSurfaceContext(ushort surfaceId, int width, int height);
+    void DeleteSurfaceContext(ushort surfaceId);
+    bool ClearCodecNeedsExistingPixels(ReadOnlySpan<byte> data, int cmdWidth, int cmdHeight, HvRdpRect clampedDest);
+
+    bool TryDecodeClearCodec(
+        ReadOnlySpan<byte> data,
+        int cmdWidth,
+        int cmdHeight,
+        Span<byte> surfaceMirror,
+        int surfaceStride,
+        GfxSurfacePixelFormat surfaceFormat,
+        int destX,
+        int destY,
+        int surfaceWidth,
+        int surfaceHeight);
+
+    bool TryDecodePlanar(
+        ReadOnlySpan<byte> data,
+        int cmdWidth,
+        int cmdHeight,
+        Span<byte> surfaceMirror,
+        int surfaceStride,
+        GfxSurfacePixelFormat surfaceFormat,
+        HvRdpRect clampedDest);
+
+    bool TryDecodeProgressive(
+        ushort surfaceId,
+        uint frameId,
+        bool isV2,
+        ReadOnlySpan<byte> data,
+        Span<byte> surfaceMirror,
+        int surfaceStride,
+        GfxSurfacePixelFormat surfaceFormat,
+        int surfaceWidth,
+        int surfaceHeight,
+        int destX,
+        int destY,
+        Region16 invalidRegion);
+
+    bool TryDecodeRemoteFx(
+        ReadOnlySpan<byte> data,
+        Span<byte> surfaceMirror,
+        int surfaceStride,
+        GfxSurfacePixelFormat surfaceFormat,
+        int surfaceWidth,
+        int surfaceHeight,
+        int destX,
+        int destY,
+        Region16 invalidRegion);
+}
+
+/// <summary>
+/// Pure C# Direct3D 11 surface compositor, DXGI MFT H.264/AVC444/HEVC pipeline, 800ms post-resize transitional-black gate,
+/// and 4-slot zero-copy shared NT handle texture publisher (with automatic software surface fallback if D3D11 is disabled/unavailable).
+/// </summary>
+internal sealed unsafe class GfxSurfacePipeline : IDisposable
+{
+    private const int FrameDirtyCap = 64;
+
+    private sealed class GfxSurface : IDisposable
+    {
+        public ushort SurfaceId;
+        public int Width;
+        public int Height;
+        public GfxSurfacePixelFormat PixelFormat;
+
+        public void* TexBgra;
+        public void* RtvBgra;
+        public void* TexMoveScratch;
+
+        public void* TexY444;
+        public void* TexU444;
+        public void* TexV444;
+        public void* RtvY444;
+        public void* RtvU444;
+        public void* RtvV444;
+        public void* SrvY444;
+        public void* SrvU444;
+        public void* SrvV444;
+
+        public DxgiVideoMftDecoder? MainDecoder;
+        public DxgiVideoMftDecoder? AuxDecoder;
+        public DxgiVideoMftDecoder? HevcDecoder;
+
+        public Nv12GpuTexture MainNv12;
+        public Nv12GpuTexture AuxNv12;
+        public Nv12GpuTexture HevcNv12;
+
+        public byte[]? CpuMirror;
+        public int CpuStride;
+        public bool GpuAheadValid;
+        public HvRdpRect GpuAheadBox;
+
+        public readonly HvRdpRect[] FrameDirty = new HvRdpRect[FrameDirtyCap];
+        public int FrameDirtyCount;
+        public bool FrameDirtyFull;
+        public bool MappedToOutput;
+        public int OriginX;
+        public int OriginY;
+        public bool HasContent;
+        public int PaintMinX = int.MaxValue;
+        public int PaintMinY = int.MaxValue;
+        public int PaintMaxX;
+        public int PaintMaxY;
+
+        public void MarkGpuAhead(HvRdpRect rect)
+        {
+            if (rect.IsEmpty)
+                return;
+            if (!GpuAheadValid)
+            {
+                GpuAheadBox = rect;
+                GpuAheadValid = true;
+            }
+            else
+            {
+                GpuAheadBox = GpuAheadBox.UnionBounds(rect);
+            }
+        }
+
+        public void RecordDirty(HvRdpRect rect)
+        {
+            if (!CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, Width, Height, out HvRdpRect r))
+                return;
+
+            HasContent = true;
+            if (r.Left < PaintMinX) PaintMinX = r.Left;
+            if (r.Top < PaintMinY) PaintMinY = r.Top;
+            if (r.Right > PaintMaxX) PaintMaxX = r.Right;
+            if (r.Bottom > PaintMaxY) PaintMaxY = r.Bottom;
+
+            if (FrameDirtyFull)
+                return;
+
+            for (int i = 0; i < FrameDirtyCount; i++)
+            {
+                HvRdpRect existing = FrameDirty[i];
+                if (existing.Contains(r))
+                    return;
+                if (r.Contains(existing))
+                {
+                    FrameDirty[i] = r;
+                    return;
+                }
+            }
+
+            if (FrameDirtyCount < FrameDirtyCap)
+                FrameDirty[FrameDirtyCount++] = r;
+            else
+                FrameDirtyFull = true;
+        }
+
+        public void FreeYuv444()
+        {
+            SafeRelease(ref SrvV444);
+            SafeRelease(ref SrvU444);
+            SafeRelease(ref SrvY444);
+            SafeRelease(ref RtvV444);
+            SafeRelease(ref RtvU444);
+            SafeRelease(ref RtvY444);
+            SafeRelease(ref TexV444);
+            SafeRelease(ref TexU444);
+            SafeRelease(ref TexY444);
+        }
+
+        public void Dispose()
+        {
+            MainDecoder?.Dispose();
+            MainDecoder = null;
+            AuxDecoder?.Dispose();
+            AuxDecoder = null;
+            HevcDecoder?.Dispose();
+            HevcDecoder = null;
+
+            MainNv12.Dispose();
+            AuxNv12.Dispose();
+            HevcNv12.Dispose();
+            FreeYuv444();
+
+            SafeRelease(ref TexMoveScratch);
+            SafeRelease(ref RtvBgra);
+            SafeRelease(ref TexBgra);
+            CpuMirror = null;
+        }
+    }
+
+    private struct CacheSlot
+    {
+        public bool Occupied;
+        public ulong CacheKey;
+        public ushort Width;
+        public ushort Height;
+        public void* Texture;
+        public byte[]? CpuPixels;
+
+        public void Release()
+        {
+            SafeRelease(ref Texture);
+            CpuPixels = null;
+            Occupied = false;
+            CacheKey = 0;
+            Width = 0;
+            Height = 0;
+        }
+    }
+
+    private readonly object _lock = new();
+    private readonly FrameCompositor _compositor;
+    private readonly Action _signalDispatcher;
+    private readonly Action<uint> _recordCodecMask;
+    private readonly Action<int, int>? _onGpuOutputDimensionsReady;
+    private readonly IGfxSoftwareCodecProvider? _softwareCodecs;
+    private readonly bool _forceDisableH264;
+    private readonly bool _forceDisableHevc;
+
+    private void* _dev;
+    private void* _ctx;
+    private void* _dxgiMgr;
+    private uint _resetToken;
+    private bool _mfStarted;
+    private bool _canDxgiMft;
+    private long _adapterLuid;
+    private readonly bool _isHardwareD3D11;
+
+    private void* _vsQuad;
+    private void* _psSolidFill;
+    private void* _psAvc420;
+    private void* _psAvc444Luma;
+    private void* _psAvc444ChromaV1;
+    private void* _psAvc444ChromaV2;
+    private void* _psAvc444ToBgra;
+    private void* _rsNone;
+    private void* _paramsCb;
+
+    private void* _stagingTex;
+    private int _stagingW;
+    private int _stagingH;
+    private void* _probeTex;
+
+    private readonly SharedTexturePool _pool;
+    private readonly List<GfxSurface> _surfaces = new(8);
+    private CacheSlot[] _cache = [];
+    private long _surfaceBytes;
+    private long _cacheBytes;
+
+    private uint _confirmedCapsVersion;
+    private uint _confirmedCapsFlags;
+
+    private int _outputWidth;
+    private int _outputHeight;
+    private bool _hasMappedSurface;
+    private ushort _mappedSurfaceId;
+    private bool _inFrame;
+    private uint _activeFrameId;
+    private uint _totalFramesDecoded;
+    private long _syncedCpuSeq;
+
+    private bool _awaitingFullResizeFrame;
+    private bool _resizeDeferredPending;
+    private ulong _resizeGateStartMs;
+    private bool _disposed;
+
+    public GfxSurfacePipeline(
+        FrameCompositor compositor,
+        Action signalDispatcher,
+        Action<uint> recordCodecMask,
+        Action<int, int>? onGpuOutputDimensionsReady = null,
+        IGfxSoftwareCodecProvider? softwareCodecs = null,
+        bool forceSoftwareRendering = false,
+        bool forceDisableH264 = false,
+        bool forceDisableHevc = false)
+    {
+        _compositor = compositor;
+        _signalDispatcher = signalDispatcher;
+        _recordCodecMask = recordCodecMask;
+        _onGpuOutputDimensionsReady = onGpuOutputDimensionsReady;
+        _softwareCodecs = softwareCodecs;
+        _forceDisableH264 = forceDisableH264;
+        _forceDisableHevc = forceDisableHevc;
+
+        if (!forceSoftwareRendering && TryInitD3D11())
+        {
+            _isHardwareD3D11 = true;
+        }
+        else
+        {
+            ReleaseD3D11Objects();
+            _isHardwareD3D11 = false;
+        }
+
+        _pool = new SharedTexturePool(_adapterLuid);
+    }
+
+    public bool IsHardwareD3D11 => _isHardwareD3D11;
+    public long AdapterLuid => _adapterLuid;
+
+    public bool CanDecodeH264 =>
+        _isHardwareD3D11 && !_forceDisableH264 && _canDxgiMft && DxgiVideoMftDecoder.IsH264MftAvailable();
+
+    public bool CanDecodeHevc
+    {
+        get
+        {
+            if (!_isHardwareD3D11 || _forceDisableHevc || !_canDxgiMft)
+                return false;
+            lock (_lock)
+            {
+                if (_disposed || _dev == null || !DeviceSupportsHevcVldMain(_dev))
+                    return false;
+            }
+            return DxgiVideoMftDecoder.IsHevcMftAvailable();
+        }
+    }
+
+    internal bool IsInFrame
+    {
+        get { lock (_lock) return _inFrame; }
+    }
+
+    internal bool IsResizeGateActive
+    {
+        get { lock (_lock) return _awaitingFullResizeFrame; }
+    }
+
+    internal bool IsResizeDeferredPending
+    {
+        get { lock (_lock) return _resizeDeferredPending; }
+    }
+
+    internal ulong ResizeGateStartMs
+    {
+        get { lock (_lock) return _resizeGateStartMs; }
+    }
+
+    public IDisposable SubscribeGpuFrames(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader)
+    {
+        ArgumentNullException.ThrowIfNull(onGpuFrameAvailable);
+        if (!_isHardwareD3D11)
+        {
+            var noop = new UnsupportedGpuSubscription();
+            reader = noop;
+            return noop;
+        }
+
+        var sub = new GpuFrameSubscription(this, onGpuFrameAvailable);
+        bool notifyImmediate = false;
+        Action[]? dummyCbs = null;
+        bool wakeCpu = false;
+
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                var noop = new UnsupportedGpuSubscription();
+                reader = noop;
+                return noop;
+            }
+
+            _pool.OpenSubscriber(onGpuFrameAvailable);
+            if (_hasMappedSurface)
+            {
+                PublishOutputLocked((ulong)Environment.TickCount64, out dummyCbs, out wakeCpu, out var gpuReadyDims);
+                if (gpuReadyDims.HasValue)
+                    _onGpuOutputDimensionsReady?.Invoke(gpuReadyDims.Value.W, gpuReadyDims.Value.H);
+                notifyImmediate = _pool.IsReadyForTake;
+            }
+        }
+
+        if (wakeCpu)
+            _signalDispatcher();
+
+        if (notifyImmediate)
+        {
+            try { onGpuFrameAvailable(); } catch { }
+        }
+        else if (dummyCbs is not null)
+        {
+            InvokeCallbacksSafely(dummyCbs);
+        }
+
+        reader = sub;
+        return sub;
+    }
+
+    private void UnsubscribeGpuSubscriber(Action callback)
+    {
+        lock (_lock)
+        {
+            bool closedAll = _pool.CloseSubscriber(callback);
+            if (closedAll && _hasMappedSurface)
+            {
+                GfxSurface? s = FindSurfaceLocked(_mappedSurfaceId);
+                if (s is not null)
+                {
+                    s.FrameDirtyFull = true;
+                    if (s.HasContent)
+                        s.MarkGpuAhead(new HvRdpRect(0, 0, s.Width, s.Height));
+                }
+            }
+        }
+    }
+
+    private ulong RequestCpuFromSubscriber()
+    {
+        ulong newEpoch;
+        bool wakeCpu = false;
+
+        lock (_lock)
+        {
+            (newEpoch, long seq) = _pool.RequestCpuFallback();
+            if (!_disposed && _hasMappedSurface && !_awaitingFullResizeFrame)
+            {
+                GfxSurface? s = FindSurfaceLocked(_mappedSurfaceId);
+                if (s is { HasContent: true })
+                {
+                    var fullRect = new HvRdpRect(0, 0, s.Width, s.Height);
+                    if (EnsureCpuMirrorLocked(s, fullRect, syncExisting: false) &&
+                        ReadbackRectToCpuLocked(s, fullRect) &&
+                        s.CpuMirror is not null)
+                    {
+                        s.GpuAheadValid = false;
+                        s.FrameDirtyCount = 0;
+                        s.FrameDirtyFull = false;
+                        _syncedCpuSeq = seq;
+                        if (_compositor.SubmitFrame(s.CpuMirror.AsSpan(0, s.CpuStride * s.Height), s.Width, s.Height, s.CpuStride, bottomUp: false))
+                            wakeCpu = true;
+                    }
+                }
+            }
+        }
+
+        if (wakeCpu)
+            _signalDispatcher();
+
+        return newEpoch;
+    }
+
+    public void SetConfirmedCaps(uint version, uint flags)
+    {
+        lock (_lock)
+        {
+            _confirmedCapsVersion = version;
+            _confirmedCapsFlags = flags;
+            _totalFramesDecoded = 0;
+        }
+    }
+
+    public void DropAllSurfacesAndCache()
+    {
+        lock (_lock)
+        {
+            FreeAllSurfacesLocked();
+            EvictAllCacheLocked();
+            _hasMappedSurface = false;
+            _mappedSurfaceId = 0;
+            _inFrame = false;
+            _awaitingFullResizeFrame = false;
+            _resizeDeferredPending = false;
+        }
+    }
+
+    public bool ResetGraphics(int width, int height, ulong nowMs)
+    {
+        if (!IsValidSurfaceSize(width, height))
+            return false;
+
+        lock (_lock)
+        {
+            if (_disposed)
+                return false;
+
+            FreeAllSurfacesLocked();
+            bool hadPublishedFrame = _pool.CurrentSequence > 0;
+            _hasMappedSurface = false;
+            _mappedSurfaceId = 0;
+            _outputWidth = width;
+            _outputHeight = height;
+            _inFrame = false;
+            _awaitingFullResizeFrame = hadPublishedFrame;
+            _resizeDeferredPending = false;
+            if (hadPublishedFrame)
+                _resizeGateStartMs = nowMs;
+
+            _softwareCodecs?.ResetCodecs(Math.Max(1, width), Math.Max(1, height));
+            return true;
+        }
+    }
+
+    public bool CreateSurface(ushort surfaceId, int width, int height, GfxSurfacePixelFormat pixelFormat)
+    {
+        if (!IsValidSurfaceSize(width, height))
+            return false;
+
+        long bytes = BgraBytes(width, height);
+        lock (_lock)
+        {
+            if (_disposed)
+                return false;
+
+            GfxSurface? existing = FindSurfaceLocked(surfaceId);
+            long replaced = existing is not null ? BgraBytes(existing.Width, existing.Height) : 0;
+            if ((existing is null && _surfaces.Count >= HvRdpLimits.MaxGfxSurfaces) ||
+                _surfaceBytes - replaced + _cacheBytes + bytes > HvRdpLimits.MaxTotalSurfaceBytes)
+            {
+                return false;
+            }
+
+            if (existing is not null)
+            {
+                _surfaceBytes -= replaced;
+                _softwareCodecs?.DeleteSurfaceContext(existing.SurfaceId);
+                _ = _surfaces.Remove(existing);
+                existing.Dispose();
+            }
+
+            var s = new GfxSurface
+            {
+                SurfaceId = surfaceId,
+                Width = width,
+                Height = height,
+                PixelFormat = pixelFormat,
+            };
+
+            if (_isHardwareD3D11)
+            {
+                D3D11_TEXTURE2D_DESC td = new()
+                {
+                    Width = (uint)width,
+                    Height = (uint)height,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+                    Usage = D3D11_USAGE_DEFAULT,
+                    BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                    CPUAccessFlags = 0,
+                    MiscFlags = 0,
+                };
+
+                if (Failed(Device_CreateTexture2D(_dev, in td, out s.TexBgra)) || s.TexBgra == null ||
+                    Failed(Device_CreateRenderTargetView(_dev, s.TexBgra, out s.RtvBgra)) || s.RtvBgra == null)
+                {
+                    s.Dispose();
+                    return false;
+                }
+
+                Context_ClearRenderTargetView(_ctx, s.RtvBgra, 0.0f, 0.0f, 0.0f, 1.0f);
+            }
+            else
+            {
+                s.CpuStride = width * 4;
+                s.CpuMirror = new byte[s.CpuStride * height];
+                ForceOpaqueAlpha(s.CpuMirror, s.CpuStride, new HvRdpRect(0, 0, width, height));
+            }
+
+            _softwareCodecs?.CreateSurfaceContext(surfaceId, width, height);
+            _surfaceBytes += bytes;
+            _surfaces.Add(s);
+            return true;
+        }
+    }
+
+    public void DeleteSurface(ushort surfaceId)
+    {
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+
+            _softwareCodecs?.DeleteSurfaceContext(surfaceId);
+            if (_hasMappedSurface && _mappedSurfaceId == surfaceId)
+                _hasMappedSurface = false;
+
+            for (int i = 0; i < _surfaces.Count; i++)
+            {
+                if (_surfaces[i].SurfaceId == surfaceId)
+                {
+                    GfxSurface victim = _surfaces[i];
+                    _surfaceBytes -= BgraBytes(victim.Width, victim.Height);
+                    _surfaces.RemoveAt(i);
+                    victim.Dispose();
+                    break;
+                }
+            }
+        }
+    }
+
+    public void StartFrame(uint timestamp, uint frameId)
+    {
+        _ = timestamp;
+        lock (_lock)
+        {
+            _inFrame = true;
+            _activeFrameId = frameId;
+        }
+    }
+
+    public uint EndFrame(uint frameId, ulong nowMs)
+    {
+        _ = frameId;
+        Action[]? gpuCallbacks = null;
+        bool wakeCpu = false;
+        (int W, int H)? gpuDims = null;
+        uint totalDecoded;
+
+        lock (_lock)
+        {
+            _inFrame = false;
+            totalDecoded = ++_totalFramesDecoded;
+            if (!_disposed)
+                PublishOutputLocked(nowMs, out gpuCallbacks, out wakeCpu, out gpuDims);
+        }
+
+        if (gpuDims.HasValue)
+            _onGpuOutputDimensionsReady?.Invoke(gpuDims.Value.W, gpuDims.Value.H);
+        if (wakeCpu)
+            _signalDispatcher();
+        if (gpuCallbacks is not null)
+            InvokeCallbacksSafely(gpuCallbacks);
+
+        return totalDecoded;
+    }
+
+    public void MapSurfaceToOutput(ushort surfaceId, int originX, int originY, ulong nowMs)
+    {
+        Action[]? gpuCallbacks = null;
+        bool wakeCpu = false;
+        (int W, int H)? gpuDims = null;
+
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+
+            GfxSurface? s = FindSurfaceLocked(surfaceId);
+            if (s is not null)
+            {
+                s.OriginX = originX;
+                s.OriginY = originY;
+                s.MappedToOutput = true;
+                _hasMappedSurface = true;
+                _mappedSurfaceId = surfaceId;
+                if (s.HasContent)
+                {
+                    s.FrameDirtyFull = true;
+                    PublishOutputLocked(nowMs, out gpuCallbacks, out wakeCpu, out gpuDims);
+                }
+            }
+        }
+
+        if (gpuDims.HasValue)
+            _onGpuOutputDimensionsReady?.Invoke(gpuDims.Value.W, gpuDims.Value.H);
+        if (wakeCpu)
+            _signalDispatcher();
+        if (gpuCallbacks is not null)
+            InvokeCallbacksSafely(gpuCallbacks);
+    }
+
+    public void SolidFill(ushort surfaceId, byte b, byte g, byte r, ReadOnlySpan<HvRdpRect> rects)
+    {
+        if (rects.IsEmpty)
+            return;
+
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+
+            GfxSurface? s = FindSurfaceLocked(surfaceId);
+            if (s is null)
+                return;
+
+            uint packed = 0xFF000000u | ((uint)r << 16) | ((uint)g << 8) | b;
+
+            if (_isHardwareD3D11)
+            {
+                void* rtv = s.RtvBgra;
+                DrawShaderBegin(_psSolidFill, 1, &rtv, 0, null, (uint)s.Width, (uint)s.Height);
+                for (int i = 0; i < rects.Length; i++)
+                {
+                    if (!CheckedRect.TryClamp(rects[i].Left, rects[i].Top, rects[i].Right, rects[i].Bottom, s.Width, s.Height, out HvRdpRect cr))
+                        continue;
+
+                    DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, packed);
+                    s.MarkGpuAhead(cr);
+                    s.RecordDirty(cr);
+                }
+                DrawShaderEnd();
+            }
+            else if (s.CpuMirror is not null)
+            {
+                for (int i = 0; i < rects.Length; i++)
+                {
+                    if (!CheckedRect.TryClamp(rects[i].Left, rects[i].Top, rects[i].Right, rects[i].Bottom, s.Width, s.Height, out HvRdpRect cr))
+                        continue;
+
+                    for (int y = cr.Top; y < cr.Bottom; y++)
+                    {
+                        Span<uint> row = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
+                            s.CpuMirror.AsSpan(y * s.CpuStride + cr.Left * 4, cr.Width * 4));
+                        row.Fill(packed);
+                    }
+                    s.RecordDirty(cr);
+                }
+            }
+        }
+    }
+
+    public void SurfaceToSurface(ushort srcSurfaceId, ushort dstSurfaceId, HvRdpRect srcRect, ReadOnlySpan<(int X, int Y)> destPoints)
+    {
+        if (srcRect.IsEmpty || destPoints.IsEmpty)
+            return;
+
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+
+            GfxSurface? src = FindSurfaceLocked(srcSurfaceId);
+            GfxSurface? dst = FindSurfaceLocked(dstSurfaceId);
+            if (src is null || dst is null)
+                return;
+
+            if (!CheckedRect.TryClamp(srcRect.Left, srcRect.Top, srcRect.Right, srcRect.Bottom, src.Width, src.Height, out HvRdpRect clampedSrc))
+                return;
+
+            int sl = clampedSrc.Left;
+            int st = clampedSrc.Top;
+            int sr = clampedSrc.Right;
+            int sb = clampedSrc.Bottom;
+            int copyW = clampedSrc.Width;
+            int copyH = clampedSrc.Height;
+
+            bool anyOverlap = false;
+            if (ReferenceEquals(src, dst))
+            {
+                for (int i = 0; i < destPoints.Length; i++)
+                {
+                    var (dx, dy) = destPoints[i];
+                    if (dx < 0 || dy < 0 || dx >= dst.Width || dy >= dst.Height)
+                        continue;
+                    int cw = Math.Min(copyW, dst.Width - dx);
+                    int ch = Math.Min(copyH, dst.Height - dy);
+                    if (cw > 0 && ch > 0 && dx < sr && (dx + cw) > sl && dy < sb && (dy + ch) > st)
+                    {
+                        anyOverlap = true;
+                        break;
+                    }
+                }
+            }
+
+            if (_isHardwareD3D11)
+            {
+                if (anyOverlap && dst.TexMoveScratch == null)
+                {
+                    D3D11_TEXTURE2D_DESC td = new()
+                    {
+                        Width = (uint)dst.Width,
+                        Height = (uint)dst.Height,
+                        MipLevels = 1,
+                        ArraySize = 1,
+                        Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+                        Usage = D3D11_USAGE_DEFAULT,
+                        BindFlags = D3D11_BIND_SHADER_RESOURCE,
+                        CPUAccessFlags = 0,
+                        MiscFlags = 0,
+                    };
+                    _ = Device_CreateTexture2D(_dev, in td, out dst.TexMoveScratch);
+                }
+
+                bool useScratch = anyOverlap && dst.TexMoveScratch != null;
+                if (useScratch)
+                {
+                    D3D11_BOX fullBox = new() { Left = (uint)sl, Top = (uint)st, Front = 0, Right = (uint)sr, Bottom = (uint)sb, Back = 1 };
+                    Context_CopySubresourceRegion(_ctx, dst.TexMoveScratch, 0, 0, 0, 0, src.TexBgra, 0, &fullBox);
+                }
+
+                for (int i = 0; i < destPoints.Length; i++)
+                {
+                    var (dx, dy) = destPoints[i];
+                    if (dx < 0 || dy < 0 || dx >= dst.Width || dy >= dst.Height)
+                        continue;
+                    int cw = Math.Min(copyW, dst.Width - dx);
+                    int ch = Math.Min(copyH, dst.Height - dy);
+                    if (cw <= 0 || ch <= 0)
+                        continue;
+
+                    if (useScratch)
+                    {
+                        D3D11_BOX tbox = new() { Left = 0, Top = 0, Front = 0, Right = (uint)cw, Bottom = (uint)ch, Back = 1 };
+                        Context_CopySubresourceRegion(_ctx, dst.TexBgra, 0, (uint)dx, (uint)dy, 0, dst.TexMoveScratch, 0, &tbox);
+                    }
+                    else
+                    {
+                        D3D11_BOX sbox = new() { Left = (uint)sl, Top = (uint)st, Front = 0, Right = (uint)(sl + cw), Bottom = (uint)(st + ch), Back = 1 };
+                        Context_CopySubresourceRegion(_ctx, dst.TexBgra, 0, (uint)dx, (uint)dy, 0, src.TexBgra, 0, &sbox);
+                    }
+
+                    var drect = new HvRdpRect(dx, dy, dx + cw, dy + ch);
+                    dst.MarkGpuAhead(drect);
+                    dst.RecordDirty(drect);
+                }
+            }
+            else if (src.CpuMirror is not null && dst.CpuMirror is not null)
+            {
+                int scratchStride = copyW * 4;
+                byte[] scratch = new byte[scratchStride * copyH];
+                for (int y = 0; y < copyH; y++)
+                {
+                    src.CpuMirror.AsSpan((st + y) * src.CpuStride + sl * 4, scratchStride)
+                        .CopyTo(scratch.AsSpan(y * scratchStride, scratchStride));
+                }
+
+                for (int i = 0; i < destPoints.Length; i++)
+                {
+                    var (dx, dy) = destPoints[i];
+                    if (dx < 0 || dy < 0 || dx >= dst.Width || dy >= dst.Height)
+                        continue;
+                    int cw = Math.Min(copyW, dst.Width - dx);
+                    int ch = Math.Min(copyH, dst.Height - dy);
+                    if (cw <= 0 || ch <= 0)
+                        continue;
+
+                    int rowBytes = cw * 4;
+                    for (int y = 0; y < ch; y++)
+                    {
+                        scratch.AsSpan(y * scratchStride, rowBytes)
+                            .CopyTo(dst.CpuMirror.AsSpan((dy + y) * dst.CpuStride + dx * 4, rowBytes));
+                    }
+
+                    dst.RecordDirty(new HvRdpRect(dx, dy, dx + cw, dy + ch));
+                }
+            }
+        }
+    }
+
+    public bool SurfaceToCache(ushort surfaceId, ulong cacheKey, ushort cacheSlot, HvRdpRect srcRect)
+    {
+        if (cacheSlot >= HvRdpLimits.MaxBitmapCacheSlots || srcRect.IsEmpty)
+            return false;
+
+        lock (_lock)
+        {
+            if (_disposed)
+                return false;
+
+            GfxSurface? s = FindSurfaceLocked(surfaceId);
+            if (s is null)
+                return true;
+
+            if (!CheckedRect.TryClamp(srcRect.Left, srcRect.Top, srcRect.Right, srcRect.Bottom, s.Width, s.Height, out HvRdpRect clamped) ||
+                clamped.Left != srcRect.Left || clamped.Top != srcRect.Top)
+            {
+                return true;
+            }
+
+            int w = clamped.Width;
+            int h = clamped.Height;
+            EnsureCacheSlotCapacityLocked(cacheSlot);
+
+            ref CacheSlot cs = ref _cache[cacheSlot];
+            bool needAlloc = _isHardwareD3D11
+                ? (cs.Texture == null || cs.Width != w || cs.Height != h)
+                : (cs.CpuPixels is null || cs.Width != w || cs.Height != h);
+
+            if (needAlloc)
+            {
+                long bytes = BgraBytes(w, h);
+                long replaced = BgraBytes(cs.Width, cs.Height);
+                long cacheLimit = (_confirmedCapsFlags & RdpgfxCapsFlags.SmallCache) != 0
+                    ? 16L * 1024L * 1024L
+                    : 100L * 1024L * 1024L;
+
+                if (_cacheBytes - replaced + bytes > cacheLimit ||
+                    _surfaceBytes + _cacheBytes - replaced + bytes > HvRdpLimits.MaxTotalSurfaceBytes)
+                {
+                    return false;
+                }
+
+                _cacheBytes -= replaced;
+                cs.Release();
+
+                if (_isHardwareD3D11)
+                {
+                    D3D11_TEXTURE2D_DESC td = new()
+                    {
+                        Width = (uint)w,
+                        Height = (uint)h,
+                        MipLevels = 1,
+                        ArraySize = 1,
+                        Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+                        Usage = D3D11_USAGE_DEFAULT,
+                        BindFlags = D3D11_BIND_SHADER_RESOURCE,
+                        CPUAccessFlags = 0,
+                        MiscFlags = 0,
+                    };
+
+                    if (Failed(Device_CreateTexture2D(_dev, in td, out cs.Texture)) || cs.Texture == null)
+                        return false;
+                }
+                else
+                {
+                    cs.CpuPixels = new byte[w * h * 4];
+                }
+
+                _cacheBytes += bytes;
+                cs.Width = (ushort)w;
+                cs.Height = (ushort)h;
+            }
+
+            if (_isHardwareD3D11 && cs.Texture != null)
+            {
+                D3D11_BOX sbox = new()
+                {
+                    Left = (uint)clamped.Left,
+                    Top = (uint)clamped.Top,
+                    Front = 0,
+                    Right = (uint)(clamped.Left + w),
+                    Bottom = (uint)(clamped.Top + h),
+                    Back = 1,
+                };
+                Context_CopySubresourceRegion(_ctx, cs.Texture, 0, 0, 0, 0, s.TexBgra, 0, &sbox);
+                cs.CacheKey = cacheKey;
+                cs.Occupied = true;
+            }
+            else if (!_isHardwareD3D11 && cs.CpuPixels is not null && s.CpuMirror is not null)
+            {
+                int rowBytes = w * 4;
+                for (int y = 0; y < h; y++)
+                {
+                    s.CpuMirror.AsSpan((clamped.Top + y) * s.CpuStride + clamped.Left * 4, rowBytes)
+                        .CopyTo(cs.CpuPixels.AsSpan(y * rowBytes, rowBytes));
+                }
+                cs.CacheKey = cacheKey;
+                cs.Occupied = true;
+            }
+
+            return true;
+        }
+    }
+
+    public void CacheToSurface(ushort cacheSlot, ushort surfaceId, ReadOnlySpan<(int X, int Y)> destPoints)
+    {
+        if (destPoints.IsEmpty)
+            return;
+
+        lock (_lock)
+        {
+            if (_disposed || cacheSlot >= _cache.Length)
+                return;
+
+            GfxSurface? dst = FindSurfaceLocked(surfaceId);
+            ref CacheSlot cs = ref _cache[cacheSlot];
+            if (dst is null || !cs.Occupied)
+                return;
+
+            for (int i = 0; i < destPoints.Length; i++)
+            {
+                var (dx, dy) = destPoints[i];
+                if (dx < 0 || dy < 0 || dx >= dst.Width || dy >= dst.Height)
+                    continue;
+
+                int cw = Math.Min(cs.Width, dst.Width - dx);
+                int ch = Math.Min(cs.Height, dst.Height - dy);
+                if (cw <= 0 || ch <= 0)
+                    continue;
+
+                if (_isHardwareD3D11 && cs.Texture != null)
+                {
+                    D3D11_BOX sbox = new() { Left = 0, Top = 0, Front = 0, Right = (uint)cw, Bottom = (uint)ch, Back = 1 };
+                    Context_CopySubresourceRegion(_ctx, dst.TexBgra, 0, (uint)dx, (uint)dy, 0, cs.Texture, 0, &sbox);
+                    var drect = new HvRdpRect(dx, dy, dx + cw, dy + ch);
+                    dst.MarkGpuAhead(drect);
+                    dst.RecordDirty(drect);
+                }
+                else if (!_isHardwareD3D11 && cs.CpuPixels is not null && dst.CpuMirror is not null)
+                {
+                    int srcStride = cs.Width * 4;
+                    int rowBytes = cw * 4;
+                    for (int y = 0; y < ch; y++)
+                    {
+                        cs.CpuPixels.AsSpan(y * srcStride, rowBytes)
+                            .CopyTo(dst.CpuMirror.AsSpan((dy + y) * dst.CpuStride + dx * 4, rowBytes));
+                    }
+                    dst.RecordDirty(new HvRdpRect(dx, dy, dx + cw, dy + ch));
+                }
+            }
+        }
+    }
+
+    public void EvictCacheEntry(ushort cacheSlot)
+    {
+        lock (_lock)
+        {
+            if (_disposed || cacheSlot >= _cache.Length)
+                return;
+
+            ref CacheSlot cs = ref _cache[cacheSlot];
+            _cacheBytes -= BgraBytes(cs.Width, cs.Height);
+            cs.Release();
+        }
+    }
+
+    public void WireToSurfaceUncompressed(ushort surfaceId, GfxSurfacePixelFormat format, HvRdpRect destRect, ReadOnlySpan<byte> bitmapData)
+    {
+        _recordCodecMask(RdpgfxObservedCodecBits.Uncompressed);
+        if (bitmapData.IsEmpty || destRect.IsEmpty)
+            return;
+
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+
+            GfxSurface? s = FindSurfaceLocked(surfaceId);
+            if (s is null)
+                return;
+
+            if (!CheckedRect.TryClamp(destRect.Left, destRect.Top, destRect.Right, destRect.Bottom, s.Width, s.Height, out HvRdpRect cr))
+                return;
+
+            int cmdWidth = destRect.Width;
+            int cmdHeight = destRect.Height;
+            int copyW = cr.Width;
+            int copyH = cr.Height;
+            long srcStride = (long)cmdWidth * 4L;
+            if (cmdWidth < copyW || cmdHeight < copyH || srcStride > int.MaxValue || bitmapData.Length < copyH * srcStride)
+                return;
+
+            if (!EnsureCpuMirrorLocked(s, cr, syncExisting: false) || s.CpuMirror is null)
+                return;
+
+            int srcStride32 = (int)srcStride;
+            int rowBytes = copyW * 4;
+            int offX = cr.Left - destRect.Left;
+            int offY = cr.Top - destRect.Top;
+
+            for (int y = 0; y < copyH; y++)
+            {
+                bitmapData.Slice((offY + y) * srcStride32 + offX * 4, rowBytes)
+                    .CopyTo(s.CpuMirror.AsSpan((cr.Top + y) * s.CpuStride + cr.Left * 4, rowBytes));
+            }
+
+            if (format == GfxSurfacePixelFormat.Xrgb8888 || s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888)
+                ForceOpaqueAlpha(s.CpuMirror, s.CpuStride, cr);
+
+            UploadCpuRectLocked(s, cr);
+            s.RecordDirty(cr);
+        }
+    }
+
+    public void WireToSurfaceAvc420(ushort surfaceId, ReadOnlySpan<HvRdpRect> regionRects, ReadOnlySpan<byte> annexB)
+    {
+        _recordCodecMask(RdpgfxObservedCodecBits.Avc420);
+        if (!_isHardwareD3D11 || annexB.IsEmpty)
+            return;
+
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+
+            GfxSurface? s = FindSurfaceLocked(surfaceId);
+            if (s is null)
+                return;
+
+            s.MainDecoder ??= new DxgiVideoMftDecoder();
+            int dec = s.MainDecoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.MainNv12, (uint)s.Width, (uint)s.Height, annexB);
+            if (dec > 0 && s.MainNv12.SrvY != null && s.MainNv12.SrvUV != null && !regionRects.IsEmpty)
+            {
+                void** srvs = stackalloc void*[2] { s.MainNv12.SrvY, s.MainNv12.SrvUV };
+                void* rtv = s.RtvBgra;
+                int mw = Math.Min(s.Width, (int)s.MainNv12.Width);
+                int mh = Math.Min(s.Height, (int)s.MainNv12.Height);
+
+                DrawShaderBegin(_psAvc420, 1, &rtv, 2, srvs, (uint)s.Width, (uint)s.Height);
+                for (int i = 0; i < regionRects.Length; i++)
+                {
+                    if (!CheckedRect.TryClamp(regionRects[i].Left, regionRects[i].Top, regionRects[i].Right, regionRects[i].Bottom, mw, mh, out HvRdpRect cr))
+                        continue;
+
+                    DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
+                    s.MarkGpuAhead(cr);
+                    s.RecordDirty(cr);
+                }
+                DrawShaderEnd();
+            }
+        }
+    }
+
+    public void WireToSurfaceHevc420(ushort surfaceId, ReadOnlySpan<HvRdpRect> regionRects, ReadOnlySpan<byte> annexB)
+    {
+        _recordCodecMask(RdpgfxObservedCodecBits.Hevc420);
+        if (!_isHardwareD3D11 || annexB.IsEmpty)
+            return;
+
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+
+            GfxSurface? s = FindSurfaceLocked(surfaceId);
+            if (s is null)
+                return;
+
+            s.HevcDecoder ??= new DxgiVideoMftDecoder();
+            int dec = s.HevcDecoder.DecodeHevcToNv12(_dev, _ctx, _dxgiMgr, ref s.HevcNv12, (uint)s.Width, (uint)s.Height, annexB);
+            if (dec > 0 && s.HevcNv12.SrvY != null && s.HevcNv12.SrvUV != null && !regionRects.IsEmpty)
+            {
+                void** srvs = stackalloc void*[2] { s.HevcNv12.SrvY, s.HevcNv12.SrvUV };
+                void* rtv = s.RtvBgra;
+                int mw = Math.Min(s.Width, (int)s.HevcNv12.Width);
+                int mh = Math.Min(s.Height, (int)s.HevcNv12.Height);
+
+                DrawShaderBegin(_psAvc420, 1, &rtv, 2, srvs, (uint)s.Width, (uint)s.Height);
+                for (int i = 0; i < regionRects.Length; i++)
+                {
+                    if (!CheckedRect.TryClamp(regionRects[i].Left, regionRects[i].Top, regionRects[i].Right, regionRects[i].Bottom, mw, mh, out HvRdpRect cr))
+                        continue;
+
+                    DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
+                    s.MarkGpuAhead(cr);
+                    s.RecordDirty(cr);
+                }
+                DrawShaderEnd();
+            }
+        }
+    }
+
+    public void WireToSurfaceAvc444(
+        ushort surfaceId,
+        bool isV2,
+        byte lc,
+        ReadOnlySpan<HvRdpRect> rects0,
+        ReadOnlySpan<byte> stream0,
+        ReadOnlySpan<HvRdpRect> rects1,
+        ReadOnlySpan<byte> stream1)
+    {
+        _recordCodecMask(RdpgfxObservedCodecBits.Avc444);
+        if (!_isHardwareD3D11)
+            return;
+
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+
+            GfxSurface? s = FindSurfaceLocked(surfaceId);
+            if (s is null || !EnsureSurfaceYuv444Locked(s))
+                return;
+
+            int decMain = 0;
+            int decAux = 0;
+
+            if (lc is 0 or 1 && !stream0.IsEmpty)
+            {
+                s.MainDecoder ??= new DxgiVideoMftDecoder();
+                decMain = s.MainDecoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.MainNv12, (uint)s.Width, (uint)s.Height, stream0);
+                if (decMain < 0)
+                    return;
+            }
+
+            ReadOnlySpan<HvRdpRect> auxRects = lc == 0 ? rects1 : rects0;
+            ReadOnlySpan<byte> auxStream = lc == 0 ? stream1 : stream0;
+            if (lc is 0 or 2 && !auxStream.IsEmpty)
+            {
+                s.AuxDecoder ??= new DxgiVideoMftDecoder();
+                decAux = s.AuxDecoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.AuxNv12, (uint)s.Width, (uint)s.Height, auxStream);
+                if (decAux < 0)
+                    return;
+            }
+
+            bool haveMain = decMain > 0 && s.MainNv12.SrvY != null && s.MainNv12.SrvUV != null;
+            bool haveAux = decAux > 0 && s.AuxNv12.SrvY != null && s.AuxNv12.SrvUV != null;
+
+            if (haveMain && !rects0.IsEmpty)
+            {
+                void** rtvs = stackalloc void*[3] { s.RtvY444, s.RtvU444, s.RtvV444 };
+                void** srvs = stackalloc void*[2] { s.MainNv12.SrvY, s.MainNv12.SrvUV };
+                int mw = Math.Min(s.Width, (int)s.MainNv12.Width);
+                int mh = Math.Min(s.Height, (int)s.MainNv12.Height);
+
+                DrawShaderBegin(_psAvc444Luma, 3, rtvs, 2, srvs, (uint)s.Width, (uint)s.Height);
+                for (int i = 0; i < rects0.Length; i++)
+                {
+                    if (CheckedRect.TryClamp(rects0[i].Left, rects0[i].Top, rects0[i].Right, rects0[i].Bottom, mw, mh, out HvRdpRect cr))
+                        DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
+                }
+                DrawShaderEnd();
+            }
+
+            if (haveAux && !auxRects.IsEmpty)
+            {
+                void** rtvs2 = stackalloc void*[2] { s.RtvU444, s.RtvV444 };
+                void** srvs2 = stackalloc void*[2] { s.AuxNv12.SrvY, s.AuxNv12.SrvUV };
+                int aw = Math.Min(s.Width, (int)s.AuxNv12.Width);
+                int ah = Math.Min(s.Height, (int)s.AuxNv12.Height);
+                uint alignedW = (uint)s.Width + (((uint)s.Width % 32u != 0u) ? (32u - ((uint)s.Width % 32u)) : 0u);
+                if (alignedW > s.AuxNv12.Width)
+                    alignedW = s.AuxNv12.Width;
+
+                if (isV2)
+                {
+                    DrawShaderBegin(_psAvc444ChromaV2, 2, rtvs2, 2, srvs2, (uint)s.Width, (uint)s.Height);
+                    for (int i = 0; i < auxRects.Length; i++)
+                    {
+                        if (CheckedRect.TryClamp(auxRects[i].Left, auxRects[i].Top, auxRects[i].Right, auxRects[i].Bottom, aw, ah, out HvRdpRect cr))
+                            DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, alignedW, 0);
+                    }
+                    DrawShaderEnd();
+                }
+                else
+                {
+                    void* rtvU = s.RtvU444;
+                    for (int i = 0; i < auxRects.Length; i++)
+                    {
+                        if (!CheckedRect.TryClamp(auxRects[i].Left, auxRects[i].Top, auxRects[i].Right, auxRects[i].Bottom, aw, ah, out HvRdpRect cr))
+                            continue;
+
+                        DrawShaderRect(_psAvc444ChromaV1, 2, rtvs2, 2, srvs2, cr, (uint)s.Width, (uint)s.Height, alignedW, 0);
+                        if (((cr.Bottom - cr.Top) & 15) != 0)
+                            DrawShaderRect(_psAvc444ChromaV1, 1, &rtvU, 2, srvs2, cr, (uint)s.Width, (uint)s.Height, alignedW, 1);
+                    }
+                }
+            }
+
+            if (haveMain || haveAux)
+            {
+                void** yuvSrvs = stackalloc void*[3] { s.SrvY444, s.SrvU444, s.SrvV444 };
+                void* rtvBgra = s.RtvBgra;
+                DrawShaderBegin(_psAvc444ToBgra, 1, &rtvBgra, 3, yuvSrvs, (uint)s.Width, (uint)s.Height);
+
+                if (haveMain)
+                {
+                    for (int i = 0; i < rects0.Length; i++)
+                    {
+                        if (CheckedRect.TryClamp(rects0[i].Left, rects0[i].Top, rects0[i].Right, rects0[i].Bottom, s.Width, s.Height, out HvRdpRect cr))
+                        {
+                            DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
+                            s.MarkGpuAhead(cr);
+                            s.RecordDirty(cr);
+                        }
+                    }
+                }
+
+                if (haveAux)
+                {
+                    uint compareBudget = 256u;
+                    for (int i = 0; i < auxRects.Length; i++)
+                    {
+                        if (!CheckedRect.TryClamp(auxRects[i].Left, auxRects[i].Top, auxRects[i].Right, auxRects[i].Bottom, s.Width, s.Height, out HvRdpRect cr))
+                            continue;
+
+                        bool covered = false;
+                        if (haveMain && compareBudget > 0)
+                        {
+                            for (int j = 0; j < rects0.Length; j++)
+                            {
+                                if (compareBudget-- == 0)
+                                    break;
+                                if (rects0[j].Contains(cr))
+                                {
+                                    covered = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (!covered)
+                        {
+                            DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
+                            s.MarkGpuAhead(cr);
+                            s.RecordDirty(cr);
+                        }
+                    }
+                }
+
+                DrawShaderEnd();
+            }
+        }
+    }
+
+    public void WireToSurfaceSoftwareCodec(
+        ushort surfaceId,
+        ushort codecId,
+        GfxSurfacePixelFormat format,
+        HvRdpRect destRect,
+        ReadOnlySpan<byte> data)
+    {
+        _ = format;
+        switch (codecId)
+        {
+            case RdpgfxCodecIds.ClearCodec:
+                _recordCodecMask(RdpgfxObservedCodecBits.ClearCodec);
+                break;
+            case RdpgfxCodecIds.CaProgressive:
+            case RdpgfxCodecIds.CaProgressiveV2:
+                _recordCodecMask(RdpgfxObservedCodecBits.Progressive);
+                break;
+            case RdpgfxCodecIds.Planar:
+                _recordCodecMask(RdpgfxObservedCodecBits.Planar);
+                break;
+            case RdpgfxCodecIds.CaVideo:
+                _recordCodecMask(RdpgfxObservedCodecBits.CaVideo);
+                break;
+        }
+
+        if (_softwareCodecs is null || data.IsEmpty)
+            return;
+
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+
+            GfxSurface? s = FindSurfaceLocked(surfaceId);
+            if (s is null)
+                return;
+
+            switch (codecId)
+            {
+                case RdpgfxCodecIds.ClearCodec:
+                {
+                    if (!CheckedRect.TryClamp(destRect.Left, destRect.Top, destRect.Right, destRect.Bottom, s.Width, s.Height, out HvRdpRect cr))
+                        return;
+
+                    bool syncExisting = _softwareCodecs.ClearCodecNeedsExistingPixels(data, destRect.Width, destRect.Height, cr);
+                    if (!EnsureCpuMirrorLocked(s, cr, syncExisting) || s.CpuMirror is null)
+                        return;
+
+                    if (_softwareCodecs.TryDecodeClearCodec(data, destRect.Width, destRect.Height, s.CpuMirror, s.CpuStride, s.PixelFormat, cr.Left, cr.Top, s.Width, s.Height))
+                    {
+                        UploadCpuRectLocked(s, cr);
+                        s.RecordDirty(cr);
+                    }
+                    else
+                    {
+                        s.MarkGpuAhead(cr);
+                    }
+                    break;
+                }
+
+                case RdpgfxCodecIds.CaProgressive:
+                case RdpgfxCodecIds.CaProgressiveV2:
+                {
+                    if (destRect.Left >= s.Width || destRect.Top >= s.Height)
+                        return;
+
+                    var fullR = new HvRdpRect(0, 0, s.Width, s.Height);
+                    if (!EnsureCpuMirrorLocked(s, fullR, syncExisting: true) || s.CpuMirror is null)
+                        return;
+
+                    var invalid = new Region16();
+                    if (_softwareCodecs.TryDecodeProgressive(
+                        surfaceId,
+                        _activeFrameId,
+                        isV2: codecId == RdpgfxCodecIds.CaProgressiveV2,
+                        data,
+                        s.CpuMirror,
+                        s.CpuStride,
+                        s.PixelFormat,
+                        s.Width,
+                        s.Height,
+                        destRect.Left,
+                        destRect.Top,
+                        invalid))
+                    {
+                        UploadRegion16Locked(s, invalid);
+                    }
+                    else
+                    {
+                        s.MarkGpuAhead(fullR);
+                    }
+                    break;
+                }
+
+                case RdpgfxCodecIds.Planar:
+                {
+                    if (!CheckedRect.TryClamp(destRect.Left, destRect.Top, destRect.Right, destRect.Bottom, s.Width, s.Height, out HvRdpRect cr))
+                        return;
+
+                    bool syncExisting = destRect.Width < cr.Width || destRect.Height < cr.Height;
+                    if (!EnsureCpuMirrorLocked(s, cr, syncExisting) || s.CpuMirror is null)
+                        return;
+
+                    if (_softwareCodecs.TryDecodePlanar(data, destRect.Width, destRect.Height, s.CpuMirror, s.CpuStride, s.PixelFormat, cr))
+                    {
+                        UploadCpuRectLocked(s, cr);
+                        s.RecordDirty(cr);
+                    }
+                    else
+                    {
+                        s.MarkGpuAhead(cr);
+                    }
+                    break;
+                }
+
+                case RdpgfxCodecIds.CaVideo:
+                {
+                    if (!CheckedRect.TryClamp(destRect.Left, destRect.Top, destRect.Right, destRect.Bottom, s.Width, s.Height, out HvRdpRect cr))
+                        return;
+
+                    if (!EnsureCpuMirrorLocked(s, cr, syncExisting: true) || s.CpuMirror is null)
+                        return;
+
+                    var invalid = new Region16();
+                    if (_softwareCodecs.TryDecodeRemoteFx(data, s.CpuMirror, s.CpuStride, s.PixelFormat, s.Width, s.Height, destRect.Left, destRect.Top, invalid))
+                        UploadRegion16Locked(s, invalid);
+                    else
+                        s.MarkGpuAhead(cr);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Returns the remaining timeout in milliseconds for an active post-<c>ResetGraphics</c> deferred frame gate,
+    /// or <see cref="Timeout.Infinite"/> (<c>-1</c>) if no gate is waiting (flushing immediately if the 800ms deadline has elapsed).
+    /// </summary>
+    public int GetResizeGateWaitTimeoutMs(ulong nowMs)
+    {
+        Action[]? gpuCallbacks = null;
+        bool wakeCpu = false;
+        (int W, int H)? gpuDims = null;
+        int waitMs = Timeout.Infinite;
+
+        lock (_lock)
+        {
+            if (!_disposed && _awaitingFullResizeFrame && _resizeDeferredPending)
+            {
+                ulong elapsed = nowMs >= _resizeGateStartMs ? (nowMs - _resizeGateStartMs) : 0;
+                if (elapsed < HvRdpLimits.ResizeGateTimeoutMs)
+                {
+                    int rem = (int)((ulong)HvRdpLimits.ResizeGateTimeoutMs - elapsed);
+                    waitMs = rem > 0 ? rem : 1;
+                }
+                else
+                {
+                    _resizeDeferredPending = false;
+                    PublishOutputLocked(nowMs, out gpuCallbacks, out wakeCpu, out gpuDims);
+                }
+            }
+        }
+
+        if (gpuDims.HasValue)
+            _onGpuOutputDimensionsReady?.Invoke(gpuDims.Value.W, gpuDims.Value.H);
+        if (wakeCpu)
+            _signalDispatcher();
+        if (gpuCallbacks is not null)
+            InvokeCallbacksSafely(gpuCallbacks);
+
+        return waitMs;
+    }
+
+    /// <summary>
+    /// Performs an on-demand GPU→CPU readback for <see cref="HvRdpSession.CaptureFrame"/> when GPU zero-copy is active,
+    /// while holding the previous lit frame if the 800ms post-resize black-frame gate is still active.
+    /// </summary>
+    public bool SyncGpuToCpuIfNeeded(ulong nowMs)
+    {
+        Action[]? gpuCallbacks = null;
+        bool wakeCpu = false;
+        (int W, int H)? gpuDims = null;
+        bool captured = false;
+
+        lock (_lock)
+        {
+            if (_disposed)
+                return false;
+
+            if (_awaitingFullResizeFrame)
+            {
+                if (_resizeDeferredPending && nowMs >= _resizeGateStartMs &&
+                    (nowMs - _resizeGateStartMs) >= HvRdpLimits.ResizeGateTimeoutMs)
+                {
+                    _resizeDeferredPending = false;
+                    PublishOutputLocked(nowMs, out gpuCallbacks, out wakeCpu, out gpuDims);
+                }
+
+                if (_awaitingFullResizeFrame)
+                    goto exit;
+            }
+
+            long seq = _pool.CurrentSequence;
+            if (!_hasMappedSurface || _syncedCpuSeq == seq)
+                goto exit;
+
+            GfxSurface? s = FindSurfaceLocked(_mappedSurfaceId);
+            if (s is not { HasContent: true })
+                goto exit;
+
+            var fullR = new HvRdpRect(0, 0, s.Width, s.Height);
+            if (!EnsureCpuMirrorLocked(s, fullR, syncExisting: false) ||
+                !ReadbackRectToCpuLocked(s, fullR) ||
+                s.CpuMirror is null)
+            {
+                goto exit;
+            }
+
+            s.GpuAheadValid = false;
+            _syncedCpuSeq = seq;
+            captured = _compositor.SubmitFrame(s.CpuMirror.AsSpan(0, s.CpuStride * s.Height), s.Width, s.Height, s.CpuStride, bottomUp: false);
+        }
+
+    exit:
+        if (gpuDims.HasValue)
+            _onGpuOutputDimensionsReady?.Invoke(gpuDims.Value.W, gpuDims.Value.H);
+        if (wakeCpu)
+            _signalDispatcher();
+        if (gpuCallbacks is not null)
+            InvokeCallbacksSafely(gpuCallbacks);
+
+        if (captured)
+        {
+            _ = _compositor.PromotePendingToFront();
+            return true;
+        }
+        return false;
+    }
+
+    private void PublishOutputLocked(
+        ulong nowMs,
+        out Action[]? gpuCallbacks,
+        out bool wakeCpu,
+        out (int W, int H)? gpuDimsReady)
+    {
+        gpuCallbacks = null;
+        wakeCpu = false;
+        gpuDimsReady = null;
+
+        if (!_hasMappedSurface)
+            return;
+
+        GfxSurface? s = FindSurfaceLocked(_mappedSurfaceId);
+        if (s is not { HasContent: true })
+            return;
+
+        int outW = Math.Min(_outputWidth > 0 ? _outputWidth : s.Width, HvRdpLimits.MaxSurfaceDimension);
+        int outH = Math.Min(_outputHeight > 0 ? _outputHeight : s.Height, HvRdpLimits.MaxSurfaceDimension);
+        if (outW <= 0 || outH <= 0)
+            return;
+
+        if (_awaitingFullResizeFrame)
+        {
+            ulong elapsed = nowMs >= _resizeGateStartMs ? (nowMs - _resizeGateStartMs) : 0;
+            bool exactSurface = s.OriginX == 0 && s.OriginY == 0 && s.Width == outW && s.Height == outH;
+            int tolX = outW / 10;
+            int tolY = outH / 10;
+            bool covered = exactSurface &&
+                           s.PaintMinX <= tolX && s.PaintMaxX >= outW - tolX &&
+                           s.PaintMinY <= tolY && s.PaintMaxY >= outH - tolY;
+            bool ready = covered && !SurfaceLooksTransitionalBlackLocked(s);
+
+            if (!ready && elapsed < HvRdpLimits.ResizeGateTimeoutMs)
+            {
+                _resizeDeferredPending = true;
+                wakeCpu = true; // Wake session dispatcher so it sleeps at most remaining gate ms
+                return;
+            }
+
+            _awaitingFullResizeFrame = false;
+            _resizeDeferredPending = false;
+            s.FrameDirtyFull = true;
+        }
+
+        if (_isHardwareD3D11)
+        {
+            _pool.GetDeliveryMode(outW, outH, out bool useGpu, out bool needsResize);
+            if (useGpu)
+            {
+                if (needsResize && !_pool.Resize(_dev, outW, outH))
+                    return;
+
+                if (_pool.TryPublish(_ctx, s.TexBgra, s.Width, s.Height, s.OriginX, s.OriginY, outW, outH, out gpuCallbacks))
+                {
+                    s.FrameDirtyCount = 0;
+                    s.FrameDirtyFull = false;
+                    gpuDimsReady = (outW, outH);
+                }
+                return;
+            }
+        }
+
+        // CPU fallback / no GPU subscriber path
+        if (s.FrameDirtyCount == 0 && !s.FrameDirtyFull)
+            return;
+
+        bool full = s.FrameDirtyFull || s.OriginX != 0 || s.OriginY != 0 || s.Width != outW || s.Height != outH;
+        if (full)
+        {
+            var fullR = new HvRdpRect(0, 0, s.Width, s.Height);
+            if (EnsureCpuMirrorLocked(s, fullR, syncExisting: false) &&
+                ReadbackRectToCpuLocked(s, fullR) &&
+                s.CpuMirror is not null)
+            {
+                s.GpuAheadValid = false;
+                s.FrameDirtyCount = 0;
+                s.FrameDirtyFull = false;
+                _syncedCpuSeq = _pool.AdvanceSequenceOnly();
+                if (_compositor.SubmitFrame(s.CpuMirror.AsSpan(0, s.CpuStride * s.Height), s.Width, s.Height, s.CpuStride, bottomUp: false))
+                    wakeCpu = true;
+            }
+            return;
+        }
+
+        int rcCount = s.FrameDirtyCount;
+        Span<HvRdpRect> rects = stackalloc HvRdpRect[rcCount];
+        s.FrameDirty.AsSpan(0, rcCount).CopyTo(rects);
+
+        HvRdpRect bounds = rects[0];
+        for (int i = 1; i < rcCount; i++)
+            bounds = bounds.UnionBounds(rects[i]);
+
+        if (EnsureCpuMirrorLocked(s, bounds, syncExisting: false) && s.CpuMirror is not null)
+        {
+            bool readbackOk = true;
+            for (int i = 0; i < rcCount; i++)
+            {
+                if (!ReadbackRectToCpuLocked(s, rects[i]))
+                {
+                    readbackOk = false;
+                    break;
+                }
+            }
+
+            if (readbackOk)
+            {
+                bool coveredGpuAhead = !s.GpuAheadValid;
+                if (!coveredGpuAhead)
+                {
+                    for (int i = 0; i < rcCount; i++)
+                    {
+                        if (rects[i].Contains(s.GpuAheadBox))
+                        {
+                            coveredGpuAhead = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (coveredGpuAhead)
+                    s.GpuAheadValid = false;
+
+                s.FrameDirtyCount = 0;
+                s.FrameDirtyFull = false;
+                _syncedCpuSeq = _pool.AdvanceSequenceOnly();
+                if (_compositor.SubmitFrameRegions(s.CpuMirror.AsSpan(0, s.CpuStride * s.Height), s.Width, s.Height, s.CpuStride, bottomUp: false, rects, forceFull: false))
+                    wakeCpu = true;
+            }
+        }
+    }
+
+    private bool SurfaceLooksTransitionalBlackLocked(GfxSurface s)
+    {
+        if (s.Width < 8 || s.Height < 8)
+            return false;
+
+        Span<int> xs =
+        [
+            s.Width / 6, (s.Width * 2) / 6,
+            (s.Width * 4) / 6, (s.Width * 5) / 6,
+            s.Width / 6, (s.Width * 2) / 6,
+            (s.Width * 4) / 6, (s.Width * 5) / 6,
+        ];
+        Span<int> ys =
+        [
+            s.Height / 6, (s.Height * 2) / 6,
+            s.Height / 6, (s.Height * 2) / 6,
+            (s.Height * 4) / 6, (s.Height * 5) / 6,
+            (s.Height * 4) / 6, (s.Height * 5) / 6,
+        ];
+
+        Span<bool> qLit = stackalloc bool[4];
+
+        if (_isHardwareD3D11)
+        {
+            if (s.TexBgra == null)
+                return false;
+
+            if (_probeTex == null)
+            {
+                D3D11_TEXTURE2D_DESC td = new()
+                {
+                    Width = 8,
+                    Height = 1,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+                    Usage = D3D11_USAGE_STAGING,
+                    BindFlags = 0,
+                    CPUAccessFlags = D3D11_CPU_ACCESS_READ,
+                    MiscFlags = 0,
+                };
+                if (Failed(Device_CreateTexture2D(_dev, in td, out _probeTex)) || _probeTex == null)
+                    return false;
+            }
+
+            for (int i = 0; i < 8; i++)
+            {
+                D3D11_BOX box = new()
+                {
+                    Left = (uint)xs[i],
+                    Top = (uint)ys[i],
+                    Front = 0,
+                    Right = (uint)(xs[i] + 1),
+                    Bottom = (uint)(ys[i] + 1),
+                    Back = 1,
+                };
+                Context_CopySubresourceRegion(_ctx, _probeTex, 0, (uint)i, 0, 0, s.TexBgra, 0, &box);
+            }
+
+            if (Failed(Context_Map(_ctx, _probeTex, 0, D3D11_MAP_READ, 0, out D3D11_MAPPED_SUBRESOURCE map)))
+                return false;
+
+            byte* p = (byte*)map.pData;
+            for (int i = 0; i < 8; i++)
+            {
+                byte* px = p + i * 4;
+                if (px[0] > 4 || px[1] > 4 || px[2] > 4)
+                    qLit[i / 2] = true;
+            }
+            Context_Unmap(_ctx, _probeTex, 0);
+        }
+        else if (s.CpuMirror is not null)
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                int off = ys[i] * s.CpuStride + xs[i] * 4;
+                if (s.CpuMirror[off] > 4 || s.CpuMirror[off + 1] > 4 || s.CpuMirror[off + 2] > 4)
+                    qLit[i / 2] = true;
+            }
+        }
+        else
+        {
+            return false;
+        }
+
+        // Reject full-black frames AND L-shaped transitional frames (old small desktop in TL, black in TR/BL/BR).
+        if (!qLit[0] && !qLit[1] && !qLit[2] && !qLit[3])
+            return true;
+        if (qLit[0] && (!qLit[1] || !qLit[2] || !qLit[3]))
+            return true;
+
+        return false;
+    }
+
+    private bool EnsureCpuMirrorLocked(GfxSurface s, HvRdpRect needRect, bool syncExisting)
+    {
+        if (s.CpuMirror is null)
+        {
+            s.CpuStride = s.Width * 4;
+            s.CpuMirror = new byte[s.CpuStride * s.Height];
+        }
+
+        if (!_isHardwareD3D11 || !syncExisting || !s.GpuAheadValid)
+            return true;
+
+        HvRdpRect ov = needRect.Intersect(s.GpuAheadBox);
+        if (!ov.IsEmpty)
+        {
+            if (!ReadbackRectToCpuLocked(s, ov))
+                return false;
+            if (ov.Contains(s.GpuAheadBox))
+                s.GpuAheadValid = false;
+        }
+
+        return true;
+    }
+
+    private bool ReadbackRectToCpuLocked(GfxSurface s, HvRdpRect rect)
+    {
+        if (!_isHardwareD3D11)
+            return s.CpuMirror is not null;
+        if (s.CpuMirror is null || s.TexBgra == null)
+            return false;
+
+        if (!CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, s.Width, s.Height, out HvRdpRect r))
+            return true;
+
+        int rw = r.Width;
+        int rh = r.Height;
+        if (!EnsureStagingLocked(rw, rh))
+            return false;
+
+        D3D11_BOX box = new()
+        {
+            Left = (uint)r.Left,
+            Top = (uint)r.Top,
+            Front = 0,
+            Right = (uint)r.Right,
+            Bottom = (uint)r.Bottom,
+            Back = 1,
+        };
+        Context_CopySubresourceRegion(_ctx, _stagingTex, 0, 0, 0, 0, s.TexBgra, 0, &box);
+
+        if (Failed(Context_Map(_ctx, _stagingTex, 0, D3D11_MAP_READ, 0, out D3D11_MAPPED_SUBRESOURCE map)))
+            return false;
+
+        byte* sp = (byte*)map.pData;
+        int rowBytes = rw * 4;
+        fixed (byte* dstBase = s.CpuMirror)
+        {
+            for (int y = 0; y < rh; y++)
+            {
+                Buffer.MemoryCopy(
+                    sp + (long)y * map.RowPitch,
+                    dstBase + (long)(r.Top + y) * s.CpuStride + (long)r.Left * 4,
+                    rowBytes,
+                    rowBytes);
+            }
+        }
+
+        Context_Unmap(_ctx, _stagingTex, 0);
+        return true;
+    }
+
+    private void UploadCpuRectLocked(GfxSurface s, HvRdpRect rect)
+    {
+        if (s.CpuMirror is null)
+            return;
+        if (!CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, s.Width, s.Height, out HvRdpRect r))
+            return;
+
+        if (s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888)
+            ForceOpaqueAlpha(s.CpuMirror, s.CpuStride, r);
+
+        if (!_isHardwareD3D11 || s.TexBgra == null)
+            return;
+
+        D3D11_BOX box = new()
+        {
+            Left = (uint)r.Left,
+            Top = (uint)r.Top,
+            Front = 0,
+            Right = (uint)r.Right,
+            Bottom = (uint)r.Bottom,
+            Back = 1,
+        };
+
+        fixed (byte* basePtr = s.CpuMirror)
+        {
+            byte* src = basePtr + (long)r.Top * s.CpuStride + (long)r.Left * 4;
+            Context_UpdateSubresource(_ctx, s.TexBgra, 0, &box, src, (uint)s.CpuStride, 0);
+        }
+    }
+
+    private void UploadRegion16Locked(GfxSurface s, Region16 region)
+    {
+        ReadOnlySpan<HvRdpRect> rects = region.Rectangles;
+        if (rects.IsEmpty)
+            return;
+
+        long sumArea = 0;
+        HvRdpRect bbox = default;
+        int valid = 0;
+
+        for (int i = 0; i < rects.Length; i++)
+        {
+            if (!CheckedRect.TryClamp(rects[i].Left, rects[i].Top, rects[i].Right, rects[i].Bottom, s.Width, s.Height, out HvRdpRect r))
+                continue;
+
+            sumArea += (long)r.Width * r.Height;
+            bbox = valid == 0 ? r : bbox.UnionBounds(r);
+            valid++;
+        }
+
+        if (valid == 0)
+            return;
+
+        long bboxArea = (long)bbox.Width * bbox.Height;
+        if (valid == 1 || sumArea == bboxArea)
+        {
+            UploadCpuRectLocked(s, bbox);
+            s.RecordDirty(bbox);
+            return;
+        }
+
+        bool havePending = false;
+        HvRdpRect pending = default;
+        for (int i = 0; i < rects.Length; i++)
+        {
+            if (!CheckedRect.TryClamp(rects[i].Left, rects[i].Top, rects[i].Right, rects[i].Bottom, s.Width, s.Height, out HvRdpRect rr))
+                continue;
+
+            if (havePending && rr.Left == pending.Left && rr.Right == pending.Right && rr.Top == pending.Bottom)
+            {
+                pending = new HvRdpRect(pending.Left, pending.Top, pending.Right, rr.Bottom);
+            }
+            else if (havePending && rr.Top == pending.Top && rr.Bottom == pending.Bottom && rr.Left == pending.Right)
+            {
+                pending = new HvRdpRect(pending.Left, pending.Top, rr.Right, pending.Bottom);
+            }
+            else
+            {
+                if (havePending)
+                {
+                    UploadCpuRectLocked(s, pending);
+                    s.RecordDirty(pending);
+                }
+                pending = rr;
+                havePending = true;
+            }
+        }
+
+        if (havePending)
+        {
+            UploadCpuRectLocked(s, pending);
+            s.RecordDirty(pending);
+        }
+    }
+
+    private bool EnsureStagingLocked(int w, int h)
+    {
+        if (_stagingTex != null && _stagingW >= w && _stagingH >= h)
+            return true;
+
+        SafeRelease(ref _stagingTex);
+        _stagingW = 0;
+        _stagingH = 0;
+
+        D3D11_TEXTURE2D_DESC td = new()
+        {
+            Width = (uint)w,
+            Height = (uint)h,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+            Usage = D3D11_USAGE_STAGING,
+            BindFlags = 0,
+            CPUAccessFlags = D3D11_CPU_ACCESS_READ,
+            MiscFlags = 0,
+        };
+
+        if (Failed(Device_CreateTexture2D(_dev, in td, out _stagingTex)) || _stagingTex == null)
+            return false;
+
+        _stagingW = w;
+        _stagingH = h;
+        return true;
+    }
+
+    private bool EnsureSurfaceYuv444Locked(GfxSurface s)
+    {
+        if (s.TexY444 != null && s.TexU444 != null && s.TexV444 != null &&
+            s.RtvY444 != null && s.RtvU444 != null && s.RtvV444 != null &&
+            s.SrvY444 != null && s.SrvU444 != null && s.SrvV444 != null)
+        {
+            return true;
+        }
+
+        s.FreeYuv444();
+        D3D11_TEXTURE2D_DESC td = new()
+        {
+            Width = (uint)s.Width,
+            Height = (uint)s.Height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = DXGI_FORMAT_R8_UNORM,
+            SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+            Usage = D3D11_USAGE_DEFAULT,
+            BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+            CPUAccessFlags = 0,
+            MiscFlags = 0,
+        };
+
+        if (Failed(Device_CreateTexture2D(_dev, in td, out s.TexY444)) ||
+            Failed(Device_CreateTexture2D(_dev, in td, out s.TexU444)) ||
+            Failed(Device_CreateTexture2D(_dev, in td, out s.TexV444)) ||
+            Failed(Device_CreateRenderTargetView(_dev, s.TexY444, out s.RtvY444)) ||
+            Failed(Device_CreateRenderTargetView(_dev, s.TexU444, out s.RtvU444)) ||
+            Failed(Device_CreateRenderTargetView(_dev, s.TexV444, out s.RtvV444)) ||
+            Failed(Device_CreateShaderResourceView(_dev, s.TexY444, null, out s.SrvY444)) ||
+            Failed(Device_CreateShaderResourceView(_dev, s.TexU444, null, out s.SrvU444)) ||
+            Failed(Device_CreateShaderResourceView(_dev, s.TexV444, null, out s.SrvV444)))
+        {
+            s.FreeYuv444();
+            return false;
+        }
+
+        return true;
+    }
+
+    private void DrawShaderBegin(void* ps, uint numRtv, void** rtvs, uint numSrv, void** srvs, uint surfW, uint surfH)
+    {
+        Context_RSSetState(_ctx, _rsNone);
+        D3D11_VIEWPORT vp = new()
+        {
+            TopLeftX = 0.0f,
+            TopLeftY = 0.0f,
+            Width = surfW,
+            Height = surfH,
+            MinDepth = 0.0f,
+            MaxDepth = 1.0f,
+        };
+        Context_RSSetViewports(_ctx, in vp);
+        Context_OMSetRenderTargets(_ctx, numRtv, rtvs, null);
+        Context_VSSetShader(_ctx, _vsQuad);
+        void* cb = _paramsCb;
+        Context_VSSetConstantBuffers(_ctx, 0, 1, &cb);
+        Context_PSSetShader(_ctx, ps);
+        Context_PSSetConstantBuffers(_ctx, 0, 1, &cb);
+        if (numSrv > 0)
+            Context_PSSetShaderResources(_ctx, 0, numSrv, srvs);
+        Context_IASetPrimitiveTopology(_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    }
+
+    private void DrawShaderQuad(HvRdpRect rect, uint surfW, uint surfH, uint extraZ, uint extraW)
+    {
+        if (rect.IsEmpty)
+            return;
+
+        GfxParamsCB cb = new()
+        {
+            DstLeft = (uint)rect.Left,
+            DstTop = (uint)rect.Top,
+            DstRight = (uint)rect.Right,
+            DstBottom = (uint)rect.Bottom,
+            SurfW = surfW,
+            SurfH = surfH,
+            ExtraZ = extraZ,
+            ExtraW = extraW,
+        };
+        Context_UpdateSubresource(_ctx, _paramsCb, 0, null, &cb, 0, 0);
+        Context_Draw(_ctx, 4, 0);
+    }
+
+    private void DrawShaderEnd()
+    {
+        void** nullViews = stackalloc void*[4] { null, null, null, null };
+        Context_PSSetShaderResources(_ctx, 0, 4, nullViews);
+        Context_OMSetRenderTargets(_ctx, 4, nullViews, null);
+    }
+
+    private void DrawShaderRect(void* ps, uint numRtv, void** rtvs, uint numSrv, void** srvs, HvRdpRect rect, uint surfW, uint surfH, uint extraZ, uint extraW)
+    {
+        if (rect.IsEmpty)
+            return;
+        DrawShaderBegin(ps, numRtv, rtvs, numSrv, srvs, surfW, surfH);
+        DrawShaderQuad(rect, surfW, surfH, extraZ, extraW);
+        DrawShaderEnd();
+    }
+
+    private bool TryInitD3D11()
+    {
+        if (!EnsureLoaded())
+            return false;
+
+        Span<uint> levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
+        int hr = E_FAIL;
+
+        void* preferred = PickDisplayHardwareAdapter();
+        if (preferred != null)
+        {
+            hr = D3D11CreateDevice(preferred, D3D_DRIVER_TYPE_UNKNOWN, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, out _dev, out _, out _ctx);
+            if (Failed(hr))
+                hr = D3D11CreateDevice(preferred, D3D_DRIVER_TYPE_UNKNOWN, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out _dev, out _, out _ctx);
+            SafeRelease(ref preferred);
+        }
+
+        if (Failed(hr))
+            hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, out _dev, out _, out _ctx);
+        if (Failed(hr))
+            hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out _dev, out _, out _ctx);
+        if (Failed(hr))
+            hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out _dev, out _, out _ctx);
+
+        if (Failed(hr) || _dev == null || _ctx == null)
+            return false;
+
+        if (Succeeded(QueryInterface(_dev, IID_ID3D10Multithread, out void* mt)) && mt != null)
+        {
+            Multithread_SetProtected(mt, true);
+            SafeRelease(ref mt);
+        }
+
+        if (Succeeded(QueryInterface(_dev, IID_IDXGIDevice, out void* dxgiDev)) && dxgiDev != null)
+        {
+            if (Succeeded(DxgiDevice_GetAdapter(dxgiDev, out void* adapter)) && adapter != null)
+            {
+                if (Succeeded(Adapter_GetDesc(adapter, out DXGI_ADAPTER_DESC desc)))
+                    _adapterLuid = desc.AdapterLuid.ToInt64();
+                SafeRelease(ref adapter);
+            }
+            SafeRelease(ref dxgiDev);
+        }
+
+        hr = Device_CreateVertexShader(_dev, HlslShaders.VsQuad, out _vsQuad);
+        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsSolidFill, out _psSolidFill);
+        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsAvc420, out _psAvc420);
+        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsAvc444Luma, out _psAvc444Luma);
+        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ChromaV1, out _psAvc444ChromaV1);
+        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ChromaV2, out _psAvc444ChromaV2);
+        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ToBgra, out _psAvc444ToBgra);
+
+        D3D11_RASTERIZER_DESC rd = new()
+        {
+            FillMode = D3D11_FILL_SOLID,
+            CullMode = D3D11_CULL_NONE,
+            DepthClipEnable = 1,
+        };
+        hr |= Device_CreateRasterizerState(_dev, in rd, out _rsNone);
+
+        D3D11_BUFFER_DESC cbd = new()
+        {
+            ByteWidth = (uint)sizeof(GfxParamsCB),
+            Usage = D3D11_USAGE_DEFAULT,
+            BindFlags = D3D11_BIND_CONSTANT_BUFFER,
+        };
+        hr |= Device_CreateBuffer(_dev, in cbd, out _paramsCb);
+
+        if (Failed(hr))
+            return false;
+
+        if (IsMediaFoundationLoaded && Succeeded(MFStartup()))
+        {
+            _mfStarted = true;
+            if (Succeeded(MFCreateDXGIDeviceManager(out _resetToken, out _dxgiMgr)) && _dxgiMgr != null &&
+                Succeeded(DxgiManager_ResetDevice(_dxgiMgr, _dev, _resetToken)))
+            {
+                _canDxgiMft = true;
+            }
+        }
+
+        return true;
+    }
+
+    private GfxSurface? FindSurfaceLocked(ushort surfaceId)
+    {
+        for (int i = 0; i < _surfaces.Count; i++)
+        {
+            if (_surfaces[i].SurfaceId == surfaceId)
+                return _surfaces[i];
+        }
+        return null;
+    }
+
+    private void EnsureCacheSlotCapacityLocked(ushort slot)
+    {
+        if (slot < _cache.Length)
+            return;
+        int nextCap = Math.Max(64, _cache.Length);
+        while (nextCap <= slot)
+            nextCap *= 2;
+        if (nextCap > HvRdpLimits.MaxBitmapCacheSlots)
+            nextCap = HvRdpLimits.MaxBitmapCacheSlots;
+        Array.Resize(ref _cache, nextCap);
+    }
+
+    private void FreeAllSurfacesLocked()
+    {
+        for (int i = 0; i < _surfaces.Count; i++)
+        {
+            _softwareCodecs?.DeleteSurfaceContext(_surfaces[i].SurfaceId);
+            _surfaces[i].Dispose();
+        }
+        _surfaces.Clear();
+        _surfaceBytes = 0;
+    }
+
+    private void EvictAllCacheLocked()
+    {
+        for (int i = 0; i < _cache.Length; i++)
+            _cache[i].Release();
+        _cacheBytes = 0;
+    }
+
+    private static bool IsValidSurfaceSize(int width, int height) =>
+        width > 0 && height > 0 &&
+        width <= HvRdpLimits.MaxSurfaceDimension &&
+        height <= HvRdpLimits.MaxSurfaceDimension &&
+        BgraBytes(width, height) <= HvRdpLimits.MaxFrameBufferBytes;
+
+    private static long BgraBytes(int width, int height) => (long)width * height * 4L;
+
+    private static void ForceOpaqueAlpha(byte[] buffer, int stride, HvRdpRect rect)
+    {
+        if (rect.IsEmpty)
+            return;
+
+        fixed (byte* basePtr = buffer)
+        {
+            int count = rect.Width;
+            for (int y = rect.Top; y < rect.Bottom; y++)
+            {
+                uint* p32 = (uint*)(basePtr + (long)y * stride + (long)rect.Left * 4);
+                int x = 0;
+                if (((nuint)p32 & 7u) != 0 && x < count)
+                    p32[x++] |= 0xFF000000u;
+
+                ulong* p64 = (ulong*)(p32 + x);
+                int pairs = (count - x) >> 1;
+                for (int i = 0; i < pairs; i++)
+                    p64[i] |= 0xFF000000FF000000UL;
+
+                x += pairs << 1;
+                if (x < count)
+                    p32[x] |= 0xFF000000u;
+            }
+        }
+    }
+
+    private static void InvokeCallbacksSafely(Action[] callbacks)
+    {
+        for (int i = 0; i < callbacks.Length; i++)
+        {
+            try { callbacks[i](); } catch { }
+        }
+    }
+
+    private void ReleaseD3D11Objects()
+    {
+        SafeRelease(ref _stagingTex);
+        SafeRelease(ref _probeTex);
+        SafeRelease(ref _paramsCb);
+        SafeRelease(ref _rsNone);
+        SafeRelease(ref _psAvc444ToBgra);
+        SafeRelease(ref _psAvc444ChromaV2);
+        SafeRelease(ref _psAvc444ChromaV1);
+        SafeRelease(ref _psAvc444Luma);
+        SafeRelease(ref _psAvc420);
+        SafeRelease(ref _psSolidFill);
+        SafeRelease(ref _vsQuad);
+        SafeRelease(ref _dxgiMgr);
+
+        if (_mfStarted)
+        {
+            _ = MFShutdown();
+            _mfStarted = false;
+        }
+
+        if (_ctx != null)
+        {
+            Context_ClearState(_ctx);
+            Context_Flush(_ctx);
+        }
+
+        SafeRelease(ref _ctx);
+        SafeRelease(ref _dev);
+    }
+
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+
+            _pool.Dispose();
+            FreeAllSurfacesLocked();
+            EvictAllCacheLocked();
+            _softwareCodecs?.Dispose();
+            ReleaseD3D11Objects();
+        }
+    }
+
+    private sealed class UnsupportedGpuSubscription : IDisposable, IHvRdpGpuFrameReader
+    {
+        public HvRdpGpuFrame? TakeLatest() => null;
+        public ulong RequestCpu() => 0;
+        public void Dispose() { }
+    }
+
+    private sealed class GpuFrameSubscription(GfxSurfacePipeline owner, Action callback) : IDisposable, IHvRdpGpuFrameReader
+    {
+        private int _disposed;
+
+        public HvRdpGpuFrame? TakeLatest()
+            => Volatile.Read(ref _disposed) == 0 ? owner._pool.TakeLatest() : null;
+
+        public ulong RequestCpu()
+            => Volatile.Read(ref _disposed) == 0 ? owner.RequestCpuFromSubscriber() : 0;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                owner.UnsubscribeGpuSubscriber(callback);
+        }
+    }
+}

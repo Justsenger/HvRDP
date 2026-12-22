@@ -1,5 +1,7 @@
+using HvRDP.Graphics.D3D11;
 using HvRDP.Memory;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using static HvRDP.Graphics.D3D11.D3D11ComInterop;
 
 namespace HvRDP.LiveHlkTests;
 
@@ -131,6 +133,193 @@ public sealed class LiveEnvironmentSmokeTests
 
         Assert.AreEqual(baselineAllocs, FrameLeasePool.ActiveUnmanagedAllocations, "Unmanaged frame pool allocation count leaked!");
         Assert.AreEqual(baselineBytes, FrameLeasePool.TotalAllocatedUnmanagedBytes, "Unmanaged frame pool byte count leaked!");
+    }
+
+    [TestMethod]
+    public async Task LiveVm_EnhancedSessionFrameRate_D3D11ZeroCopyGpuAndCaptureFrame()
+    {
+        string? rawVmId = Environment.GetEnvironmentVariable("HVRDP_LIVE_VM_ID");
+        if (string.IsNullOrWhiteSpace(rawVmId) || !Guid.TryParse(rawVmId, out Guid vmId))
+            return;
+
+        long baselineAllocs = FrameLeasePool.ActiveUnmanagedAllocations;
+        long baselineBytes = FrameLeasePool.TotalAllocatedUnmanagedBytes;
+
+        var tap = new DiagnosticPacketTap();
+        var connectedTcs = new TaskCompletionSource<HvRdpConnectedInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gpuFrameTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnectedTcs = new TaskCompletionSource<HvRdpDisconnectInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var session = new HvRdpSession(new HvRdpSessionOptions
+        {
+            VmId = vmId,
+            EnhancedMode = true,
+            Width = 1024,
+            Height = 768,
+            Quality = HvRdpQualityMode.FrameRate,
+            ConnectTimeout = TimeSpan.FromSeconds(20),
+            PacketTap = tap,
+        });
+
+        session.Connected += info => connectedTcs.TrySetResult(info);
+        session.Disconnected += info => disconnectedTcs.TrySetResult(info);
+
+        int gpuSignals = 0;
+        using IDisposable gpuSub = session.SubscribeGpuFrames(
+            () => gpuFrameTcs.TrySetResult(Interlocked.Increment(ref gpuSignals)),
+            out IHvRdpGpuFrameReader gpuReader);
+
+        try
+        {
+            session.Start();
+
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            Task firstConnectOrDisc = await Task.WhenAny(connectedTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+            if (firstConnectOrDisc == disconnectedTcs.Task)
+            {
+                HvRdpDisconnectInfo earlyDisc = await disconnectedTcs.Task;
+                Assert.Fail($"Enhanced session disconnected before Connected: {earlyDisc} | Trace={tap.DumpSummary()}");
+            }
+
+            HvRdpConnectedInfo connected = await connectedTcs.Task;
+            Assert.IsTrue(connected.EnhancedMode);
+
+            Task gpuOrDisc = await Task.WhenAny(gpuFrameTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+            if (gpuOrDisc == disconnectedTcs.Task)
+            {
+                HvRdpDisconnectInfo midDisc = await disconnectedTcs.Task;
+                Assert.Fail($"Enhanced session disconnected before first GPU frame: {midDisc} | Trace={tap.DumpSummary()}");
+            }
+
+            // Wait up to 4s for a non-black GPU frame (nudging pointer if display was asleep)
+            long nonBlackGpuPixels = 0;
+            int gpuWidth = 0;
+            int gpuHeight = 0;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                using (HvRdpGpuFrame? gf = gpuReader.TakeLatest())
+                {
+                    if (gf is not null)
+                    {
+                        gpuWidth = gf.Width;
+                        gpuHeight = gf.Height;
+                        nonBlackGpuPixels = ReadSharedGpuFrameNonBlackCount(gf);
+                        if (nonBlackGpuPixels > 64)
+                            break;
+                    }
+                }
+
+                _ = session.Input.SendPointer(300, 300);
+                await Task.Delay(80, timeoutCts.Token);
+            }
+
+            Assert.IsGreaterThan(0u, session.NegotiatedGfxVersion, $"Expected negotiated rdpgfx version > 0. Trace={tap.DumpSummary()}");
+            Assert.IsGreaterThan(0u, session.ObservedGfxCodecMask, $"Expected hardware/software rdpgfx codec mask > 0. Trace={tap.DumpSummary()}");
+            Assert.IsGreaterThan(0, gpuWidth);
+            Assert.IsGreaterThan(0, gpuHeight);
+            Assert.IsGreaterThan(64L, nonBlackGpuPixels, $"Expected non-black zero-copy GPU texture pixels (ver=0x{session.NegotiatedGfxVersion:X8}, mask=0x{session.ObservedGfxCodecMask:X2}).");
+
+            // Verify on-demand CaptureFrame() works seamlessly during active zero-copy GPU delivery
+            using (HvRdpFrame? snap = session.CaptureFrame())
+            {
+                Assert.IsNotNull(snap);
+                Assert.AreEqual(gpuWidth, snap.Width);
+                Assert.AreEqual(gpuHeight, snap.Height);
+                Assert.IsGreaterThan(64L, CountNonBlackPixels(snap.Pixels));
+            }
+        }
+        finally
+        {
+            await session.DisposeAsync();
+        }
+
+        HvRdpDisconnectInfo disc = await disconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(disc.CancelledByCaller || disc.ErrorCode == HvRdpErrorCode.None, $"Unexpected disconnect: {disc}");
+
+        Assert.AreEqual(baselineAllocs, FrameLeasePool.ActiveUnmanagedAllocations, "Unmanaged frame pool allocation count leaked!");
+        Assert.AreEqual(baselineBytes, FrameLeasePool.TotalAllocatedUnmanagedBytes, "Unmanaged frame pool byte count leaked!");
+    }
+
+    private static unsafe long ReadSharedGpuFrameNonBlackCount(HvRdpGpuFrame gf)
+    {
+        Span<uint> levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
+        int hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out void* cdev, out _, out void* cctx);
+        if (Failed(hr))
+            hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out cdev, out _, out cctx);
+        if (Failed(hr) || cdev == null || cctx == null)
+            return 0;
+
+        void* dev1 = null;
+        void* sharedTex = null;
+        void* mutex = null;
+        void* stg = null;
+        try
+        {
+            if (Failed(QueryInterface(cdev, IID_ID3D11Device1, out dev1)) || dev1 == null ||
+                Failed(Device1_OpenSharedResource1(dev1, gf.TextureHandle.DangerousGetHandle(), IID_ID3D11Texture2D, out sharedTex)) || sharedTex == null ||
+                Failed(QueryInterface(sharedTex, IID_IDXGIKeyedMutex, out mutex)) || mutex == null)
+            {
+                return 0;
+            }
+
+            Texture2D_GetDesc(sharedTex, out D3D11_TEXTURE2D_DESC sd);
+            if (KeyedMutex_AcquireSync(mutex, gf.ReadKey, 1000) != S_OK)
+                return 0;
+
+            try
+            {
+                D3D11_TEXTURE2D_DESC stgd = sd;
+                stgd.Usage = D3D11_USAGE_STAGING;
+                stgd.BindFlags = 0;
+                stgd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                stgd.MiscFlags = 0;
+                if (Failed(Device_CreateTexture2D(cdev, in stgd, out stg)) || stg == null ||
+                    Failed(Context_Map(cctx, BuildCopiedStaging(cctx, stg, sharedTex), 0, D3D11_MAP_READ, 0, out D3D11_MAPPED_SUBRESOURCE map)))
+                {
+                    return 0;
+                }
+
+                try
+                {
+                    long nonBlack = 0;
+                    byte* basePtr = (byte*)map.pData;
+                    for (uint y = 0; y < sd.Height; y++)
+                    {
+                        byte* row = basePtr + y * map.RowPitch;
+                        for (uint x = 0; x < sd.Width; x++)
+                        {
+                            if ((row[x * 4] | row[x * 4 + 1] | row[x * 4 + 2]) != 0)
+                                nonBlack++;
+                        }
+                    }
+                    return nonBlack;
+                }
+                finally
+                {
+                    Context_Unmap(cctx, stg, 0);
+                }
+            }
+            finally
+            {
+                _ = KeyedMutex_ReleaseSync(mutex, gf.ReturnKey);
+            }
+        }
+        finally
+        {
+            SafeRelease(ref stg);
+            SafeRelease(ref mutex);
+            SafeRelease(ref sharedTex);
+            SafeRelease(ref dev1);
+            SafeRelease(ref cctx);
+            SafeRelease(ref cdev);
+        }
+
+        static void* BuildCopiedStaging(void* ctx, void* dstStg, void* srcShared)
+        {
+            Context_CopyResource(ctx, dstStg, srcShared);
+            return dstStg;
+        }
     }
 
     private static long CountNonBlackPixels(ReadOnlySpan<byte> bgra)
