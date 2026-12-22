@@ -1,0 +1,335 @@
+namespace HvRDP.Memory;
+
+internal enum OutboundCommandKind : byte
+{
+    ScanCode = 1,
+    AbsolutePointer = 2,
+    DisplayResize = 3,
+    ClipboardPayload = 4,
+    KeyboardSync = 5,
+    PauseKey = 6,
+    AudioInputPcm = 7,
+    UnicodeKey = 9,
+    RelativePointer = 10,
+    RawChannelWrite = 20,
+    GfxFrameAck = 21,
+}
+
+internal struct OutboundCommand
+{
+    public OutboundCommandKind Kind;
+    public ushort Code;
+    public ushort X;
+    public ushort Y;
+    public short DeltaX;
+    public short DeltaY;
+    public short Wheel;
+    public HvRdpPointerButton Button;
+    public bool Extended;
+    public bool Down;
+    public uint AuxA;
+    public uint AuxB;
+    public ushort ChannelId;
+    public byte[]? Payload;
+
+    public readonly bool IsPureAbsoluteMove =>
+        Kind == OutboundCommandKind.AbsolutePointer &&
+        Button == HvRdpPointerButton.None &&
+        Wheel == 0;
+
+    public readonly bool IsPureRelativeMove =>
+        Kind == OutboundCommandKind.RelativePointer &&
+        Button == HvRdpPointerButton.None &&
+        Wheel == 0;
+}
+
+/// <summary>
+/// Bounded 256-slot outbound input &amp; control queue with pure mouse-move coalescing,
+/// engine-level scan-code normalization (Bug #3), and shrink-resize button-UP protection (Bug #9).
+/// Key press/release and mouse button clicks are never dropped or overwritten by mouse moves.
+/// </summary>
+internal sealed class BoundedInputQueue : IDisposable
+{
+    private readonly object _gate = new();
+    private readonly OutboundCommand[] _ring = new OutboundCommand[HvRdpLimits.InputQueueCapacity];
+    private readonly SemaphoreSlim _signal = new(0, int.MaxValue);
+    private int _head;
+    private int _count;
+    private int _queuedPayloadBytes;
+    private bool _closed;
+
+    public int Count
+    {
+        get { lock (_gate) return _count; }
+    }
+
+    /// <summary>
+    /// Normalizes PC AT scan codes before transmission (Bug #3 fix):
+    /// Right Shift (<c>0x36</c>) and NumLock (<c>0x45</c>) MUST NOT set <c>KBDFLAGS_EXTENDED</c>,
+    /// because Windows guests ignore <c>0xE036</c> and <c>0xE045</c>.
+    /// </summary>
+    public static void NormalizeScanCode(ushort scanCode, ref bool extended)
+    {
+        if (scanCode is 0x36 or 0x45)
+            extended = false;
+    }
+
+    public static bool ValidateAndClampPointer(
+        ref ushort x,
+        ref ushort y,
+        HvRdpPointerButton button,
+        bool down,
+        short wheel,
+        int desktopWidth,
+        int desktopHeight)
+    {
+        if (desktopWidth <= 0 || desktopHeight <= 0)
+            return false;
+        if (button is not (HvRdpPointerButton.None or HvRdpPointerButton.Left or HvRdpPointerButton.Right or HvRdpPointerButton.Middle))
+            return false;
+        if (wheel is < -255 or > 255)
+            return false;
+        if (wheel != 0 && button != HvRdpPointerButton.None)
+            return false;
+        if (down && button == HvRdpPointerButton.None)
+            return false;
+
+        bool isButtonRelease = button != HvRdpPointerButton.None && !down;
+        if (!isButtonRelease && (x >= desktopWidth || y >= desktopHeight))
+            return false;
+
+        // Bug #9 fix: button-UP releases outside current dimensions after a window shrink are allowed and clamped.
+        if (x >= desktopWidth)
+            x = (ushort)(desktopWidth - 1);
+        if (y >= desktopHeight)
+            y = (ushort)(desktopHeight - 1);
+        return true;
+    }
+
+    public static bool ValidateRelativePointer(
+        HvRdpPointerButton button,
+        bool down,
+        short wheel,
+        int desktopWidth,
+        int desktopHeight)
+    {
+        if (desktopWidth <= 0 || desktopHeight <= 0)
+            return false;
+        if (button is not (HvRdpPointerButton.None or HvRdpPointerButton.Left or HvRdpPointerButton.Right or HvRdpPointerButton.Middle))
+            return false;
+        if (wheel is < -255 or > 255)
+            return false;
+        if (wheel != 0 && button != HvRdpPointerButton.None)
+            return false;
+        if (down && button == HvRdpPointerButton.None)
+            return false;
+        return true;
+    }
+
+    public bool TryEnqueueScanCode(ushort scanCode, bool extended, bool down)
+    {
+        if (scanCode is 0 or > 255)
+            return false;
+        NormalizeScanCode(scanCode, ref extended);
+
+        return TryEnqueue(new OutboundCommand
+        {
+            Kind = OutboundCommandKind.ScanCode,
+            Code = scanCode,
+            Extended = extended,
+            Down = down,
+        });
+    }
+
+    public bool TryEnqueueScanCodes(ReadOnlySpan<HvRdpKeyEvent> events)
+    {
+        if (events.IsEmpty || events.Length > 128)
+            return false;
+        for (int i = 0; i < events.Length; i++)
+        {
+            if (events[i].ScanCode is 0 or > 255)
+                return false;
+        }
+
+        int enqueued = 0;
+        lock (_gate)
+        {
+            if (_closed || _count + events.Length > HvRdpLimits.InputQueueCapacity)
+                return false;
+
+            for (int i = 0; i < events.Length; i++)
+            {
+                var ev = events[i];
+                bool ext = ev.Extended;
+                NormalizeScanCode(ev.ScanCode, ref ext);
+                int idx = (_head + _count) % HvRdpLimits.InputQueueCapacity;
+                _ring[idx] = new OutboundCommand
+                {
+                    Kind = OutboundCommandKind.ScanCode,
+                    Code = ev.ScanCode,
+                    Extended = ext,
+                    Down = ev.Down,
+                };
+                _count++;
+                enqueued++;
+            }
+        }
+
+        _signal.Release(enqueued);
+        return true;
+    }
+
+    public bool TryEnqueueAbsolutePointer(
+        ushort x,
+        ushort y,
+        HvRdpPointerButton button,
+        bool down,
+        short wheel,
+        int desktopWidth,
+        int desktopHeight)
+    {
+        if (!ValidateAndClampPointer(ref x, ref y, button, down, wheel, desktopWidth, desktopHeight))
+            return false;
+
+        return TryEnqueue(new OutboundCommand
+        {
+            Kind = OutboundCommandKind.AbsolutePointer,
+            X = x,
+            Y = y,
+            Button = button,
+            Down = down,
+            Wheel = wheel,
+        });
+    }
+
+    public bool TryEnqueueRelativePointer(
+        short dx,
+        short dy,
+        HvRdpPointerButton button,
+        bool down,
+        short wheel,
+        int desktopWidth,
+        int desktopHeight)
+    {
+        if (!ValidateRelativePointer(button, down, wheel, desktopWidth, desktopHeight))
+            return false;
+
+        return TryEnqueue(new OutboundCommand
+        {
+            Kind = OutboundCommandKind.RelativePointer,
+            DeltaX = dx,
+            DeltaY = dy,
+            Button = button,
+            Down = down,
+            Wheel = wheel,
+        });
+    }
+
+    public bool TryEnqueue(in OutboundCommand command)
+    {
+        int payloadLen = command.Payload?.Length ?? 0;
+        bool releaseSignal = false;
+
+        lock (_gate)
+        {
+            if (_closed)
+                return false;
+
+            if (_count > 0)
+            {
+                int tailIdx = (_head + _count - 1) % HvRdpLimits.InputQueueCapacity;
+                ref var tail = ref _ring[tailIdx];
+                if (command.IsPureAbsoluteMove && tail.IsPureAbsoluteMove)
+                {
+                    tail.X = command.X;
+                    tail.Y = command.Y;
+                    return true;
+                }
+                if (command.IsPureRelativeMove && tail.IsPureRelativeMove)
+                {
+                    tail.DeltaX = (short)Math.Clamp(tail.DeltaX + command.DeltaX, short.MinValue, short.MaxValue);
+                    tail.DeltaY = (short)Math.Clamp(tail.DeltaY + command.DeltaY, short.MinValue, short.MaxValue);
+                    return true;
+                }
+            }
+
+            if (_count >= HvRdpLimits.InputQueueCapacity)
+                return false;
+            if (payloadLen > HvRdpLimits.MaxClipboardSnapshotBytes - _queuedPayloadBytes)
+                return false;
+
+            int idx = (_head + _count) % HvRdpLimits.InputQueueCapacity;
+            _ring[idx] = command;
+            _count++;
+            _queuedPayloadBytes += payloadLen;
+            releaseSignal = true;
+        }
+
+        if (releaseSignal)
+            _signal.Release();
+        return true;
+    }
+
+    public bool TryDequeue(out OutboundCommand command)
+    {
+        lock (_gate)
+        {
+            if (_count == 0)
+            {
+                command = default;
+                return false;
+            }
+
+            command = _ring[_head];
+            _ring[_head] = default;
+            _head = (_head + 1) % HvRdpLimits.InputQueueCapacity;
+            _count--;
+            if (command.Payload is not null)
+                _queuedPayloadBytes -= command.Payload.Length;
+            return true;
+        }
+    }
+
+    public async ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            lock (_gate)
+            {
+                if (_count > 0)
+                    return true;
+                if (_closed)
+                    return false;
+            }
+
+            await _signal.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public void Close()
+    {
+        lock (_gate)
+        {
+            if (_closed)
+                return;
+            _closed = true;
+            Array.Clear(_ring);
+            _head = 0;
+            _count = 0;
+            _queuedPayloadBytes = 0;
+        }
+        try
+        {
+            _signal.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    public void Dispose()
+    {
+        Close();
+        _signal.Dispose();
+    }
+}

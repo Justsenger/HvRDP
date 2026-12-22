@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>HvRDP</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>HvRDP Contributors</Authors>
+    <Description>Zero-dependency pure C# NativeAOT Hyper-V local VMMS RDP &amp; D3D11 hardware graphics engine.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RootNamespace>HvRDP</RootNamespace>
+    <AssemblyName>HvRDP</AssemblyName>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="HvRDP.UnitTests" />
+    <InternalsVisibleTo Include="HvRDP.GoldenTests" />
+    <InternalsVisibleTo Include="HvRDP.FuzzTests" />
+    <InternalsVisibleTo Include="HvRDP.LiveHlkTests" />
+    <InternalsVisibleTo Include="HvRDP.CaptureTool" />
+  </ItemGroup>
+</Project>

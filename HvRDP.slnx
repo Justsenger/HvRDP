@@ -1,0 +1,14 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/HvRDP/HvRDP.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/HvRDP.UnitTests/HvRDP.UnitTests.csproj" />
+    <Project Path="tests/HvRDP.GoldenTests/HvRDP.GoldenTests.csproj" />
+    <Project Path="tests/HvRDP.FuzzTests/HvRDP.FuzzTests.csproj" />
+    <Project Path="tests/HvRDP.LiveHlkTests/HvRDP.LiveHlkTests.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/HvRDP.CaptureTool/HvRDP.CaptureTool.csproj" />
+  </Folder>
+</Solution>

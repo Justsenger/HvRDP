@@ -1,0 +1,334 @@
+using HvRDP.Memory;
+
+namespace HvRDP;
+
+/// <summary>
+/// Standalone zero-dependency Hyper-V local VMMS RDP console session (Basic FBR + Enhanced Session VMBus RDP).
+/// All external callbacks are guaranteed to fire outside internal state locks.
+/// </summary>
+public sealed partial class HvRdpSession : IAsyncDisposable
+{
+    private readonly HvRdpSessionOptions _options;
+    private readonly FrameCompositor _compositor;
+    private readonly BoundedInputQueue _inputQueue;
+    private readonly InputSinkImpl _inputSink;
+    private readonly CancellationTokenSource _stopCts = new();
+    private Task? _sessionTask;
+    private int _started;
+    private int _disposed;
+    private int _connected;
+    private int _displayReady;
+    private int _desktopWidth;
+    private int _desktopHeight;
+    private int _supportsUnicodeInput;
+    private int _supportsRelativePointer;
+    private uint _negotiatedGfxVersion;
+    private uint _observedGfxCodecMask;
+
+    public HvRdpSession(HvRdpSessionOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        options.Validate();
+        _options = options;
+        _desktopWidth = options.Width;
+        _desktopHeight = options.Height;
+        _compositor = new FrameCompositor(options.NativeCursorMode);
+        _inputQueue = new BoundedInputQueue();
+        _inputSink = new InputSinkImpl(this);
+    }
+
+    public event Action<HvRdpConnectedInfo>? Connected;
+    public event Action? LoginCompleted;
+    public event Action<HvRdpDisconnectInfo>? Disconnected;
+    public event Action<HvRdpFrame>? FrameReceived;
+    public event Action<HvRdpCursorUpdate>? CursorChanged;
+    public event Action<uint>? ResizeRejected;
+
+    public IHvRdpInputSink Input => _inputSink;
+    public IHvRdpClipboardEndpoint? Clipboard => _clipboardEndpoint;
+    public IHvRdpAudioOutputEndpoint? AudioOutput => _audioOutputEndpoint;
+    public IHvRdpAudioInputEndpoint? AudioInput => _audioInputEndpoint;
+
+    public uint NegotiatedGfxVersion => Volatile.Read(ref _negotiatedGfxVersion);
+    public uint ObservedGfxCodecMask => Volatile.Read(ref _observedGfxCodecMask);
+    public bool RequiresLocalDesktopScale => _options.EnhancedMode && NegotiatedGfxVersion == 0x00080105u;
+
+    private IHvRdpClipboardEndpoint? _clipboardEndpoint;
+    private IHvRdpAudioOutputEndpoint? _audioOutputEndpoint;
+    private IHvRdpAudioInputEndpoint? _audioInputEndpoint;
+
+    public IDisposable SubscribeGpuFrames(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader)
+    {
+        ArgumentNullException.ThrowIfNull(onGpuFrameAvailable);
+        return SubscribeGpuFramesCore(onGpuFrameAvailable, out reader);
+    }
+
+    public HvRdpFrame? CaptureFrame()
+    {
+        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _connected) == 0)
+            return null;
+        SyncGpuToCpuIfNeeded();
+        return _compositor.CaptureLatestFrame();
+    }
+
+    public void Start()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new ObjectDisposedException(nameof(HvRdpSession));
+        if (Interlocked.Exchange(ref _started, 1) != 0)
+            throw new InvalidOperationException("HvRdpSession can only be started once.");
+
+        _sessionTask = Task.Factory.StartNew(
+            () => RunSessionAsync(_stopCts.Token),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default).Unwrap();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            if (_sessionTask is not null)
+                await _sessionTask.ConfigureAwait(false);
+            return;
+        }
+
+        _stopCts.Cancel();
+        _inputQueue.Close();
+        SignalSessionStopCore();
+
+        if (_sessionTask is not null)
+        {
+            try
+            {
+                await _sessionTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                // RunSessionAsync isolates all exceptions and reports via Disconnected.
+            }
+        }
+
+        DisposeRuntimeResourcesCore();
+        _compositor.Dispose();
+        _inputQueue.Dispose();
+        _stopCts.Dispose();
+    }
+
+    partial void SignalSessionStopCore();
+    partial void SyncGpuToCpuIfNeeded();
+    partial void DisposeRuntimeResourcesCore();
+
+    private partial Task RunSessionAsync(CancellationToken cancellationToken);
+    private partial IDisposable SubscribeGpuFramesCore(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader);
+
+    internal void RaiseEventSafely(Action? handler)
+    {
+        if (handler is null)
+            return;
+        foreach (Action single in handler.GetInvocationList())
+        {
+            try { single(); }
+            catch { }
+        }
+    }
+
+    internal void RaiseEventSafely<T>(Action<T>? handler, T arg)
+    {
+        if (handler is null)
+            return;
+        foreach (Action<T> single in handler.GetInvocationList())
+        {
+            try { single(arg); }
+            catch { }
+        }
+    }
+
+    internal void DeliverFrameToSubscribers(HvRdpFrame frame)
+    {
+        Volatile.Write(ref _desktopWidth, frame.Width);
+        Volatile.Write(ref _desktopHeight, frame.Height);
+        Volatile.Write(ref _displayReady, 1);
+
+        var handlers = FrameReceived;
+        if (handlers is null)
+            return;
+
+        foreach (Action<HvRdpFrame> handler in handlers.GetInvocationList())
+        {
+            using var borrowed = frame.Retain();
+            try
+            {
+                handler(borrowed);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    internal void AttachEndpointsInternal(
+        IHvRdpClipboardEndpoint? clipboard,
+        IHvRdpAudioOutputEndpoint? audioOutput,
+        IHvRdpAudioInputEndpoint? audioInput)
+    {
+        _clipboardEndpoint = clipboard;
+        _audioOutputEndpoint = audioOutput;
+        _audioInputEndpoint = audioInput;
+    }
+
+    internal void OnConnectedInternal(HvRdpConnectedInfo info)
+    {
+        Volatile.Write(ref _supportsUnicodeInput, info.SupportsUnicodeInput ? 1 : 0);
+        Volatile.Write(ref _supportsRelativePointer, info.SupportsRelativePointer ? 1 : 0);
+        Volatile.Write(ref _connected, 1);
+        RaiseEventSafely(Connected, info);
+    }
+
+    internal void OnLoginCompletedInternal()
+    {
+        if (Volatile.Read(ref _connected) != 0)
+            RaiseEventSafely(LoginCompleted);
+    }
+
+    internal void OnCursorChangedInternal(HvRdpCursorUpdate update)
+        => RaiseEventSafely(CursorChanged, update);
+
+    internal void OnResizeRejectedInternal(uint errorCode)
+        => RaiseEventSafely(ResizeRejected, errorCode);
+
+    internal void SetNegotiatedGfxVersionInternal(uint version)
+        => Volatile.Write(ref _negotiatedGfxVersion, version);
+
+    internal void RecordObservedCodecMaskInternal(uint maskBit)
+        => Interlocked.Or(ref _observedGfxCodecMask, maskBit);
+
+    private sealed class InputSinkImpl(HvRdpSession owner) : IHvRdpInputSink
+    {
+        public bool SupportsRelativePointer =>
+            Volatile.Read(ref owner._connected) != 0 &&
+            Volatile.Read(ref owner._supportsRelativePointer) != 0;
+
+        public bool SupportsUnicodeInput =>
+            Volatile.Read(ref owner._connected) != 0 &&
+            Volatile.Read(ref owner._supportsUnicodeInput) != 0;
+
+        public bool NativeCursorMode
+        {
+            get => owner._compositor.NativeCursorMode;
+            set
+            {
+                owner._compositor.NativeCursorMode = value;
+                owner.NotifyCursorStateChangedCore();
+            }
+        }
+
+        public bool SendScanCode(ushort scanCode, bool extended, bool down)
+        {
+            if (!owner.CanAcceptDisplayInput)
+                return false;
+            return owner._inputQueue.TryEnqueueScanCode(scanCode, extended, down);
+        }
+
+        public bool SendScanCodes(ReadOnlySpan<HvRdpKeyEvent> events)
+        {
+            if (!owner.CanAcceptDisplayInput)
+                return false;
+            return owner._inputQueue.TryEnqueueScanCodes(events);
+        }
+
+        public bool SendUnicodeKey(ushort utf16CodeUnit, bool down)
+        {
+            if (!owner._options.EnhancedMode || utf16CodeUnit == 0 || !SupportsUnicodeInput || !owner.CanAcceptDisplayInput)
+                return false;
+            return owner._inputQueue.TryEnqueue(new OutboundCommand
+            {
+                Kind = OutboundCommandKind.UnicodeKey,
+                Code = utf16CodeUnit,
+                Down = down,
+            });
+        }
+
+        public bool SendPause()
+        {
+            if (!owner.CanAcceptDisplayInput)
+                return false;
+            return owner._inputQueue.TryEnqueue(new OutboundCommand
+            {
+                Kind = OutboundCommandKind.PauseKey,
+            });
+        }
+
+        public bool SynchronizeKeyboard(HvRdpKeyboardToggleState toggles)
+        {
+            if (((uint)toggles & ~0xFu) != 0 || Volatile.Read(ref owner._connected) == 0 || Volatile.Read(ref owner._disposed) != 0)
+                return false;
+            return owner._inputQueue.TryEnqueue(new OutboundCommand
+            {
+                Kind = OutboundCommandKind.KeyboardSync,
+                AuxA = (uint)toggles,
+            });
+        }
+
+        public bool SendPointer(ushort x, ushort y, HvRdpPointerButton button = HvRdpPointerButton.None, bool down = false, short wheel = 0)
+        {
+            if (!owner.CanAcceptDisplayInput)
+                return false;
+            return owner._inputQueue.TryEnqueueAbsolutePointer(
+                x,
+                y,
+                button,
+                down,
+                wheel,
+                Volatile.Read(ref owner._desktopWidth),
+                Volatile.Read(ref owner._desktopHeight));
+        }
+
+        public bool SendRelativePointer(short dx, short dy, HvRdpPointerButton button = HvRdpPointerButton.None, bool down = false, short wheel = 0)
+        {
+            if (!owner._options.EnhancedMode || !SupportsRelativePointer || !owner.CanAcceptDisplayInput)
+                return false;
+            return owner._inputQueue.TryEnqueueRelativePointer(
+                dx,
+                dy,
+                button,
+                down,
+                wheel,
+                Volatile.Read(ref owner._desktopWidth),
+                Volatile.Read(ref owner._desktopHeight));
+        }
+
+        public bool RequestResize(int width, int height, uint desktopScale = 100)
+        {
+            if (!owner._options.EnhancedMode ||
+                Volatile.Read(ref owner._connected) == 0 ||
+                Volatile.Read(ref owner._disposed) != 0 ||
+                width < HvRdpLimits.MinDesktopDimension || width > HvRdpLimits.MaxSurfaceDimension ||
+                height < HvRdpLimits.MinDesktopDimension || height > HvRdpLimits.MaxSurfaceDimension ||
+                (long)width * height * 4L > HvRdpLimits.MaxFrameBufferBytes ||
+                desktopScale < HvRdpLimits.MinDesktopScale || desktopScale > HvRdpLimits.MaxDesktopScale)
+            {
+                return false;
+            }
+
+            int evenWidth = width & ~1;
+            if (evenWidth < HvRdpLimits.MinDesktopDimension)
+                evenWidth = HvRdpLimits.MinDesktopDimension;
+
+            return owner._inputQueue.TryEnqueue(new OutboundCommand
+            {
+                Kind = OutboundCommandKind.DisplayResize,
+                AuxA = (uint)evenWidth | ((uint)height << 16),
+                AuxB = desktopScale,
+            });
+        }
+    }
+
+    private bool CanAcceptDisplayInput =>
+        Volatile.Read(ref _disposed) == 0 &&
+        Volatile.Read(ref _connected) != 0 &&
+        Volatile.Read(ref _displayReady) != 0;
+
+    partial void NotifyCursorStateChangedCore();
+}
