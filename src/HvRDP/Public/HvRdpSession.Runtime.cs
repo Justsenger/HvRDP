@@ -38,6 +38,12 @@ public sealed partial class HvRdpSession
 
     private readonly SemaphoreSlim _dispatcherSignal = new(0, int.MaxValue);
     private readonly object _gfxInitGate = new();
+    private StaticChannelMux? _staticMux;
+    private DrdynvcMux? _drdynvc;
+    private DispChannel? _dispChannel;
+    private CliprdrChannel? _cliprdrChannel;
+    private RdpsndChannel? _rdpsndChannel;
+    private AudinChannel? _audinChannel;
     private GfxSurfacePipeline? _gfxPipeline;
     private VmConnectTransport? _activeTransport;
     private nint _nativeStopEvent;
@@ -49,6 +55,56 @@ public sealed partial class HvRdpSession
     private ushort _activeUserChannelId;
     private ushort _activeIoChannelId;
     private IRdpSecurityLayer? _activeSecurityLayer;
+
+    partial void InitializeEndpointsCore()
+    {
+        _staticMux = new StaticChannelMux(EnqueueRawStaticChannelWrite, _options.PacketTap);
+        _drdynvc = new DrdynvcMux(_staticMux, _options.PacketTap);
+        _staticMux.Register(_drdynvc);
+
+        if (!_options.EnhancedMode)
+            return;
+
+        _dispChannel = new DispChannel(SignalDispatcher, OnResizeRejectedInternal);
+        _drdynvc.RegisterListener(_dispChannel);
+
+        if (_options.RedirectClipboard)
+        {
+            _cliprdrChannel = new CliprdrChannel(
+                _staticMux,
+                SignalDispatcher,
+                InjectPasteCtrlV,
+                _options.RedirectFileClipboard);
+            _staticMux.Register(_cliprdrChannel);
+        }
+
+        if (_options.RedirectAudioOutput)
+        {
+            _rdpsndChannel = new RdpsndChannel(_staticMux, SignalDispatcher);
+            _staticMux.Register(_rdpsndChannel);
+            _drdynvc.RegisterListener(_rdpsndChannel);
+        }
+
+        if (_options.RedirectAudioInput)
+        {
+            _audinChannel = new AudinChannel(SignalDispatcher);
+            _drdynvc.RegisterListener(_audinChannel);
+        }
+
+        AttachEndpointsInternal(_cliprdrChannel, _rdpsndChannel, _audinChannel);
+    }
+
+    private bool InjectPasteCtrlV()
+    {
+        ReadOnlySpan<HvRdpKeyEvent> ctrlV =
+        [
+            new HvRdpKeyEvent(0x1D, Extended: false, Down: true),
+            new HvRdpKeyEvent(0x2F, Extended: false, Down: true),
+            new HvRdpKeyEvent(0x2F, Extended: false, Down: false),
+            new HvRdpKeyEvent(0x1D, Extended: false, Down: false),
+        ];
+        return _inputSink.SendScanCodes(ctrlV);
+    }
 
     private GfxSurfacePipeline? EnsureGfxPipeline()
     {
@@ -183,9 +239,8 @@ public sealed partial class HvRdpSession
             uint selectedProtocol;
             DemandActiveInfo demandInfo;
 
-            staticMux = new StaticChannelMux(EnqueueRawStaticChannelWrite, _options.PacketTap);
-            var drdynvc = new DrdynvcMux(staticMux, _options.PacketTap);
-            staticMux.Register(drdynvc);
+            staticMux = _staticMux ?? new StaticChannelMux(EnqueueRawStaticChannelWrite, _options.PacketTap);
+            var drdynvc = _drdynvc ?? new DrdynvcMux(staticMux, _options.PacketTap);
 
             if (!_options.EnhancedMode)
             {
@@ -240,6 +295,10 @@ public sealed partial class HvRdpSession
                     }
 
                     selectedProtocol = x224Res.SelectedProtocol;
+                    if (selectedProtocol == RdpNegotiationProtocols.ProtocolSsl)
+                    {
+                        await transport.UpgradeInnerTlsAsync(hsToken).ConfigureAwait(false);
+                    }
 
                     // T.125 MCS Connect-Initial + T.124 GCC Conference Create Request
                     byte[] gccReq = GccConference.BuildConferenceCreateRequest(
@@ -286,9 +345,15 @@ public sealed partial class HvRdpSession
                     if (selectedProtocol == RdpNegotiationProtocols.ProtocolRdp &&
                         (gccResp.EncryptionLevel != 0 || gccResp.EncryptionMethod != 0))
                     {
-                        throw new HvRdpProtocolException(
-                            HvRdpErrorCode.SecurityLayerFailed,
-                            "Inner Standard RDP Security layer required by guest (scheduled in M4 StandardRdpSecurity).");
+                        securityLayer = StandardRdpSecurity.CreateClientHandshake(
+                            gccResp.EncryptionMethod,
+                            gccResp.EncryptionLevel,
+                            gccResp.ServerRandom,
+                            gccResp.ServerCertificateBlob,
+                            out byte[] secExchangePayload);
+                        byte[] secExchangeTpkt = McsSession.BuildSendDataRequestTpkt(userChannelId, ioChannelId, secExchangePayload);
+                        _options.PacketTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "SEC_EXCHANGE", secExchangePayload);
+                        await transport.WriteAsync(secExchangeTpkt, hsToken).ConfigureAwait(false);
                     }
 
                     // Send Client Info PDU (strictly empty domain/user/password)
@@ -408,6 +473,7 @@ public sealed partial class HvRdpSession
             Volatile.Write(ref _connected, 0);
             Volatile.Write(ref _displayReady, 0);
             try { staticMux?.DisconnectAll(); } catch { }
+            try { DrainChannelEventsOutsideLocks(); } catch { }
             try { fbrChannel?.Dispose(); } catch { }
             await transport.DisposeAsync().ConfigureAwait(false);
             _activeTransport = null;
@@ -677,6 +743,15 @@ public sealed partial class HvRdpSession
                         break;
                     }
 
+                    case OutboundCommandKind.DisplayResize:
+                    {
+                        int reqWidth = (int)(cmd.AuxA & 0xFFFFu);
+                        int reqHeight = (int)(cmd.AuxA >> 16);
+                        uint reqScale = cmd.AuxB;
+                        _dispChannel?.RequestResize(reqWidth, reqHeight, reqScale, (ulong)Environment.TickCount64);
+                        break;
+                    }
+
                     case OutboundCommandKind.RawChannelWrite:
                     {
                         if (cmd.Payload is { Length: > 0 } payload && cmd.ChannelId != 0)
@@ -698,10 +773,27 @@ public sealed partial class HvRdpSession
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            int waitMs = Volatile.Read(ref _gfxPipeline)?.GetResizeGateWaitTimeoutMs((ulong)Environment.TickCount64) ?? Timeout.Infinite;
+            int waitMs = ComputeDispatcherWaitTimeoutMs((ulong)Environment.TickCount64);
             _ = await _dispatcherSignal.WaitAsync(waitMs, cancellationToken).ConfigureAwait(false);
-            _ = Volatile.Read(ref _gfxPipeline)?.GetResizeGateWaitTimeoutMs((ulong)Environment.TickCount64);
+            _ = ComputeDispatcherWaitTimeoutMs((ulong)Environment.TickCount64);
             DrainPendingCallbacksOutsideLocks();
+        }
+    }
+
+    private int ComputeDispatcherWaitTimeoutMs(ulong nowTickMs)
+    {
+        int waitMs = Volatile.Read(ref _gfxPipeline)?.GetResizeGateWaitTimeoutMs(nowTickMs) ?? Timeout.Infinite;
+        waitMs = MinTimeout(waitMs, _dispChannel?.GetWaitTimeoutMs(nowTickMs) ?? Timeout.Infinite);
+        waitMs = MinTimeout(waitMs, _cliprdrChannel?.CheckTimeoutsAndGetWaitMs(nowTickMs) ?? Timeout.Infinite);
+        return waitMs;
+
+        static int MinTimeout(int a, int b)
+        {
+            if (a == Timeout.Infinite)
+                return b;
+            if (b == Timeout.Infinite)
+                return a;
+            return Math.Min(a, b);
         }
     }
 
@@ -722,10 +814,20 @@ public sealed partial class HvRdpSession
             DeliverFrameToSubscribers(frame);
         }
 
+        DrainChannelEventsOutsideLocks();
+
         if (Interlocked.Exchange(ref _loginCompletedPending, 0) != 0)
         {
             OnLoginCompletedInternal();
         }
+    }
+
+    private void DrainChannelEventsOutsideLocks()
+    {
+        _dispChannel?.DrainPendingEventsOutsideLocks();
+        _cliprdrChannel?.DrainPendingEventsOutsideLocks();
+        _rdpsndChannel?.DrainPendingEventsOutsideLocks();
+        _audinChannel?.DrainPendingEventsOutsideLocks();
     }
 
     private static async Task SuppressCancellationAsync(Task task)

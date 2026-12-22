@@ -545,7 +545,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
                 return false;
 
             FreeAllSurfacesLocked();
-            bool hadPublishedFrame = _pool.CurrentSequence > 0;
+            bool hadPublishedFrame = _pool.CurrentSequence > 0 || _totalFramesDecoded > 0;
             _hasMappedSurface = false;
             _mappedSurfaceId = 0;
             _outputWidth = width;

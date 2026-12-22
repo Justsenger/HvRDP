@@ -89,7 +89,7 @@ internal sealed class StaticChannelMux
         {
             decryptedScratch = s.ToArray();
             ReadOnlySpan<byte> unwrapped = decryptedScratch;
-            if (!securityLayer.TryUnwrapSlowPathPayload(ref unwrapped, expectSecurityHeader: true, out _))
+            if (!securityLayer.TryUnwrapSlowPathPayload(ref unwrapped, expectSecurityHeader: false, out _))
                 throw new HvRdpProtocolException(HvRdpErrorCode.SecurityLayerFailed, $"Static channel {ch.Handler.Name} security unwrap failed.");
             s = unwrapped;
         }

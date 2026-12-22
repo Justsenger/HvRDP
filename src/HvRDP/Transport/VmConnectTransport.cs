@@ -19,6 +19,7 @@ internal sealed class VmConnectTransport : IAsyncDisposable
     private Socket? _socket;
     private NetworkStream? _networkStream;
     private SslStream? _sslStream;
+    private SslStream? _innerSslStream;
     private byte[] _serverPublicKey = [];
     private byte[] _serverCertificateDer = [];
     private uint _verifiedVmmsPid;
@@ -160,20 +161,59 @@ internal sealed class VmConnectTransport : IAsyncDisposable
         return true;
     }
 
+    /// <summary>
+    /// Upgrades the inner guest stream inside the VMMS outer TLS tunnel to nested TLS 1.2/1.3
+    /// when a guest RDP server (e.g. Linux <c>xrdp</c> over <c>hv_sock</c> with <c>security_layer=tls</c>)
+    /// selects <c>PROTOCOL_SSL</c> on the inner X.224 Connection Confirm.
+    /// </summary>
+    public async Task UpgradeInnerTlsAsync(CancellationToken cancellationToken)
+    {
+        SslStream outer = _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
+        VmmsPeerVerifier.VerifyEstablishedLoopbackPeer(_localPort, _verifiedVmmsPid);
+
+        var innerSsl = new SslStream(outer, leaveInnerStreamOpen: true);
+        var innerOptions = new SslClientAuthenticationOptions
+        {
+            TargetHost = HvRdpLimits.LoopbackHost,
+            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+            CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+            RemoteCertificateValidationCallback = static (_, cert, _, _) => cert is not null,
+        };
+
+        try
+        {
+            await innerSsl.AuthenticateAsClientAsync(innerOptions, cancellationToken).ConfigureAwait(false);
+            _innerSslStream = innerSsl;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            try { await innerSsl.DisposeAsync().ConfigureAwait(false); } catch { }
+            throw;
+        }
+        catch (Exception ex)
+        {
+            try { await innerSsl.DisposeAsync().ConfigureAwait(false); } catch { }
+            throw new HvRdpProtocolException(
+                HvRdpErrorCode.TlsHandshakeFailed,
+                $"Guest inner TLS handshake failed: {ex.Message}",
+                ex);
+        }
+    }
+
     public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
-        var ssl = _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
-        return ssl.ReadAsync(buffer, cancellationToken);
+        var active = _innerSslStream ?? _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
+        return active.ReadAsync(buffer, cancellationToken);
     }
 
     public async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
-        var ssl = _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
+        var active = _innerSslStream ?? _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await ssl.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
-            await ssl.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await active.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            await active.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -193,6 +233,10 @@ internal sealed class VmConnectTransport : IAsyncDisposable
             return;
 
         Abort();
+        if (_innerSslStream is not null)
+        {
+            try { await _innerSslStream.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
         if (_sslStream is not null)
         {
             try { await _sslStream.DisposeAsync().ConfigureAwait(false); } catch { }

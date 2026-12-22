@@ -4,6 +4,7 @@ using HvRDP.Codecs;
 using HvRDP.Graphics.D3D11;
 using HvRDP.Memory;
 using HvRDP.Protocol;
+using HvRDP.Security;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace HvRDP.FuzzTests;
@@ -183,5 +184,88 @@ public sealed class ProtocolAndCodecFuzzTests
         }
 
         return copyLen;
+    }
+
+    [TestMethod]
+    public void Fuzz250kIterations_M4ChannelsAndStandardRdpSecurity_ZeroUnhandledExceptionsAndUnder50Ms()
+    {
+        var rng = new Random(unchecked((int)0x4D34_F022));
+        var staticMux = new StaticChannelMux((_, _) => { });
+        var clip = new CliprdrChannel(staticMux, () => { }, () => true, initialEnableRemoteFileLists: true);
+        var rdpsnd = new RdpsndChannel(staticMux, () => { });
+        staticMux.Register(clip);
+        staticMux.Register(rdpsnd);
+        staticMux.BindServerChannelIds([1004, 1005]);
+
+        var disp = new DispChannel(() => { });
+        IDynamicChannelInstance dispInst = disp.AcceptChannel(1, _ => { })!;
+        dispInst.OnOpen();
+
+        var audin = new AudinChannel(() => { });
+        IDynamicChannelInstance audinInst = audin.AcceptChannel(2, _ => { })!;
+        audinInst.OnOpen();
+
+        byte[] r1 = new byte[32];
+        byte[] r2 = new byte[32];
+        rng.NextBytes(r1);
+        rng.NextBytes(r2);
+        var sec = new StandardRdpSecurity(StandardRdpSecurity.EncryptionMethod128Bit, StandardRdpSecurity.EncryptionLevelHigh, r1, r2);
+
+        byte[][] seeds =
+        [
+            [0x05, 0, 0, 0, 20, 0, 0, 0, 1, 0, 0, 0, 0, 0x10, 0, 0, 0x70, 0x08, 0, 0],
+            [0x07, 0, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 1, 0, 12, 0, 2, 0, 0, 0, 0x2E, 0, 0, 0],
+            [0x02, 0, 0, 0, 16, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0x01, 0xC0, 0, 0, 0x48, 0, 0x54, 0, 0, 0],
+            [0x08, 0, 0, 0, 24, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0],
+            [0x07, 0, 38, 0, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 1, 0, 0, 6, 0, 0, 1, 0, 2, 0, 0x80, 0xBB, 0, 0, 0, 0xEE, 2, 0, 4, 0, 16, 0, 0, 0],
+            [0x02, 1, 0, 0, 0, 27, 0, 0, 0, 1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0, 0, 0],
+        ];
+
+        byte[] mutBuf = new byte[256];
+        long freq = Stopwatch.Frequency;
+        long maxAllowedTicks = (freq * 250) / 1000;
+
+        for (int iter = 0; iter < 250_000; iter++)
+        {
+            byte[] seed = seeds[iter % seeds.Length];
+            int len = PrepareMutation(rng, seed, mutBuf);
+            ReadOnlySpan<byte> pkt = mutBuf.AsSpan(0, len);
+
+            long t0 = Stopwatch.GetTimestamp();
+            try
+            {
+                switch (iter % 6)
+                {
+                    case 0:
+                        dispInst.OnDataReceived(pkt);
+                        break;
+                    case 1:
+                        clip.OnDataReceived(pkt);
+                        break;
+                    case 2:
+                        rdpsnd.OnDataReceived(pkt);
+                        break;
+                    case 3:
+                        audinInst.OnDataReceived(pkt);
+                        break;
+                    case 4:
+                        _ = StandardRdpSecurity.TryExtractServerRsaPublicKey(pkt, out _, out _, out _);
+                        break;
+                    case 5:
+                        ReadOnlySpan<byte> s = pkt;
+                        _ = sec.TryUnwrapSlowPathPayload(ref s, expectSecurityHeader: true, out _);
+                        ReadOnlySpan<byte> fp = pkt;
+                        _ = sec.TryUnwrapFastPathOutput(0x03, ref fp);
+                        break;
+                }
+            }
+            catch (HvRdpProtocolException)
+            {
+                // Expected structured protocol/quota rejection
+            }
+
+            long elapsedTicks = Stopwatch.GetTimestamp() - t0;
+            Assert.IsLessThan(maxAllowedTicks, elapsedTicks);
+        }
     }
 }

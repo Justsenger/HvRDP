@@ -62,10 +62,7 @@ internal static class GccConference
 
     public static uint MapDeviceScaleFactor(uint desktopScale)
     {
-        if (desktopScale >= 180)
-            return 180u;
-        if (desktopScale >= 140)
-            return 140u;
+        _ = desktopScale;
         return 100u;
     }
 
@@ -302,10 +299,12 @@ internal static class GccConference
         // RNS_UD_CS_WANT_32BPP_SESSION (0x0002) |
         // RNS_UD_CS_VALID_CONNECTION_TYPE (0x0020) |
         // RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL (0x0100) |
-        // (Enhanced only: RNS_UD_CS_SUPPORT_HEARTBEAT_PDU (0x0400))
+        // (Enhanced only: RNS_UD_CS_RELATIVE_MOUSE_INPUT (0x0010) |
+        //                 RNS_UD_CS_SUPPORT_MONITOR_LAYOUT_PDU (0x0040) |
+        //                 RNS_UD_CS_SUPPORT_HEARTBEAT_PDU (0x0400))
         ushort earlyFlags = 0x0001 | 0x0002 | 0x0020 | 0x0100;
         if (enhancedMode)
-            earlyFlags |= 0x0400;
+            earlyFlags |= 0x0010 | 0x0040 | 0x0400;
         BinaryPrimitives.WriteUInt16LittleEndian(block[144..146], earlyFlags);
 
         // clientDigProductId (64 bytes = 32 WCHARs): host Terminal Server\InstanceID unlocks VMMS Basic FBR!

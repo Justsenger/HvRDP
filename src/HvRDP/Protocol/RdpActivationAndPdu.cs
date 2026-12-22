@@ -219,7 +219,7 @@ internal static class RdpActivationAndPdu
         {
             byte[] copy = s.ToArray();
             ReadOnlySpan<byte> unwrapped = copy;
-            if (!securityLayer.TryUnwrapSlowPathPayload(ref unwrapped, expectSecurityHeader: true, out ushort secFlags))
+            if (!securityLayer.TryUnwrapSlowPathPayload(ref unwrapped, expectSecurityHeader: expectBasicSecurityHeader, out ushort secFlags))
                 return false;
 
             if ((secFlags & (SecLicensePkt | SecLicenseEncryptCs)) != 0)

@@ -35,6 +35,7 @@ public sealed partial class HvRdpSession : IAsyncDisposable
         _compositor = new FrameCompositor(options.NativeCursorMode);
         _inputQueue = new BoundedInputQueue();
         _inputSink = new InputSinkImpl(this);
+        InitializeEndpointsCore();
     }
 
     public event Action<HvRdpConnectedInfo>? Connected;
@@ -116,6 +117,7 @@ public sealed partial class HvRdpSession : IAsyncDisposable
         _stopCts.Dispose();
     }
 
+    partial void InitializeEndpointsCore();
     partial void SignalSessionStopCore();
     partial void SyncGpuToCpuIfNeeded();
     partial void DisposeRuntimeResourcesCore();
