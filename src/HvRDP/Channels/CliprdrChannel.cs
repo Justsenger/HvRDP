@@ -80,13 +80,21 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
 
     private readonly record struct PendingRemoteRequest(RemoteRequestTarget Target, uint FormatId, uint AdvertisementGeneration);
 
-    private sealed class PendingRemoteFileOperation(uint epoch, uint flags, bool locked, int limit, TaskCompletionSource<byte[]> tcs)
+    private sealed class PendingRemoteFileOperation(uint epoch, uint flags, uint lockId, int limit, TaskCompletionSource<byte[]> tcs)
     {
         public uint Epoch { get; } = epoch;
-        public bool Locked { get; } = locked;
+        public uint LockId { get; } = lockId;
+        public bool Locked => LockId != 0;
         public int Limit { get; } = limit;
         public uint Flags { get; } = flags;
         public TaskCompletionSource<byte[]> Tcs { get; } = tcs;
+    }
+
+    private sealed class RemoteLockState(uint id)
+    {
+        public uint Id { get; } = id;
+        public bool Active = true;
+        public int InFlight;
     }
 
     private enum PendingUiEventKind : byte
@@ -172,6 +180,9 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
     // Remote streaming files state
     private IReadOnlyList<HvRdpFileDescriptor>? _remoteFiles;
     private uint _nextRemoteStreamId = 1;
+    private uint _nextRemoteLockId = 1;
+    private RemoteLockState? _activeRemoteLock;
+    private readonly Dictionary<uint, RemoteLockState> _remoteLocks = new();
     private readonly Dictionary<uint, PendingRemoteFileOperation> _pendingRemoteStreams = new();
 
     private readonly Queue<PendingUiEvent> _pendingEvents = new(8);
@@ -244,6 +255,8 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             _remoteTimedOut = false;
             _inFlightRequest = default;
             _queuedRemoteRequests.Clear();
+            _activeRemoteLock = null;
+            _remoteLocks.Clear();
             ResetStagedSnapshotLocked();
         }
     }
@@ -281,6 +294,8 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             foreach (PendingRemoteFileOperation op in _pendingRemoteStreams.Values)
                 cancelledStreams.Add(op.Tcs);
             _pendingRemoteStreams.Clear();
+            _activeRemoteLock = null;
+            _remoteLocks.Clear();
             _remoteFiles = null;
 
             signal = UpdateAvailabilityEventLocked();
@@ -404,6 +419,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             return false;
 
         byte[]? pduToSend = null;
+        byte[]? unlockPdu = null;
         ushort chId = 0;
         TaskCompletionSource<bool>? supersededFileAck = null;
 
@@ -427,16 +443,21 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             _remoteAdvGeneration++;
             _queuedRemoteRequests.Clear();
             ResetStagedSnapshotLocked();
+            _remoteFiles = null;
+            unlockPdu = RetireActiveRemoteLockLocked();
 
             ulong now = (ulong)Environment.TickCount64;
-            if (_waitingListAck)
+            chId = _channelId;
+            // Defer CB_FORMAT_LIST while locked remote file streams are in flight: Win11 24H2+ rdpclip.exe
+            // transitions to CB_STATE_LOCAL_CLIPBOARD_OWNER on incoming CB_FORMAT_LIST and rejects queued
+            // CB_FILECONTENTS_REQUESTs on its worker thread before LookupReader.
+            if (_waitingListAck || _pendingRemoteStreams.Count > 0)
             {
                 _announceAgain = true;
             }
             else
             {
                 pduToSend = BuildCurrentLocalFormatListPduLocked(out int numFormats);
-                chId = _channelId;
                 if (numFormats > 0)
                 {
                     _waitingListAck = true;
@@ -447,8 +468,13 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
 
         supersededFileAck?.TrySetResult(false);
 
-        if (pduToSend is not null && chId != 0)
-            _staticMux.SendChannelPdu(chId, pduToSend);
+        if (chId != 0)
+        {
+            if (unlockPdu is not null)
+                _staticMux.SendChannelPdu(chId, unlockPdu);
+            if (pduToSend is not null)
+                _staticMux.SendChannelPdu(chId, pduToSend);
+        }
 
         _signalDispatcher();
         return true;
@@ -481,6 +507,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
         var ackTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<bool>? previousAck = null;
         byte[]? pduToSend = null;
+        byte[]? unlockPdu = null;
         ushort chId = 0;
 
         lock (_gate)
@@ -504,16 +531,18 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             _remoteAdvGeneration++;
             _queuedRemoteRequests.Clear();
             ResetStagedSnapshotLocked();
+            _remoteFiles = null;
+            unlockPdu = RetireActiveRemoteLockLocked();
 
             ulong now = (ulong)Environment.TickCount64;
-            if (_waitingListAck)
+            chId = _channelId;
+            if (_waitingListAck || _pendingRemoteStreams.Count > 0)
             {
                 _announceAgain = true;
             }
             else
             {
                 pduToSend = BuildCurrentLocalFormatListPduLocked(out int numFormats);
-                chId = _channelId;
                 if (numFormats > 0)
                 {
                     _waitingListAck = true;
@@ -524,8 +553,13 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
 
         previousAck?.TrySetResult(false);
 
-        if (pduToSend is not null && chId != 0)
-            _staticMux.SendChannelPdu(chId, pduToSend);
+        if (chId != 0)
+        {
+            if (unlockPdu is not null)
+                _staticMux.SendChannelPdu(chId, unlockPdu);
+            if (pduToSend is not null)
+                _staticMux.SendChannelPdu(chId, pduToSend);
+        }
 
         _signalDispatcher();
 
@@ -554,7 +588,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             prevAck = _pendingFileAnnounceAck;
             _pendingFileAnnounceAck = null;
 
-            if (IsAvailableLocked && !_waitingListAck)
+            if (IsAvailableLocked && !_waitingListAck && _pendingRemoteStreams.Count == 0)
             {
                 emptyListPdu = BuildPacket(CbFormatList, 0, ReadOnlySpan<byte>.Empty);
                 chId = _channelId;
@@ -635,7 +669,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                 if (elapsed >= ListAckTimeoutMs)
                 {
                     _waitingListAck = false;
-                    if (_announceAgain && !_remoteTimedOut)
+                    if (_announceAgain && !_remoteTimedOut && _pendingRemoteStreams.Count == 0)
                     {
                         _announceAgain = false;
                         unWedgedListPdu = BuildCurrentLocalFormatListPduLocked(out int numFormats);
@@ -878,6 +912,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
 
         byte[] ackPdu = BuildPacket(CbFormatListResponse, CbResponseOk, ReadOnlySpan<byte>.Empty);
         byte[]? firstReqPdu = null;
+        byte[]? unlockPdu = null;
         ushort chId;
         TaskCompletionSource<bool>? supersededLocalFileAck = null;
         List<TaskCompletionSource<byte[]>> cancelledRemoteStreams = [];
@@ -906,6 +941,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                 ++_remoteEpoch;
             _pendingEvents.Enqueue(new PendingUiEvent(PendingUiEventKind.Reset, false, null, default, _remoteEpoch));
             _remoteFiles = null;
+            unlockPdu = RetireActiveRemoteLockLocked();
             foreach (var (streamId, op) in _pendingRemoteStreams)
             {
                 if (op.Locked) continue;
@@ -954,6 +990,8 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
 
         if (chId != 0)
         {
+            if (unlockPdu is not null)
+                _staticMux.SendChannelPdu(chId, unlockPdu);
             _staticMux.SendChannelPdu(chId, ackPdu);
             if (firstReqPdu is not null)
                 _staticMux.SendChannelPdu(chId, firstReqPdu);
@@ -970,7 +1008,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
         lock (_gate)
         {
             _waitingListAck = false;
-            if (_announceAgain && IsAvailableLocked)
+            if (_announceAgain && IsAvailableLocked && _pendingRemoteStreams.Count == 0)
             {
                 _announceAgain = false;
                 coalescedListPdu = BuildCurrentLocalFormatListPduLocked(out int numFormats);
@@ -1038,6 +1076,8 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, $"Server CB_FORMAT_DATA_RESPONSE ({body.Length}) exceeds {HvRdpLimits.MaxClipboardItemBytes}.");
 
         byte[]? nextReqPdu = null;
+        byte[]? unlockPdu = null;
+        byte[]? lockPdu = null;
         ushort chId = 0;
         bool signal = false;
         bool succeeded = (msgFlags & CbResponseOk) != 0 && (msgFlags & CbResponseFail) == 0;
@@ -1068,6 +1108,22 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                     if (succeeded && TryParseRemoteFileGroupDescriptorW(body, out List<HvRdpFileDescriptor> entries) && entries.Count > 0)
                     {
                         _remoteFiles = entries;
+                        unlockPdu = RetireActiveRemoteLockLocked();
+                        if (_canLock && IsAvailableLocked)
+                        {
+                            uint lockId;
+                            do
+                            {
+                                lockId = _nextRemoteLockId++;
+                                if (lockId == 0)
+                                    lockId = _nextRemoteLockId++;
+                            }
+                            while (_remoteLocks.ContainsKey(lockId));
+
+                            _activeRemoteLock = new RemoteLockState(lockId);
+                            _remoteLocks[lockId] = _activeRemoteLock;
+                            lockPdu = BuildLockPacket(CbLockClipData, lockId);
+                        }
                         _pendingEvents.Enqueue(new PendingUiEvent(
                             PendingUiEventKind.Files,
                             Available: false,
@@ -1134,8 +1190,15 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                 nextReqPdu = DequeueNextFormatRequestLocked(nowTickMs);
         }
 
-        if (nextReqPdu is not null && chId != 0)
-            _staticMux.SendChannelPdu(chId, nextReqPdu);
+        if (chId != 0)
+        {
+            if (unlockPdu is not null)
+                _staticMux.SendChannelPdu(chId, unlockPdu);
+            if (lockPdu is not null)
+                _staticMux.SendChannelPdu(chId, lockPdu);
+            if (nextReqPdu is not null)
+                _staticMux.SendChannelPdu(chId, nextReqPdu);
+        }
 
         if (signal)
             _signalDispatcher();
@@ -1258,21 +1321,32 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, $"CB_FILECONTENTS_RESPONSE payload ({data.Length}) exceeds {HvRdpLimits.MaxFileChunkBytes}.");
 
         PendingRemoteFileOperation? op;
+        byte[]? unlockPdu = null;
+        byte[]? deferredListPdu = null;
+        ushort chId = 0;
         lock (_gate)
         {
-            if (!_pendingRemoteStreams.Remove(streamId, out op))
+            if (!CompleteRemoteStreamLocked(streamId, (ulong)Environment.TickCount64, out op, out unlockPdu, out deferredListPdu, out chId))
                 return;
+        }
+
+        if (chId != 0)
+        {
+            if (unlockPdu is not null)
+                _staticMux.SendChannelPdu(chId, unlockPdu);
+            if (deferredListPdu is not null)
+                _staticMux.SendChannelPdu(chId, deferredListPdu);
         }
 
         if (!ok)
         {
-            op.Tcs.TrySetException(new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Guest failed CB_FILECONTENTS_RESPONSE for stream {streamId}."));
+            op!.Tcs.TrySetException(new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Remote failed CB_FILECONTENTS_RESPONSE for stream {streamId}."));
             return;
         }
 
-        if (data.Length > op.Limit || (op.Flags == FileContentsSize && data.Length != 8))
+        if (data.Length > op!.Limit || (op.Flags == FileContentsSize && data.Length != 8))
         {
-            op.Tcs.TrySetException(new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Guest returned {data.Length} bytes for FILECONTENTS_SIZE."));
+            op.Tcs.TrySetException(new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Remote returned {data.Length} bytes for FILECONTENTS_SIZE."));
             return;
         }
 
@@ -1289,7 +1363,6 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
     {
         var tcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         uint streamId;
-        bool pin;
         long generation;
         ushort chId;
         cancellationToken.ThrowIfCancellationRequested();
@@ -1313,9 +1386,13 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             }
             while (_pendingRemoteStreams.ContainsKey(streamId));
 
-            pin = _canLock;
+            uint lockId = _activeRemoteLock?.Id ?? 0u;
+            bool pin = lockId != 0;
+            if (pin)
+                _activeRemoteLock!.InFlight++;
+
             generation = _connectionGeneration;
-            _pendingRemoteStreams[streamId] = new(epoch, dwFlags, pin, requestedCount, tcs);
+            _pendingRemoteStreams[streamId] = new(epoch, dwFlags, lockId, requestedCount, tcs);
             chId = _channelId;
 
             Span<byte> body = stackalloc byte[pin ? 28 : 24];
@@ -1325,19 +1402,18 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             BinaryPrimitives.WriteUInt32LittleEndian(body[12..16], (uint)((ulong)offset & 0xFFFFFFFFUL));
             BinaryPrimitives.WriteUInt32LittleEndian(body[16..20], (uint)((ulong)offset >> 32));
             BinaryPrimitives.WriteUInt32LittleEndian(body[20..24], (uint)requestedCount);
+            if (pin)
+                BinaryPrimitives.WriteUInt32LittleEndian(body[24..], lockId);
+
             try
             {
-                if (pin)
-                {
-                    BinaryPrimitives.WriteUInt32LittleEndian(body[24..], streamId);
-                    _staticMux.SendChannelPdu(chId, BuildPacket(CbLockClipData, 0, body[24..]));
-                }
                 _staticMux.SendChannelPdu(chId, BuildPacket(CbFileContentsRequest, 0, body));
             }
             catch
             {
                 _pendingRemoteStreams.Remove(streamId);
-                if (pin) _staticMux.SendChannelPdu(chId, BuildPacket(CbUnlockClipData, 0, body[24..]));
+                if (pin && _remoteLocks.TryGetValue(lockId, out RemoteLockState? ls))
+                    ls.InFlight = Math.Max(0, ls.InFlight - 1);
                 throw;
             }
         }
@@ -1352,13 +1428,83 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
         }
         finally
         {
+            byte[]? unlockPdu = null;
+            byte[]? deferredListPdu = null;
+            ushort finishChId = 0;
             lock (_gate)
             {
-                _pendingRemoteStreams.Remove(streamId);
-                if (pin && generation == _connectionGeneration)
-                    _staticMux.SendChannelPdu(chId, BuildPacket(CbUnlockClipData, 0, BitConverter.GetBytes(streamId)));
+                if (generation == _connectionGeneration)
+                    CompleteRemoteStreamLocked(streamId, (ulong)Environment.TickCount64, out _, out unlockPdu, out deferredListPdu, out finishChId);
+            }
+
+            if (finishChId != 0)
+            {
+                if (unlockPdu is not null)
+                    _staticMux.SendChannelPdu(finishChId, unlockPdu);
+                if (deferredListPdu is not null)
+                    _staticMux.SendChannelPdu(finishChId, deferredListPdu);
             }
         }
+    }
+
+    private static byte[] BuildLockPacket(ushort msgType, uint clipDataId)
+    {
+        Span<byte> body = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(body, clipDataId);
+        return BuildPacket(msgType, 0, body);
+    }
+
+    private byte[]? RetireActiveRemoteLockLocked()
+    {
+        if (_activeRemoteLock is not { } active)
+            return null;
+
+        active.Active = false;
+        _activeRemoteLock = null;
+        if (active.InFlight > 0)
+            return null;
+
+        _remoteLocks.Remove(active.Id);
+        return BuildLockPacket(CbUnlockClipData, active.Id);
+    }
+
+    private bool CompleteRemoteStreamLocked(
+        uint streamId,
+        ulong nowTickMs,
+        out PendingRemoteFileOperation? op,
+        out byte[]? unlockPdu,
+        out byte[]? deferredListPdu,
+        out ushort chId)
+    {
+        unlockPdu = null;
+        deferredListPdu = null;
+        chId = _channelId;
+
+        if (!_pendingRemoteStreams.Remove(streamId, out op))
+            return false;
+
+        if (op.LockId != 0 && _remoteLocks.TryGetValue(op.LockId, out RemoteLockState? ls))
+        {
+            ls.InFlight = Math.Max(0, ls.InFlight - 1);
+            if (!ls.Active && ls.InFlight == 0)
+            {
+                _remoteLocks.Remove(ls.Id);
+                unlockPdu = BuildLockPacket(CbUnlockClipData, ls.Id);
+            }
+        }
+
+        if (_pendingRemoteStreams.Count == 0 && _announceAgain && !_waitingListAck && IsAvailableLocked)
+        {
+            _announceAgain = false;
+            deferredListPdu = BuildCurrentLocalFormatListPduLocked(out int numFormats);
+            if (numFormats > 0)
+            {
+                _waitingListAck = true;
+                _listAckSentAtMs = nowTickMs;
+            }
+        }
+
+        return true;
     }
 
     private byte[] DequeueNextFormatRequestLocked(ulong nowTickMs)
