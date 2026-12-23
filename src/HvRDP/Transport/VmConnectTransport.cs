@@ -78,13 +78,11 @@ internal sealed class VmConnectTransport : IAsyncDisposable
     {
         _verifiedVmmsPid = VmmsPeerVerifier.VerifyVmmsServiceAndListener();
 
-        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
-        {
-            NoDelay = true,
-        };
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
 
         try
         {
+            socket.NoDelay = true;
             await socket.ConnectAsync(IPAddress.Loopback, HvRdpLimits.VmConnectPort, cancellationToken).ConfigureAwait(false);
             if (socket.LocalEndPoint is not IPEndPoint localEp || !IPAddress.Loopback.Equals(localEp.Address))
             {
@@ -99,11 +97,11 @@ internal sealed class VmConnectTransport : IAsyncDisposable
             byte[] pcbPdu = BuildPreconnectionPduV2(vmId, enhancedMode);
             packetTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "PCB_V2", pcbPdu);
 
-            var netStream = new NetworkStream(socket, ownsSocket: false);
+            var netStream = _networkStream = new NetworkStream(socket, ownsSocket: false);
             await netStream.WriteAsync(pcbPdu, cancellationToken).ConfigureAwait(false);
             await netStream.FlushAsync(cancellationToken).ConfigureAwait(false);
 
-            var sslStream = new SslStream(netStream, leaveInnerStreamOpen: false);
+            var sslStream = _sslStream = new SslStream(netStream, leaveInnerStreamOpen: false);
             var sslOptions = new SslClientAuthenticationOptions
             {
                 TargetHost = HvRdpLimits.LoopbackHost,
@@ -140,8 +138,6 @@ internal sealed class VmConnectTransport : IAsyncDisposable
             }
 
             _socket = socket;
-            _networkStream = netStream;
-            _sslStream = sslStream;
         }
         catch
         {

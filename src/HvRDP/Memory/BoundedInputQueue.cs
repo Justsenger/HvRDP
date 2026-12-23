@@ -13,6 +13,8 @@ internal enum OutboundCommandKind : byte
     RelativePointer = 10,
     RawChannelWrite = 20,
     GfxFrameAck = 21,
+    ChangeQuality,
+    ReleasePointers,
 }
 
 internal struct OutboundCommand
@@ -24,6 +26,7 @@ internal struct OutboundCommand
     public short DeltaX;
     public short DeltaY;
     public short Wheel;
+    public short HorizontalWheel;
     public HvRdpPointerButton Button;
     public bool Extended;
     public bool Down;
@@ -35,12 +38,12 @@ internal struct OutboundCommand
     public readonly bool IsPureAbsoluteMove =>
         Kind == OutboundCommandKind.AbsolutePointer &&
         Button == HvRdpPointerButton.None &&
-        Wheel == 0;
+        Wheel == 0 && HorizontalWheel == 0;
 
     public readonly bool IsPureRelativeMove =>
         Kind == OutboundCommandKind.RelativePointer &&
         Button == HvRdpPointerButton.None &&
-        Wheel == 0;
+        Wheel == 0 && HorizontalWheel == 0;
 }
 
 /// <summary>
@@ -81,17 +84,10 @@ internal sealed class BoundedInputQueue : IDisposable
         bool down,
         short wheel,
         int desktopWidth,
-        int desktopHeight)
+        int desktopHeight,
+        short horizontalWheel = 0)
     {
-        if (desktopWidth <= 0 || desktopHeight <= 0)
-            return false;
-        if (button is not (HvRdpPointerButton.None or HvRdpPointerButton.Left or HvRdpPointerButton.Right or HvRdpPointerButton.Middle))
-            return false;
-        if (wheel is < -255 or > 255)
-            return false;
-        if (wheel != 0 && button != HvRdpPointerButton.None)
-            return false;
-        if (down && button == HvRdpPointerButton.None)
+        if (!ValidateRelativePointer(button, down, wheel, desktopWidth, desktopHeight, horizontalWheel))
             return false;
 
         bool isButtonRelease = button != HvRdpPointerButton.None && !down;
@@ -111,15 +107,17 @@ internal sealed class BoundedInputQueue : IDisposable
         bool down,
         short wheel,
         int desktopWidth,
-        int desktopHeight)
+        int desktopHeight,
+        short horizontalWheel = 0)
     {
         if (desktopWidth <= 0 || desktopHeight <= 0)
             return false;
-        if (button is not (HvRdpPointerButton.None or HvRdpPointerButton.Left or HvRdpPointerButton.Right or HvRdpPointerButton.Middle))
+        if (button is not (HvRdpPointerButton.None or HvRdpPointerButton.Left or HvRdpPointerButton.Right or HvRdpPointerButton.Middle
+            or HvRdpPointerButton.XButton1 or HvRdpPointerButton.XButton2))
             return false;
-        if (wheel is < -255 or > 255)
+        if (wheel is < -255 or > 255 || horizontalWheel is < -255 or > 255 || (wheel != 0 && horizontalWheel != 0))
             return false;
-        if (wheel != 0 && button != HvRdpPointerButton.None)
+        if ((wheel != 0 || horizontalWheel != 0) && button != HvRdpPointerButton.None)
             return false;
         if (down && button == HvRdpPointerButton.None)
             return false;
@@ -173,9 +171,8 @@ internal sealed class BoundedInputQueue : IDisposable
                 _count++;
                 enqueued++;
             }
+            _signal.Release(enqueued);
         }
-
-        _signal.Release(enqueued);
         return true;
     }
 
@@ -186,9 +183,10 @@ internal sealed class BoundedInputQueue : IDisposable
         bool down,
         short wheel,
         int desktopWidth,
-        int desktopHeight)
+        int desktopHeight,
+        short horizontalWheel = 0)
     {
-        if (!ValidateAndClampPointer(ref x, ref y, button, down, wheel, desktopWidth, desktopHeight))
+        if (!ValidateAndClampPointer(ref x, ref y, button, down, wheel, desktopWidth, desktopHeight, horizontalWheel))
             return false;
 
         return TryEnqueue(new OutboundCommand
@@ -199,6 +197,7 @@ internal sealed class BoundedInputQueue : IDisposable
             Button = button,
             Down = down,
             Wheel = wheel,
+            HorizontalWheel = horizontalWheel,
         });
     }
 
@@ -209,9 +208,10 @@ internal sealed class BoundedInputQueue : IDisposable
         bool down,
         short wheel,
         int desktopWidth,
-        int desktopHeight)
+        int desktopHeight,
+        short horizontalWheel = 0)
     {
-        if (!ValidateRelativePointer(button, down, wheel, desktopWidth, desktopHeight))
+        if (!ValidateRelativePointer(button, down, wheel, desktopWidth, desktopHeight, horizontalWheel))
             return false;
 
         return TryEnqueue(new OutboundCommand
@@ -222,13 +222,13 @@ internal sealed class BoundedInputQueue : IDisposable
             Button = button,
             Down = down,
             Wheel = wheel,
+            HorizontalWheel = horizontalWheel,
         });
     }
 
     public bool TryEnqueue(in OutboundCommand command)
     {
         int payloadLen = command.Payload?.Length ?? 0;
-        bool releaseSignal = false;
 
         lock (_gate)
         {
@@ -262,11 +262,8 @@ internal sealed class BoundedInputQueue : IDisposable
             _ring[idx] = command;
             _count++;
             _queuedPayloadBytes += payloadLen;
-            releaseSignal = true;
-        }
-
-        if (releaseSignal)
             _signal.Release();
+        }
         return true;
     }
 

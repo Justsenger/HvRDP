@@ -84,6 +84,32 @@ internal sealed class RdpsndChannel : IStaticChannelHandler, IDynamicChannelList
     private DynamicInstance? _activeDynamic;
     private bool _lastPublishedAvailable;
     private long _packetSequence;
+    private long _playbackMs = -1;
+    private uint _lastTimestamp;
+    private TransportContext? _lastClock;
+    private bool _lastWave2;
+
+    // Called under _gate. A duplicate or a small backwards jump must not add a full wrap.
+    private long UnwrapTimestamp(TransportContext ctx, ushort wire, uint? audio)
+    {
+        uint current = audio ?? wire;
+        if (_playbackMs < 0)
+            _playbackMs = current;
+        else if (_lastClock != ctx || _lastWave2 != audio.HasValue)
+            _playbackMs++;
+        else
+        {
+            int step = audio.HasValue ? unchecked((int)(current - _lastTimestamp))
+                : unchecked((short)(current - _lastTimestamp));
+            if (step <= 0)
+                return ++_playbackMs;
+            _playbackMs += step;
+        }
+        _lastClock = ctx;
+        _lastWave2 = audio.HasValue;
+        _lastTimestamp = current;
+        return _playbackMs;
+    }
     private int _queuedAudioPackets;
     private int _queuedAudioBytes;
     private readonly Queue<PendingEvent> _pendingEvents = new(32);
@@ -359,12 +385,12 @@ internal sealed class RdpsndChannel : IStaticChannelHandler, IDynamicChannelList
         ushort wireTimestamp,
         byte blockNo,
         ReadOnlySpan<byte> rawSamples,
-        uint audioTimestampMs = 0)
+        uint? audioTimestampMs = null)
     {
         if (rawSamples.Length > HvRdpLimits.MaxAudioPacketBytes)
             throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, $"RDPSND wave sample size {rawSamples.Length} exceeds {HvRdpLimits.MaxAudioPacketBytes}.");
 
-        // Send immediate WaveConfirm PDU so guest audio scheduler never stalls.
+        // The server subtracts this exact 16-bit tick from GetTickCount. WAVE2 media time is separate.
         Span<byte> confirm = stackalloc byte[8];
         confirm[0] = SndcWaveConfirm;
         confirm[1] = 0;
@@ -404,7 +430,7 @@ internal sealed class RdpsndChannel : IStaticChannelHandler, IDynamicChannelList
             DropOldestAudioPacketsIfFullLocked(pcmOut.Length);
 
             long seq = ++_packetSequence;
-            TimeSpan ts = TimeSpan.FromMilliseconds(audioTimestampMs != 0 ? audioTimestampMs : wireTimestamp);
+            TimeSpan ts = TimeSpan.FromMilliseconds(UnwrapTimestamp(ctx, wireTimestamp, audioTimestampMs));
             var pkt = new HvRdpAudioPacket(fmt.PublicFormat, pcmOut, seq, ts);
             _pendingEvents.Enqueue(new PendingEvent(PendingEventKind.Audio, false, pkt));
             _queuedAudioPackets++;

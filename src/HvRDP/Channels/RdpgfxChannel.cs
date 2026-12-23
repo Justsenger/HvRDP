@@ -50,7 +50,13 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
     internal readonly record struct AdvertisedCapSet(uint Version, uint DataLength, uint Flags);
 
     private readonly GfxSurfacePipeline _pipeline;
-    private readonly HvRdpQualityMode _qualityMode;
+    private HvRdpQualityMode _qualityMode;
+    private ChannelInstance? _active;
+
+    internal bool RequestQuality(HvRdpQualityMode mode)
+        => Volatile.Read(ref _active)?.RequestQuality(mode) == true;
+
+    internal long QualityDeadline => Volatile.Read(ref _active)?.QualityDeadline ?? 0;
     private readonly Action<uint, bool> _onCapsUpdated;
 
     public RdpgfxChannel(
@@ -184,13 +190,43 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             _send = send;
         }
 
+        private readonly object _negotiation = new();
+        private bool _hasFrame;
+        private long _deadline;
+        private HvRdpQualityMode? _next;
+        internal long QualityDeadline => Volatile.Read(ref _deadline);
+
+        internal bool RequestQuality(HvRdpQualityMode mode)
+        {
+            lock (_negotiation)
+            {
+                if (_owner._active != this || !_capsConfirmed || _confirmedVersion < RdpgfxCapVersions.V106)
+                    return false;
+                if (_deadline != 0)
+                {
+                    _next = mode;
+                    return true;
+                }
+                if (_owner._qualityMode == mode) return true;
+                if (!_hasFrame) return false;
+                _owner._qualityMode = mode;
+                // Retain the old codec table until the peer confirms the replacement.
+                Volatile.Write(ref _deadline, Environment.TickCount64 + 5000);
+                _send(_owner.BuildCapsAdvertisePdu(out _lastAdvertised));
+                return true;
+            }
+        }
+
         public void OnOpen()
         {
+            Volatile.Write(ref _owner._active, this);
             AdvertiseCapabilities();
         }
 
         public void OnClose()
         {
+            Interlocked.CompareExchange(ref _owner._active, null, this);
+            Volatile.Write(ref _deadline, 0);
             _capsConfirmed = false;
             Array.Clear(_allowedCodecs);
         }
@@ -200,7 +236,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             if (!_zgfx.TryDecompress(completePdu, out ReadOnlySpan<byte> stream) || stream.IsEmpty)
                 throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, "rdpgfx ZGFX bulk decompression failed.");
 
-            ProcessDecompressedStream(stream);
+            lock (_negotiation) ProcessDecompressedStream(stream);
         }
 
         internal void ProcessDecompressedStream(ReadOnlySpan<byte> stream)
@@ -396,6 +432,8 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             _confirmedVersion = version;
             _confirmedFlags = flags;
             _capsConfirmed = true;
+            _hasFrame = false;
+            Volatile.Write(ref _deadline, _next.HasValue ? Environment.TickCount64 + 5000 : 0);
             _owner._pipeline.SetConfirmedCaps(version, flags);
             _owner._onCapsUpdated(version, true);
         }
@@ -475,6 +513,14 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
                 BinaryPrimitives.WriteUInt16LittleEndian(qoe[18..20], (ushort)diffEdr);
                 _send(qoe);
             }
+            if (!_hasFrame && _next is { } pending)
+            {
+                _next = null;
+                _hasFrame = true;
+                Volatile.Write(ref _deadline, 0);
+                RequestQuality(pending);
+            }
+            _hasFrame = true;
         }
 
         private void HandleWireToSurface1(ReadOnlySpan<byte> body)

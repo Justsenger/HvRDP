@@ -17,7 +17,7 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int CoGetApartmentType(out int pAptType, out int pAptQualifier);
 
-    private static ReadOnlySpan<byte> H264Idr1 =>
+    internal static ReadOnlySpan<byte> H264Idr1 =>
     [
         0x00,0x00,0x00,0x01,0x67,0x42,0xC0,0x0D,0x95,0xB1,0x09,0xA1,0x00,0x00,0x03,0x00,0x01,0x00,0x00,0x03,0x00,0x3C,0x0D,0xA0,0x88,0x46,0xE0,
         0x00,0x00,0x00,0x01,0x68,0xCA,0x8F,0x20,0x00,0x00,0x00,0x01,0x09,0x10,0x00,0x00,0x00,0x01,0x67,0x42,0xC0,0x0D,0x95,0xB1,0x09,0xA1,
@@ -519,7 +519,7 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
         BinaryPrimitives.WriteUInt32LittleEndian(dst[4..8], length);
     }
 
-    private static void VerifySharedGpuTexturePixels(HvRdpGpuFrame gf, Action<ReadOnlySpan<byte>, int>? verify = null)
+    internal static void VerifySharedGpuTexturePixels(HvRdpGpuFrame gf, Action<ReadOnlySpan<byte>, int>? verify = null)
     {
         Span<uint> levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
         int hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out void* cdev, out _, out void* cctx);

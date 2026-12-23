@@ -31,6 +31,8 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool CloseKernelHandle(nint hObject);
 
+    internal static int LiveSlots;
+
     private struct PoolSlot
     {
         public void* Texture;
@@ -205,6 +207,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
                 return false;
             }
 
+            Interlocked.Increment(ref LiveSlots);
             if (Failed(QueryInterface(s.Texture, IID_IDXGIKeyedMutex, out s.KeyedMutex)) || s.KeyedMutex == null)
             {
                 ReleaseSlotArray(replacement);
@@ -365,6 +368,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
                 slots[i].SharedHandle = 0;
             }
             SafeRelease(ref slots[i].KeyedMutex);
+            if (slots[i].Texture != null) Interlocked.Decrement(ref LiveSlots);
             SafeRelease(ref slots[i].Texture);
         }
     }

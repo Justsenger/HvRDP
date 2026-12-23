@@ -897,7 +897,7 @@ public sealed partial class ReviewFixesAndAutoDetectTests
         int inp = bm + 28;
         BinaryPrimitives.WriteUInt16LittleEndian(caps.AsSpan(inp, 2), 0x000D);
         BinaryPrimitives.WriteUInt16LittleEndian(caps.AsSpan(inp + 2, 2), 88);
-        BinaryPrimitives.WriteUInt16LittleEndian(caps.AsSpan(inp + 4, 2), 0x00B9); // SCANCODES | MOUSEX | FASTPATH | UNICODE | FASTPATH2 | REL_MOUSE
+        BinaryPrimitives.WriteUInt16LittleEndian(caps.AsSpan(inp + 4, 2), 0x01BD); // Scancodes, extended mouse, fast path, Unicode, relative and horizontal wheel
 
         int totalLen = 6 + 8 + src.Length + caps.Length + 4;
         byte[] pdu = new byte[totalLen];

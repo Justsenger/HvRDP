@@ -41,6 +41,9 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
     public const uint CbCanLockClipData = 0x00000010u;
     public const uint CbHugeFileSupportEnabled = 0x00000020u;
 
+    public const uint CfDibV5 = 17;
+    public const uint LocalFormatPng = 0xC004;
+    public const uint LocalFormatRtf = 0xC005;
     public const uint CfDib = 8u;
     public const uint CfUnicodeText = 13u;
     public const uint LocalFormatHtml = 0xC001u;
@@ -72,13 +75,16 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
         Dib = 2,
         Html = 3,
         FileGroupDescriptorW = 4,
+        Png, DibV5, Rtf,
     }
 
     private readonly record struct PendingRemoteRequest(RemoteRequestTarget Target, uint FormatId, uint AdvertisementGeneration);
 
-    private sealed class PendingRemoteFileOperation(uint epoch, uint flags, TaskCompletionSource<byte[]> tcs)
+    private sealed class PendingRemoteFileOperation(uint epoch, uint flags, bool locked, int limit, TaskCompletionSource<byte[]> tcs)
     {
         public uint Epoch { get; } = epoch;
+        public bool Locked { get; } = locked;
+        public int Limit { get; } = limit;
         public uint Flags { get; } = flags;
         public TaskCompletionSource<byte[]> Tcs { get; } = tcs;
     }
@@ -116,9 +122,22 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
 
     // Local clipboard / local streaming files ownership
     private ulong _localSelectionRevision;
-    private byte[]? _localUnicodeBytes;
-    private byte[]? _localDibBytes;
-    private byte[]? _localHtmlBytes;
+    private static readonly (uint Id, string? Name, RemoteRequestTarget Target)[] Formats =
+    [
+        (LocalFormatPng, "PNG", RemoteRequestTarget.Png),
+        (CfDibV5, null, RemoteRequestTarget.DibV5),
+        (CfUnicodeText, null, RemoteRequestTarget.UnicodeText),
+        (CfDib, null, RemoteRequestTarget.Dib),
+        (LocalFormatHtml, HtmlFormatName, RemoteRequestTarget.Html),
+        (LocalFormatRtf, "Rich Text Format", RemoteRequestTarget.Rtf),
+    ];
+
+    private Dictionary<uint, byte[]> _localData = [];
+    private sealed record FileSelection(IReadOnlyList<HvRdpFileDescriptor> Files, HvRdpLocalFileReadCallback Read);
+    private readonly Dictionary<uint, FileSelection> _lockedFiles = [];
+    private FileSelection? _advertisedFiles;
+    private bool _canLock;
+    private long _connectionGeneration;
 
     private bool _localFilesActive;
     private bool _localFilesAcked;
@@ -144,6 +163,8 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
     private readonly Queue<PendingRemoteRequest> _queuedRemoteRequests = new(4);
     private uint _stagingGeneration;
     private string? _stagedText;
+    private int _stagedBytes;
+    private byte[]? _stagedPng, _stagedDibV5, _stagedRtf;
     private byte[]? _stagedDib;
     private byte[]? _stagedHtml;
     private bool _stagedHasDataFormats;
@@ -215,6 +236,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             _monitorReady = false;
             _capsReceived = false;
             _useLongFormatNames = false;
+            _canLock = false;
             _streamFileClipEnabled = false;
             _waitingListAck = false;
             _announceAgain = false;
@@ -235,6 +257,12 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
         lock (_gate)
         {
             _isConnected = false;
+            _connectionGeneration++;
+            _lockedFiles.Clear();
+            _advertisedFiles = null;
+            _localFgdBytes = null;
+            _localFiles = null;
+            _localFileCallback = null;
             _monitorReady = false;
             _channelId = 0;
             _waitingListAck = false;
@@ -326,6 +354,18 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
 
             case CbLockClipData:
             case CbUnlockClipData:
+                if (body.Length != 4) break;
+                uint id = BinaryPrimitives.ReadUInt32LittleEndian(body);
+                lock (_gate)
+                {
+                    if (msgType == CbUnlockClipData)
+                        _lockedFiles.Remove(id);
+                    else if (IsAvailableLocked && _canLock && _streamFileClipEnabled &&
+                        _advertisedFiles is { } selected && _lockedFiles.Count < 16)
+                        _lockedFiles.TryAdd(id, selected);
+                }
+                break;
+
             case CbTempDirectory:
                 // Optional PDUs ignored cleanly without tearing down the session.
                 break;
@@ -336,48 +376,31 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
     {
         ArgumentNullException.ThrowIfNull(snapshot);
 
-        byte[]? unicodeBytes = null;
-        byte[]? dibBytes = null;
-        byte[]? htmlBytes = null;
-        long totalBytes = 0;
-
-        if (snapshot.Text is not null)
+        var items = new Dictionary<uint, byte[]>(6);
+        int remaining = HvRdpLimits.MaxClipboardSnapshotBytes;
+        bool Add(uint id, ReadOnlyMemory<byte>? value, bool terminate = false)
         {
-            int utf16Len = Encoding.Unicode.GetByteCount(snapshot.Text);
-            if (utf16Len + 2 > HvRdpLimits.MaxClipboardItemBytes)
-                return false;
-            unicodeBytes = new byte[utf16Len + 2];
-            _ = Encoding.Unicode.GetBytes(snapshot.Text.AsSpan(), unicodeBytes);
-            totalBytes += unicodeBytes.Length;
+            if (value is not { } data) return true;
+            if (data.IsEmpty || data.Length > HvRdpLimits.MaxClipboardItemBytes) return false;
+            int length = data.Length + (terminate && data.Span[^1] != 0 ? 1 : 0);
+            if (length > HvRdpLimits.MaxClipboardItemBytes || length > remaining) return false;
+            var copy = new byte[length];
+            data.Span.CopyTo(copy);
+            remaining -= length;
+            items.Add(id, copy);
+            return true;
         }
 
-        if (snapshot.DibBytes is { } dib)
+        if (snapshot.Text is { } text)
         {
-            if (dib.IsEmpty || dib.Length > HvRdpLimits.MaxClipboardItemBytes)
-                return false;
-            dibBytes = dib.ToArray();
-            totalBytes += dibBytes.Length;
+            if (text.Length >= HvRdpLimits.MaxClipboardItemBytes / 2 || text.Contains('\0')) return false;
+            byte[] bytes = Encoding.Unicode.GetBytes(text + "\0");
+            remaining -= bytes.Length;
+            items.Add(CfUnicodeText, bytes);
         }
-
-        if (snapshot.HtmlBytes is { } html)
-        {
-            if (html.IsEmpty || html.Length + 1 > HvRdpLimits.MaxClipboardItemBytes)
-                return false;
-
-            ReadOnlySpan<byte> hs = html.Span;
-            if (hs[^1] == 0)
-            {
-                htmlBytes = hs.ToArray();
-            }
-            else
-            {
-                htmlBytes = new byte[hs.Length + 1];
-                hs.CopyTo(htmlBytes);
-            }
-            totalBytes += htmlBytes.Length;
-        }
-
-        if (totalBytes > HvRdpLimits.MaxClipboardSnapshotBytes)
+        if (!Add(LocalFormatPng, snapshot.PngBytes) || !Add(CfDibV5, snapshot.DibV5Bytes) ||
+            !Add(CfDib, snapshot.DibBytes) || !Add(LocalFormatHtml, snapshot.HtmlBytes, true) ||
+            !Add(LocalFormatRtf, snapshot.RtfBytes, true))
             return false;
 
         byte[]? pduToSend = null;
@@ -390,9 +413,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                 return false;
 
             _localSelectionRevision++;
-            _localUnicodeBytes = unicodeBytes;
-            _localDibBytes = dibBytes;
-            _localHtmlBytes = htmlBytes;
+            _localData = items;
 
             // Local clipboard set revokes active local file list & invalidates any in-flight remote clipboard fetch.
             _localFilesActive = false;
@@ -469,9 +490,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
 
             _localSelectionRevision++;
             _localFilesRevision = _localSelectionRevision;
-            _localUnicodeBytes = null;
-            _localDibBytes = null;
-            _localHtmlBytes = null;
+            _localData.Clear();
 
             _localFilesActive = true;
             _localFilesAcked = false;
@@ -531,6 +550,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             _localFgdBytes = null;
             _localFiles = null;
             _localFileCallback = null;
+            _advertisedFiles = null;
             prevAck = _pendingFileAnnounceAck;
             _pendingFileAnnounceAck = null;
 
@@ -785,6 +805,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                 {
                     _capsReceived = true;
                     _useLongFormatNames = (generalFlags & CbUseLongFormatNames) != 0;
+                    _canLock = (generalFlags & CbCanLockClipData) != 0;
                     _streamFileClipEnabled = (generalFlags & CbStreamFileClipEnabled) != 0;
                 }
             }
@@ -812,6 +833,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             if (!_capsReceived)
             {
                 _useLongFormatNames = false;
+                _canLock = false;
                 _streamFileClipEnabled = false;
             }
 
@@ -877,52 +899,47 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             _localFiles = null;
             _localFgdBytes = null;
             _localFileCallback = null;
-            _localUnicodeBytes = _localHtmlBytes = _localDibBytes = null;
+            _localData.Clear();
+            _advertisedFiles = null;
             _announceAgain = false;
             if (++_remoteEpoch == 0)
                 ++_remoteEpoch;
             _pendingEvents.Enqueue(new PendingUiEvent(PendingUiEventKind.Reset, false, null, default, _remoteEpoch));
             _remoteFiles = null;
-            foreach (PendingRemoteFileOperation op in _pendingRemoteStreams.Values)
+            foreach (var (streamId, op) in _pendingRemoteStreams)
+            {
+                if (op.Locked) continue;
                 cancelledRemoteStreams.Add(op.Tcs);
-            _pendingRemoteStreams.Clear();
+                _pendingRemoteStreams.Remove(streamId);
+            }
 
             _remoteAdvGeneration++;
             uint gen = _remoteAdvGeneration;
             _queuedRemoteRequests.Clear();
             ResetStagedSnapshotLocked();
 
-            uint? unicodeId = null;
-            uint? dibId = null;
-            uint? htmlId = null;
-            uint? fgdId = null;
-
-            bool acceptFiles = EnableRemoteFileLists && _streamFileClipEnabled;
-
-            for (int i = 0; i < formats.Count; i++)
+            foreach (var format in Formats)
             {
-                var (id, name) = formats[i];
-                if (id == CfUnicodeText && unicodeId is null)
-                    unicodeId = id;
-                else if (id == CfDib && dibId is null)
-                    dibId = id;
-                else if (name is not null && string.Equals(name, HtmlFormatName, StringComparison.OrdinalIgnoreCase) && htmlId is null)
-                    htmlId = id;
-                else if (acceptFiles && name is not null && string.Equals(name, FileGroupDescriptorWName, StringComparison.OrdinalIgnoreCase) && fgdId is null)
-                    fgdId = id;
+                foreach (var (id, name) in formats)
+                {
+                    if (format.Name is null ? id != format.Id || !string.IsNullOrEmpty(name)
+                        : !string.Equals(name, format.Name, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    _queuedRemoteRequests.Enqueue(new(format.Target, id, gen));
+                    break;
+                }
             }
-
-            if (unicodeId.HasValue)
-                _queuedRemoteRequests.Enqueue(new PendingRemoteRequest(RemoteRequestTarget.UnicodeText, unicodeId.Value, gen));
-            if (dibId.HasValue)
-                _queuedRemoteRequests.Enqueue(new PendingRemoteRequest(RemoteRequestTarget.Dib, dibId.Value, gen));
-            if (htmlId.HasValue)
-                _queuedRemoteRequests.Enqueue(new PendingRemoteRequest(RemoteRequestTarget.Html, htmlId.Value, gen));
-            if (fgdId.HasValue)
-                _queuedRemoteRequests.Enqueue(new PendingRemoteRequest(RemoteRequestTarget.FileGroupDescriptorW, fgdId.Value, gen));
-
             _stagingGeneration = gen;
-            _stagedHasDataFormats = unicodeId.HasValue || dibId.HasValue || htmlId.HasValue;
+            _stagedHasDataFormats = _queuedRemoteRequests.Count != 0;
+            if (EnableRemoteFileLists && _streamFileClipEnabled)
+            {
+                foreach (var (id, name) in formats)
+                {
+                    if (!string.Equals(name, FileGroupDescriptorWName, StringComparison.OrdinalIgnoreCase)) continue;
+                    _queuedRemoteRequests.Enqueue(new(RemoteRequestTarget.FileGroupDescriptorW, id, gen));
+                    break;
+                }
+            }
 
             if (!_remoteInFlight && !_remoteTimedOut && _queuedRemoteRequests.Count > 0)
             {
@@ -1002,12 +1019,8 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             {
                 if (_localFilesActive && requestedFormatId == LocalFormatFileGroupDescriptorW)
                     payload = _localFgdBytes;
-                else if (!_localFilesActive && requestedFormatId == CfUnicodeText)
-                    payload = _localUnicodeBytes;
-                else if (!_localFilesActive && requestedFormatId == CfDib)
-                    payload = _localDibBytes;
-                else if (!_localFilesActive && requestedFormatId == LocalFormatHtml)
-                    payload = _localHtmlBytes;
+                else if (!_localFilesActive)
+                    _localData.TryGetValue(requestedFormatId, out payload);
             }
 
             responsePdu = payload is not null
@@ -1063,12 +1076,24 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                         signal = true;
                     }
                 }
-                else if (succeeded)
+                else if (succeeded && !body.IsEmpty)
                 {
+                    _stagedBytes += body.Length;
+                    if (_stagedBytes > HvRdpLimits.MaxClipboardSnapshotBytes)
+                        throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, "Clipboard snapshot exceeds its byte budget.");
                     switch (completed.Target)
                     {
                         case RemoteRequestTarget.UnicodeText:
                             _stagedText = DecodeNullTerminatedUtf16(body);
+                            break;
+                        case RemoteRequestTarget.Png:
+                            _stagedPng = body.ToArray();
+                            break;
+                        case RemoteRequestTarget.DibV5:
+                            _stagedDibV5 = body.ToArray();
+                            break;
+                        case RemoteRequestTarget.Rtf:
+                            _stagedRtf = TrimTrailingNullByte(body);
                             break;
                         case RemoteRequestTarget.Dib:
                             if (!body.IsEmpty)
@@ -1085,7 +1110,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                 foreach (PendingRemoteRequest pending in _queuedRemoteRequests)
                 {
                     if (pending.AdvertisementGeneration == _remoteAdvGeneration &&
-                        pending.Target is RemoteRequestTarget.UnicodeText or RemoteRequestTarget.Dib or RemoteRequestTarget.Html)
+                        pending.Target != RemoteRequestTarget.FileGroupDescriptorW)
                     {
                         moreDataFormats = true;
                         break;
@@ -1094,7 +1119,8 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
 
                 if (_stagedHasDataFormats && !moreDataFormats && completed.Target != RemoteRequestTarget.FileGroupDescriptorW)
                 {
-                    var snap = new HvRdpClipboardSnapshot(_stagedText, _stagedDib, _stagedHtml);
+                    var snap = new HvRdpClipboardSnapshot(_stagedText, Optional(_stagedDib), Optional(_stagedHtml),
+                        Optional(_stagedDibV5), Optional(_stagedPng), Optional(_stagedRtf));
                     ResetStagedSnapshotLocked();
                     if (!snap.IsEmpty)
                     {
@@ -1133,23 +1159,27 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
 
         ushort chId;
         HvRdpLocalFileReadCallback? callback = null;
-        ulong capturedRevision = 0;
+        ulong capturedRevision;
+        long generation;
+        uint? lockId = body.Length == 28 ? BinaryPrimitives.ReadUInt32LittleEndian(body[24..]) : null;
+        FileSelection? selection = null;
 
         lock (_gate)
         {
             chId = _channelId;
-            bool validFlags = (isSize ^ isRange) &&
+            generation = _connectionGeneration;
+            if (lockId is uint id) _lockedFiles.TryGetValue(id, out selection);
+            var files = lockId.HasValue ? selection?.Files : _localFiles;
+            callback = lockId.HasValue ? selection?.Read : _localFileCallback;
+            bool validFlags = body.Length is 24 or 28 && dwFlags is FileContentsSize or FileContentsRange &&
+                (isSize ^ isRange) &&
                               (!isSize || (cbRequested == 8 && pos == 0)) &&
                               (!isRange || (cbRequested <= HvRdpLimits.MaxFileChunkBytes && pos <= long.MaxValue));
 
             if (!IsAvailableLocked ||
                 !_streamFileClipEnabled ||
-                !_localFilesActive ||
-                _localFiles is null ||
-                _localFileCallback is null ||
-                !validFlags ||
-                listIndex >= (uint)_localFiles.Count ||
-                _localFiles[(int)listIndex].IsDirectory ||
+                files is null || callback is null || !validFlags ||
+                listIndex >= (uint)files.Count || files[(int)listIndex].IsDirectory ||
                 _activeLocalFileReads >= HvRdpLimits.MaxConcurrentFileStreams)
             {
                 if (chId != 0)
@@ -1158,7 +1188,6 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             }
 
             _activeLocalFileReads++;
-            callback = _localFileCallback;
             capturedRevision = _localFilesRevision;
         }
 
@@ -1168,8 +1197,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             isSize,
             (long)pos,
             (int)cbRequested,
-            capturedRevision,
-            callback);
+            capturedRevision, generation, lockId, selection, callback);
     }
 
     private async Task ServeLocalFileContentsAsync(
@@ -1178,7 +1206,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
         bool querySizeOnly,
         long offset,
         int requestedCount,
-        ulong expectedRevision,
+        ulong expectedRevision, long generation, uint? lockId, FileSelection? selection,
         HvRdpLocalFileReadCallback callback)
     {
         byte[]? resultBytes = null;
@@ -1198,10 +1226,11 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             _activeLocalFileReads = Math.Max(0, _activeLocalFileReads - 1);
             chId = _channelId;
 
+            if (generation != _connectionGeneration) return;
             bool validResult = IsAvailableLocked &&
-                               _localFilesActive &&
-                               _localFilesRevision == expectedRevision &&
-                               resultBytes is not null &&
+                (lockId is uint id ? _lockedFiles.TryGetValue(id, out var current) && ReferenceEquals(selection, current)
+                    : _localFilesActive && _localFilesRevision == expectedRevision) &&
+                resultBytes is not null &&
                                (querySizeOnly ? resultBytes.Length == 8 : resultBytes.Length <= requestedCount);
 
             pdu = validResult
@@ -1241,7 +1270,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             return;
         }
 
-        if (op.Flags == FileContentsSize && data.Length != 8)
+        if (data.Length > op.Limit || (op.Flags == FileContentsSize && data.Length != 8))
         {
             op.Tcs.TrySetException(new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Guest returned {data.Length} bytes for FILECONTENTS_SIZE."));
             return;
@@ -1260,8 +1289,10 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
     {
         var tcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         uint streamId;
-        byte[] reqPdu;
+        bool pin;
+        long generation;
         ushort chId;
+        cancellationToken.ThrowIfCancellationRequested();
 
         lock (_gate)
         {
@@ -1282,31 +1313,52 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             }
             while (_pendingRemoteStreams.ContainsKey(streamId));
 
-            _pendingRemoteStreams[streamId] = new PendingRemoteFileOperation(epoch, dwFlags, tcs);
+            pin = _canLock;
+            generation = _connectionGeneration;
+            _pendingRemoteStreams[streamId] = new(epoch, dwFlags, pin, requestedCount, tcs);
             chId = _channelId;
 
-            Span<byte> body = stackalloc byte[24];
+            Span<byte> body = stackalloc byte[pin ? 28 : 24];
             BinaryPrimitives.WriteUInt32LittleEndian(body[0..4], streamId);
             BinaryPrimitives.WriteUInt32LittleEndian(body[4..8], (uint)fileIndex);
             BinaryPrimitives.WriteUInt32LittleEndian(body[8..12], dwFlags);
             BinaryPrimitives.WriteUInt32LittleEndian(body[12..16], (uint)((ulong)offset & 0xFFFFFFFFUL));
             BinaryPrimitives.WriteUInt32LittleEndian(body[16..20], (uint)((ulong)offset >> 32));
             BinaryPrimitives.WriteUInt32LittleEndian(body[20..24], (uint)requestedCount);
-            reqPdu = BuildPacket(CbFileContentsRequest, 0, body);
+            try
+            {
+                if (pin)
+                {
+                    BinaryPrimitives.WriteUInt32LittleEndian(body[24..], streamId);
+                    _staticMux.SendChannelPdu(chId, BuildPacket(CbLockClipData, 0, body[24..]));
+                }
+                _staticMux.SendChannelPdu(chId, BuildPacket(CbFileContentsRequest, 0, body));
+            }
+            catch
+            {
+                _pendingRemoteStreams.Remove(streamId);
+                if (pin) _staticMux.SendChannelPdu(chId, BuildPacket(CbUnlockClipData, 0, body[24..]));
+                throw;
+            }
         }
 
-        _staticMux.SendChannelPdu(chId, reqPdu);
-
-        using var reg = cancellationToken.Register(() =>
+        try
+        {
+            return await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(RemoteRequestTimeoutMs), cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            throw new HvRdpProtocolException(HvRdpErrorCode.ChannelError, "File clipboard read timed out.");
+        }
+        finally
         {
             lock (_gate)
             {
-                _ = _pendingRemoteStreams.Remove(streamId);
+                _pendingRemoteStreams.Remove(streamId);
+                if (pin && generation == _connectionGeneration)
+                    _staticMux.SendChannelPdu(chId, BuildPacket(CbUnlockClipData, 0, BitConverter.GetBytes(streamId)));
             }
-            tcs.TrySetCanceled(cancellationToken);
-        });
-
-        return await tcs.Task.ConfigureAwait(false);
+        }
     }
 
     private byte[] DequeueNextFormatRequestLocked(ulong nowTickMs)
@@ -1323,27 +1375,21 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
 
     private byte[] BuildCurrentLocalFormatListPduLocked(out int numFormats)
     {
-        Span<(uint Id, string? Name)> entries =
-        [
-            default,
-            default,
-            default,
-        ];
+        Span<(uint Id, string? Name)> entries = [default, default, default, default, default, default];
+        _advertisedFiles = null;
         int count = 0;
 
         if (_localFilesActive && _localFgdBytes is not null)
         {
+            _advertisedFiles = new(_localFiles!, _localFileCallback!);
             entries[count++] = (LocalFormatFileGroupDescriptorW, FileGroupDescriptorWName);
             entries[count++] = (LocalFormatFileContents, FileContentsName);
         }
         else
         {
-            if (_localUnicodeBytes is not null)
-                entries[count++] = (CfUnicodeText, null);
-            if (_localDibBytes is not null)
-                entries[count++] = (CfDib, null);
-            if (_localHtmlBytes is not null)
-                entries[count++] = (LocalFormatHtml, HtmlFormatName);
+            foreach (var format in Formats)
+                if (_localData.ContainsKey(format.Id))
+                    entries[count++] = (format.Id, format.Name);
         }
 
         numFormats = count;
@@ -1392,7 +1438,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
         BinaryPrimitives.WriteUInt32LittleEndian(body[8..12], CbCapsVersion2);
         BinaryPrimitives.WriteUInt32LittleEndian(
             body[12..16],
-            CbUseLongFormatNames | CbStreamFileClipEnabled | CbFileClipNoFilePaths | CbHugeFileSupportEnabled);
+            CbUseLongFormatNames | CbStreamFileClipEnabled | CbFileClipNoFilePaths | CbCanLockClipData | CbHugeFileSupportEnabled);
         return BuildPacket(CbClipCaps, 0, body);
     }
 
@@ -1603,6 +1649,9 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
         return len == 0 ? string.Empty : Encoding.ASCII.GetString(bytes[..len]);
     }
 
+    private static ReadOnlyMemory<byte>? Optional(byte[]? bytes)
+        => bytes is null ? (ReadOnlyMemory<byte>?)null : bytes.AsMemory();
+
     private static byte[] TrimTrailingNullByte(ReadOnlySpan<byte> bytes)
     {
         int end = bytes.Length;
@@ -1615,6 +1664,8 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
     {
         _stagingGeneration = 0;
         _stagedText = null;
+        _stagedBytes = 0;
+        _stagedPng = _stagedDibV5 = _stagedRtf = null;
         _stagedDib = null;
         _stagedHtml = null;
         _stagedHasDataFormats = false;

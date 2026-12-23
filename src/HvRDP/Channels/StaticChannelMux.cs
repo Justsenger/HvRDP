@@ -40,10 +40,14 @@ internal sealed class StaticChannelMux
     private readonly Action<ushort, byte[]> _enqueueRawChannelWrite;
     private readonly IHvRdpPacketTap? _packetTap;
 
-    public StaticChannelMux(Action<ushort, byte[]> enqueueRawChannelWrite, IHvRdpPacketTap? packetTap = null)
+    private readonly Action<ushort, byte[], bool>? _enqueueWhole;
+
+    public StaticChannelMux(Action<ushort, byte[]> enqueueRawChannelWrite, IHvRdpPacketTap? packetTap = null,
+        Action<ushort, byte[], bool>? enqueueWhole = null)
     {
         _enqueueRawChannelWrite = enqueueRawChannelWrite;
         _packetTap = packetTap;
+        _enqueueWhole = enqueueWhole;
     }
 
     public void Register(IStaticChannelHandler handler)
@@ -166,35 +170,28 @@ internal sealed class StaticChannelMux
         string tag = ch?.Handler.Name ?? "vc";
         _packetTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.McsChannel, tag, completePdu);
 
-        uint totalLen = (uint)completePdu.Length;
-        int offset = 0;
-        bool first = true;
-
-        do
+        if (completePdu.Length > ChannelChunkLength && _enqueueWhole != null)
         {
-            int take = Math.Min(ChannelChunkLength, completePdu.Length - offset);
-            bool last = (offset + take) >= completePdu.Length;
-
-            uint flags = 0;
-            if (first)
-                flags |= ChannelFlagFirst;
-            if (last)
-                flags |= ChannelFlagLast;
-            if (showProtocol)
-                flags |= ChannelFlagShowProtocol;
-
-            byte[] packet = new byte[8 + take];
-            BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(0, 4), totalLen);
-            BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(4, 4), flags);
-            if (take > 0)
-                completePdu.Slice(offset, take).CopyTo(packet.AsSpan(8));
-
-            _enqueueRawChannelWrite(channelId, packet);
-
-            offset += take;
-            first = false;
+            // Reserve one queue item for a complete message. Never drop the tail of a fragmented PDU.
+            _enqueueWhole(channelId, completePdu.ToArray(), showProtocol);
+            return;
         }
-        while (offset < completePdu.Length);
+
+        for (int offset = 0; offset < completePdu.Length || offset == 0; offset += ChannelChunkLength)
+            _enqueueRawChannelWrite(channelId, MakeChunk(completePdu, offset, showProtocol));
+    }
+
+    internal static byte[] MakeChunk(ReadOnlySpan<byte> payload, int offset, bool showProtocol)
+    {
+        int take = Math.Min(ChannelChunkLength, payload.Length - offset);
+        uint flags = offset == 0 ? ChannelFlagFirst : 0;
+        if (offset + take == payload.Length) flags |= ChannelFlagLast;
+        if (showProtocol) flags |= ChannelFlagShowProtocol;
+        byte[] packet = new byte[8 + take];
+        BinaryPrimitives.WriteInt32LittleEndian(packet, payload.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(4), flags);
+        payload.Slice(offset, take).CopyTo(packet.AsSpan(8));
+        return packet;
     }
 
     public void DisconnectAll()

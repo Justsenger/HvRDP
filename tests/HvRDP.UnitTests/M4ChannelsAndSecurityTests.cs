@@ -20,7 +20,7 @@ namespace HvRDP.UnitTests;
 /// </list>
 /// </summary>
 [TestClass]
-public sealed class M4ChannelsAndSecurityTests
+public sealed partial class M4ChannelsAndSecurityTests
 {
     [TestMethod]
     public void DispChannel_EnforcesEvenWidth200MsDebounceAndServerAreaLimit()

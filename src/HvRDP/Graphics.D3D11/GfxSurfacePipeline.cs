@@ -542,7 +542,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         }
     }
 
-    internal void ResetConnection()
+    internal void ResetConnection(bool keepLastFrame = false)
     {
         lock (_lock)
         {
@@ -550,7 +550,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
             _activeFrameId = _totalFramesDecoded = 0;
             _outputWidth = _outputHeight = 0;
             _resizeGateStartMs = 0;
-            _pool.DiscardPendingFrame();
+            if (!keepLastFrame) _pool.DiscardPendingFrame();
             _syncedCpuSeq = _pool.CurrentSequence;
         }
     }
@@ -2294,6 +2294,8 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         }
     }
 
+    internal uint DeviceRefsAfterRelease { get; private set; }
+
     private void ReleaseD3D11Objects()
     {
         SafeRelease(ref _stagingTex);
@@ -2323,7 +2325,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         }
 
         SafeRelease(ref _ctx);
-        SafeRelease(ref _dev);
+        DeviceRefsAfterRelease = SafeRelease(ref _dev);
     }
 
     public void Dispose()

@@ -5,14 +5,21 @@ public enum HvRdpClipboardFormatKind : byte
     UnicodeText = 1,
     Dib = 2,
     HtmlFormat = 4,
+    DibV5 = 8,
+    Png = 16,
+    Rtf = 32,
 }
 
 public sealed record HvRdpClipboardSnapshot(
     string? Text = null,
     ReadOnlyMemory<byte>? DibBytes = null,
-    ReadOnlyMemory<byte>? HtmlBytes = null)
+    ReadOnlyMemory<byte>? HtmlBytes = null,
+    ReadOnlyMemory<byte>? DibV5Bytes = null,
+    ReadOnlyMemory<byte>? PngBytes = null,
+    ReadOnlyMemory<byte>? RtfBytes = null)
 {
-    public bool IsEmpty => Text is null && DibBytes is null && HtmlBytes is null;
+    public bool IsEmpty => Text is null && DibBytes is null && HtmlBytes is null &&
+        DibV5Bytes is null && PngBytes is null && RtfBytes is null;
 }
 
 public sealed record HvRdpFileDescriptor(

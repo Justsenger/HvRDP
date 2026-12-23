@@ -870,6 +870,8 @@ internal static class RdpActivationAndPdu
         w.Advance(6);
     }
 
+    internal const ushort MouseX = 0x0004, MouseHWheel = 0x0100;
+
     private static void WriteInputCapabilitySet(IBufferWriter<byte> w, bool enhancedMode, ushort serverInputFlags)
     {
         Span<byte> s = w.GetSpan(88);
@@ -882,12 +884,9 @@ internal static class RdpActivationAndPdu
         ushort desired = 0x0001;
         if ((serverInputFlags & (0x0008 | 0x0020)) != 0)
             desired |= 0x0008 | 0x0020;
-        if ((serverInputFlags & 0x0004) != 0)
-            desired |= 0x0004;
+        desired |= (ushort)(serverInputFlags & (MouseX | MouseHWheel));
         if ((serverInputFlags & 0x0010) != 0)
             desired |= 0x0010;
-        if ((serverInputFlags & 0x0100) != 0)
-            desired |= 0x0100;
         if (enhancedMode && (serverInputFlags & 0x0080) != 0)
             desired |= 0x0080;
 

@@ -34,6 +34,7 @@ public sealed partial class HvRdpSession : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
         _connectionOptions = _options = options;
+        _quality = (int)options.Quality;
         _desktopWidth = options.Width;
         _desktopHeight = options.Height;
         _compositor = new FrameCompositor(options.NativeCursorMode);
@@ -55,6 +56,28 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     public IHvRdpClipboardEndpoint? Clipboard => _clipboardEndpoint;
     public IHvRdpAudioOutputEndpoint? AudioOutput => _audioOutputEndpoint;
     public IHvRdpAudioInputEndpoint? AudioInput => _audioInputEndpoint;
+
+    private int _quality;
+    private readonly object _qualityGate = new();
+    private int _rehandshake;
+    private int _pointerActivity;
+    private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Most recently accepted preference. The server chooses the actual codecs.</summary>
+    public HvRdpQualityMode QualityMode => (HvRdpQualityMode)Volatile.Read(ref _quality);
+
+    public bool SetQualityMode(HvRdpQualityMode quality)
+    {
+        if (!_options.EnhancedMode || !Enum.IsDefined(quality)) return false;
+        lock (_qualityGate)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _connected) == 0) return false;
+            if (quality == QualityMode) return true;
+            if (!_inputQueue.TryEnqueue(new() { Kind = OutboundCommandKind.ChangeQuality })) return false;
+            Volatile.Write(ref _quality, (int)quality);
+            return true;
+        }
+    }
 
     public uint NegotiatedGfxVersion => Volatile.Read(ref _negotiatedGfxVersion);
     public uint ObservedGfxCodecMask => Volatile.Read(ref _observedGfxCodecMask);
@@ -107,6 +130,12 @@ public sealed partial class HvRdpSession : IAsyncDisposable
             return;
         }
 
+        if (Volatile.Read(ref _pointerActivity) != 0 && Volatile.Read(ref _connected) != 0 &&
+            _inputQueue.TryEnqueue(new() { Kind = OutboundCommandKind.ReleasePointers }))
+        {
+            try { await _released.Task.WaitAsync(TimeSpan.FromMilliseconds(150)).ConfigureAwait(false); }
+            catch (TimeoutException) { }
+        }
         _stopCts.Cancel();
         _inputQueue.Close();
         SignalSessionStopCore();
@@ -288,10 +317,12 @@ public sealed partial class HvRdpSession : IAsyncDisposable
             });
         }
 
-        public bool SendPointer(ushort x, ushort y, HvRdpPointerButton button = HvRdpPointerButton.None, bool down = false, short wheel = 0)
+        public bool SendPointer(ushort x, ushort y, HvRdpPointerButton button = HvRdpPointerButton.None, bool down = false, short wheel = 0, short horizontalWheel = 0)
         {
             if (!owner.CanAcceptDisplayInput)
                 return false;
+            if (!owner.PointerSupported(button, horizontalWheel)) return false;
+            if (down) Volatile.Write(ref owner._pointerActivity, 1);
             return owner._inputQueue.TryEnqueueAbsolutePointer(
                 x,
                 y,
@@ -299,13 +330,15 @@ public sealed partial class HvRdpSession : IAsyncDisposable
                 down,
                 wheel,
                 Volatile.Read(ref owner._desktopWidth),
-                Volatile.Read(ref owner._desktopHeight));
+                Volatile.Read(ref owner._desktopHeight), horizontalWheel);
         }
 
-        public bool SendRelativePointer(short dx, short dy, HvRdpPointerButton button = HvRdpPointerButton.None, bool down = false, short wheel = 0)
+        public bool SendRelativePointer(short dx, short dy, HvRdpPointerButton button = HvRdpPointerButton.None, bool down = false, short wheel = 0, short horizontalWheel = 0)
         {
             if (!owner._options.EnhancedMode || !SupportsRelativePointer || !owner.CanAcceptDisplayInput)
                 return false;
+            if (!owner.PointerSupported(button, horizontalWheel)) return false;
+            if (down) Volatile.Write(ref owner._pointerActivity, 1);
             return owner._inputQueue.TryEnqueueRelativePointer(
                 dx,
                 dy,
@@ -313,7 +346,7 @@ public sealed partial class HvRdpSession : IAsyncDisposable
                 down,
                 wheel,
                 Volatile.Read(ref owner._desktopWidth),
-                Volatile.Read(ref owner._desktopHeight));
+                Volatile.Read(ref owner._desktopHeight), horizontalWheel);
         }
 
         public bool RequestResize(int width, int height, uint desktopScale = 100)
@@ -347,6 +380,15 @@ public sealed partial class HvRdpSession : IAsyncDisposable
                 });
             }
         }
+    }
+
+    private int _inputFlags = 0x013D;
+    private bool PointerSupported(HvRdpPointerButton button, short horizontalWheel)
+    {
+        int flags = Volatile.Read(ref _inputFlags);
+        return (horizontalWheel == 0 || (flags & Protocol.RdpActivationAndPdu.MouseHWheel) != 0)
+            && (button is not (HvRdpPointerButton.XButton1 or HvRdpPointerButton.XButton2)
+                || (flags & Protocol.RdpActivationAndPdu.MouseX) != 0);
     }
 
     private bool CanAcceptDisplayInput =>

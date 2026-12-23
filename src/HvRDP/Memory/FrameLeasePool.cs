@@ -12,6 +12,7 @@ internal sealed unsafe class FrameBufferSlot
         _pool = pool;
         SlotIndex = slotIndex;
         _refCount = 1;
+        Interlocked.Increment(ref FrameLeasePool.ActiveLeases);
     }
 
     internal int SlotIndex { get; }
@@ -87,6 +88,7 @@ internal sealed unsafe class FrameBufferSlot
     internal void ResetRefCountToOne()
     {
         Volatile.Write(ref _refCount, 1);
+        Interlocked.Increment(ref FrameLeasePool.ActiveLeases);
     }
 
     internal bool TryRetain()
@@ -96,7 +98,10 @@ internal sealed unsafe class FrameBufferSlot
         {
             int actual = Interlocked.CompareExchange(ref _refCount, old + 1, old);
             if (actual == old)
+            {
+                Interlocked.Increment(ref FrameLeasePool.ActiveLeases);
                 return true;
+            }
             old = actual;
         }
         return false;
@@ -133,6 +138,7 @@ internal sealed unsafe class FrameBufferSlot
 /// </summary>
 internal sealed class FrameLeasePool
 {
+    internal static long ActiveLeases;
     private static long s_activeAllocations;
     private static long s_totalAllocatedBytes;
 
@@ -197,6 +203,7 @@ internal sealed class FrameLeasePool
         lock (_gate)
         {
             int remaining = Interlocked.Decrement(ref slotRefCount);
+            Interlocked.Decrement(ref ActiveLeases);
             if (remaining < 0)
                 throw new InvalidOperationException("FrameBufferSlot released more times than retained.");
 

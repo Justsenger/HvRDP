@@ -307,7 +307,7 @@ internal static class GccConference
         // supportedColorDepths: RNS_UD_24BPP_SUPPORT (1) | RNS_UD_16BPP_SUPPORT (2) | RNS_UD_15BPP_SUPPORT (4) | RNS_UD_32BPP_SUPPORT (8)
         BinaryPrimitives.WriteUInt16LittleEndian(block[142..144], 0x000F);
 
-        // earlyCapabilityFlags:
+        // MouseX and HWHEEL are negotiated in Confirm Active, independently of these earlyCapabilityFlags:
         // RNS_UD_CS_SUPPORT_ERRINFO_PDU (0x0001) |
         // RNS_UD_CS_WANT_32BPP_SESSION (0x0002) |
         // RNS_UD_CS_VALID_CONNECTION_TYPE (0x0020) |

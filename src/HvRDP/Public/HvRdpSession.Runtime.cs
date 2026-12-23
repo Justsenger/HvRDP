@@ -48,12 +48,14 @@ public sealed partial class HvRdpSession
     private RdpsndChannel? _rdpsndChannel;
     private AudinChannel? _audinChannel;
     private GfxSurfacePipeline? _gfxPipeline;
+    private RdpgfxChannel? _graphicsChannel;
     private VmConnectTransport? _activeTransport;
     private readonly object _stopEventGate = new();
     private nint _nativeStopEvent;
     private volatile bool _fallback2kLatched;
     private readonly object _resizeGate = new();
     private HvRdpSessionOptions _connectionOptions;
+    private int _qualityTimeoutQueued;
     private int _loginCompletedPending;
     private int _fatalExceptionCaptured;
     private HvRdpProtocolException? _backgroundFatalException;
@@ -66,7 +68,8 @@ public sealed partial class HvRdpSession
 
     partial void InitializeEndpointsCore()
     {
-        _staticMux = new StaticChannelMux(EnqueueRawStaticChannelWrite, _options.PacketTap);
+        _staticMux = new StaticChannelMux(EnqueueRawStaticChannelWrite, _options.PacketTap,
+            (id, data, show) => EnqueueStaticWrite(id, data, show ? 2u : 1u));
         _drdynvc = new DrdynvcMux(_staticMux, _options.PacketTap);
         _staticMux.Register(_drdynvc);
 
@@ -115,7 +118,7 @@ public sealed partial class HvRdpSession
         return _inputSink.SendScanCodes(ctrlV);
     }
 
-    private GfxSurfacePipeline? EnsureGfxPipeline()
+    internal GfxSurfacePipeline? EnsureGfxPipeline()
     {
         if (!_options.EnhancedMode || Volatile.Read(ref _disposed) != 0)
             return null;
@@ -250,6 +253,11 @@ public sealed partial class HvRdpSession
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 bool graphicsDisconnect = await RunConnectionAsync(cancellationToken, testStreams).ConfigureAwait(false);
+                if (Interlocked.Exchange(ref _rehandshake, 0) != 0 && !cancellationToken.IsCancellationRequested)
+                {
+                    TryPrepareFallback(qualityChange: true);
+                    continue;
+                }
                 if (!graphicsDisconnect || !_options.EnhancedMode || _fallback2kLatched ||
                     cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0 || !TryPrepareFallback())
                     break;
@@ -312,7 +320,7 @@ public sealed partial class HvRdpSession
 
     // Both I/O loops and the dispatcher have stopped. No packet from the old MCS
     // channel IDs can be reused, but a resize still in the queue supersedes DISP.
-    private bool TryPrepareFallback()
+    private bool TryPrepareFallback(bool qualityChange = false)
     {
         lock (_resizeGate)
         {
@@ -325,19 +333,23 @@ public sealed partial class HvRdpSession
                 (sent is { } layout && DispChannel.ExceedsFallbackBudget(layout.Width, layout.Height)) ||
                 (active && DispChannel.ExceedsFallbackBudget(_desktopWidth, _desktopHeight)) ||
                 (!active && sent is null && DispChannel.ExceedsFallbackBudget(_connectionOptions.Width, _connectionOptions.Height));
-            if (!exceedsBudget)
+            if (!qualityChange && !exceedsBudget)
                 return false;
 
-            _fallback2kLatched = true;
+            if (!qualityChange) _fallback2kLatched = true;
             Volatile.Write(ref _displayReady, 0);
-            (int Width, int Height, uint Scale) target = requested ?? (_options.Width, _options.Height, _options.DesktopScale);
+            (int Width, int Height, uint Scale) target = requested ?? (qualityChange
+                ? (_desktopWidth, _desktopHeight, _connectionOptions.DesktopScale)
+                : (_options.Width, _options.Height, _options.DesktopScale));
             _connectionOptions = FitConnection(target.Width, target.Height, target.Scale);
             _desktopWidth = _connectionOptions.Width;
             _desktopHeight = _connectionOptions.Height;
             _dispChannel.PrepareReconnect(_connectionOptions.Width, _connectionOptions.Height, _connectionOptions.DesktopScale);
         }
-        _gfxPipeline?.ResetConnection();
-        _compositor.ResetConnection();
+        _qualityTimeoutQueued = 0;
+        _graphicsChannel = null;
+        _gfxPipeline?.ResetConnection(qualityChange);
+        if (!qualityChange) _compositor.ResetConnection();
         lock (_gfxEventGate)
             _pendingGfxCapsEvents.Clear();
         Volatile.Write(ref _negotiatedGfxVersion, 0);
@@ -363,13 +375,13 @@ public sealed partial class HvRdpSession
             ? new VmConnectTransport(pair.Read, pair.Write)
             : new VmConnectTransport();
         _activeTransport = transport;
+        using var runtimeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         nint stopEvent = unsafeCreateManualResetEvent();
         lock (_stopEventGate)
             _nativeStopEvent = stopEvent;
 
         StaticChannelMux? staticMux = null;
         FbrBasicChannel? fbrChannel = null;
-        using var runtimeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
         try
         {
@@ -400,7 +412,7 @@ public sealed partial class HvRdpSession
                 GfxSurfacePipeline? gfx = EnsureGfxPipeline();
                 if (gfx is not null)
                 {
-                    var rdpgfx = new RdpgfxChannel(gfx, _options.Quality, OnGfxCapsUpdatedInternal);
+                    var rdpgfx = _graphicsChannel = new RdpgfxChannel(gfx, QualityMode, OnGfxCapsUpdatedInternal);
                     drdynvc.RegisterListener(rdpgfx);
                 }
             }
@@ -544,6 +556,7 @@ public sealed partial class HvRdpSession
                 }
             }
 
+            Volatile.Write(ref _inputFlags, demandInfo.ServerInputFlags);
             OnConnectedInternal(new HvRdpConnectedInfo(
                 EnhancedMode: _options.EnhancedMode,
                 SupportsUnicodeInput: _options.EnhancedMode && demandInfo.ServerSupportsUnicodeInput,
@@ -611,6 +624,8 @@ public sealed partial class HvRdpSession
             SuppressCancellationAsync(outboundTask),
             SuppressCancellationAsync(dispatcherTask)).ConfigureAwait(false);
 
+        if (Volatile.Read(ref _rehandshake) != 0 && !completed.IsFaulted) return false;
+
         // Propagate any fault from the primary completed transport task
         await completed.ConfigureAwait(false);
 
@@ -621,13 +636,18 @@ public sealed partial class HvRdpSession
     }
 
     private void EnqueueRawStaticChannelWrite(ushort channelId, byte[] packet)
+        => EnqueueStaticWrite(channelId, packet, 0);
+
+    private void EnqueueStaticWrite(ushort channelId, byte[] packet, uint fragmentation)
     {
-        _ = _inputQueue.TryEnqueue(new OutboundCommand
+        if (!_inputQueue.TryEnqueue(new OutboundCommand
         {
             Kind = OutboundCommandKind.RawChannelWrite,
             ChannelId = channelId,
             Payload = packet,
-        });
+            AuxA = fragmentation,
+        }) && Volatile.Read(ref _disposed) == 0)
+            throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, "Static channel send queue is full.");
     }
 
     internal static async Task JoinMcsChannelAsync(
@@ -903,6 +923,7 @@ public sealed partial class HvRdpSession
                     case SlowPathDataPduKind.DemandActive:
                         currentShareId = slowPdu.DemandActive.ShareId;
                         Volatile.Write(ref _activeShareId, currentShareId);
+                        Volatile.Write(ref _inputFlags, slowPdu.DemandActive.ServerInputFlags);
                         Volatile.Write(ref _supportsUnicodeInput, (_options.EnhancedMode && slowPdu.DemandActive.ServerSupportsUnicodeInput) ? 1 : 0);
                         Volatile.Write(ref _supportsRelativePointer, (_options.EnhancedMode && slowPdu.DemandActive.ServerSupportsRelativePointer) ? 1 : 0);
                         await SendActivationFinalizationAsync(transport, slowPdu.DemandActive, userChannelId, ioChannelId, securityLayer, token).ConfigureAwait(false);
@@ -970,6 +991,21 @@ public sealed partial class HvRdpSession
         IRdpSecurityLayer? securityLayer,
         CancellationToken cancellationToken)
     {
+        var held = new Dictionary<HvRdpPointerButton, OutboundCommand>();
+        async Task ReleaseAsync()
+        {
+            foreach (var press in held.Values)
+            {
+                var release = press;
+                release.Down = false;
+                release.DeltaX = release.DeltaY = 0;
+                release.X = (ushort)Math.Min(press.X, _desktopWidth - 1);
+                release.Y = (ushort)Math.Min(press.Y, _desktopHeight - 1);
+                await transport.WriteFastPathInputAsync(release, securityLayer, _options.PacketTap, cancellationToken).ConfigureAwait(false);
+            }
+            held.Clear();
+        }
+
         while (!cancellationToken.IsCancellationRequested && await _inputQueue.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
         {
             while (!cancellationToken.IsCancellationRequested && _inputQueue.TryDequeue(out OutboundCommand cmd))
@@ -984,9 +1020,31 @@ public sealed partial class HvRdpSession
                     case OutboundCommandKind.RelativePointer:
                     {
                         await transport.WriteFastPathInputAsync(cmd, securityLayer, _options.PacketTap, cancellationToken).ConfigureAwait(false);
+                        if (cmd.Button != HvRdpPointerButton.None)
+                        {
+                            if (cmd.Down) held[cmd.Button] = cmd;
+                            else held.Remove(cmd.Button);
+                        }
                         break;
                     }
 
+                    case OutboundCommandKind.ReleasePointers:
+                        await ReleaseAsync().ConfigureAwait(false);
+                        _released.TrySetResult();
+                        break;
+                    case OutboundCommandKind.ChangeQuality:
+                    {
+                        HvRdpQualityMode mode;
+                        lock (_qualityGate) mode = QualityMode;
+                        if (cmd.AuxA == 0 && _graphicsChannel?.RequestQuality(mode) == true)
+                        {
+                            SignalDispatcher();
+                            break;
+                        }
+                        await ReleaseAsync().ConfigureAwait(false);
+                        Volatile.Write(ref _rehandshake, 1);
+                        return;
+                    }
                     case OutboundCommandKind.DisplayResize:
                     {
                         int reqWidth = (int)(cmd.AuxA & 0xFFFFu);
@@ -1000,7 +1058,14 @@ public sealed partial class HvRdpSession
                     {
                         if (cmd.Payload is { Length: > 0 } payload && cmd.ChannelId != 0)
                         {
-                            await transport.WriteMcsSendDataAsync(userChannelId, cmd.ChannelId, 0, payload, securityLayer, cancellationToken).ConfigureAwait(false);
+                            if (cmd.AuxA == 0)
+                                await transport.WriteMcsSendDataAsync(userChannelId, cmd.ChannelId, 0, payload, securityLayer, cancellationToken).ConfigureAwait(false);
+                            else
+                                for (int offset = 0; offset < payload.Length; offset += StaticChannelMux.ChannelChunkLength)
+                                {
+                                    byte[] part = StaticChannelMux.MakeChunk(payload, offset, cmd.AuxA == 2);
+                                    await transport.WriteMcsSendDataAsync(userChannelId, cmd.ChannelId, 0, part, securityLayer, cancellationToken).ConfigureAwait(false);
+                                }
                         }
                         break;
                     }
@@ -1023,6 +1088,15 @@ public sealed partial class HvRdpSession
     private int ComputeDispatcherWaitTimeoutMs(ulong nowTickMs)
     {
         int waitMs = Volatile.Read(ref _gfxPipeline)?.GetResizeGateWaitTimeoutMs(nowTickMs) ?? Timeout.Infinite;
+        long deadline = _graphicsChannel?.QualityDeadline ?? 0;
+        if (deadline != 0)
+        {
+            long left = deadline - (long)nowTickMs;
+            if (left <= 0 && Interlocked.CompareExchange(ref _qualityTimeoutQueued, 1, 0) == 0 &&
+                !_inputQueue.TryEnqueue(new() { Kind = OutboundCommandKind.ChangeQuality, AuxA = 1 }))
+                Volatile.Write(ref _qualityTimeoutQueued, 0);
+            waitMs = MinTimeout(waitMs, (int)Math.Clamp(left, 50, 5000));
+        }
         waitMs = MinTimeout(waitMs, _dispChannel?.GetWaitTimeoutMs(nowTickMs) ?? Timeout.Infinite);
         waitMs = MinTimeout(waitMs, _cliprdrChannel?.CheckTimeoutsAndGetWaitMs(nowTickMs) ?? Timeout.Infinite);
         return waitMs;
@@ -1124,7 +1198,7 @@ public sealed partial class HvRdpSession
         {
             GfxSurfacePipeline? gfx = EnsureGfxPipeline();
             if (gfx is not null)
-                drdynvc.RegisterListener(new RdpgfxChannel(gfx, _options.Quality, OnGfxCapsUpdatedInternal));
+                drdynvc.RegisterListener(_graphicsChannel = new RdpgfxChannel(gfx, QualityMode, OnGfxCapsUpdatedInternal));
         }
 
         staticMux.BindServerChannelIds(staticChannelIds.Span);

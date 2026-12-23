@@ -49,6 +49,7 @@ internal sealed class FastPathCodec
 {
     private const byte FastPathInputEventScancode = 0x00;
     private const byte FastPathInputEventMouse = 0x01;
+    private const byte FastPathInputEventMouseX = 0x02;
     private const byte FastPathInputEventSync = 0x03;
     private const byte FastPathInputEventUnicode = 0x04;
     private const byte FastPathInputEventRelMouse = 0x05;
@@ -58,7 +59,7 @@ internal sealed class FastPathCodec
     private const byte FastPathKbdExtended1 = 0x04;
 
     private const ushort PtrFlagsWheel = 0x0200;
-    private const ushort PtrFlagsWheelNegative = 0x0100;
+    private const ushort PtrFlagsHWheel = 0x0400;
     private const ushort PtrFlagsMove = 0x0800;
     private const ushort PtrFlagsDown = 0x8000;
     private const ushort PtrFlagsButton1 = 0x1000; // Left
@@ -161,26 +162,24 @@ internal sealed class FastPathCodec
             }
 
             case OutboundCommandKind.AbsolutePointer:
-            {
-                ushort ptrFlags = BuildMousePointerFlags(cmd.Button, cmd.Down, cmd.Wheel, isRelative: false);
-                events[0] = (byte)(FastPathInputEventMouse << 5);
-                BinaryPrimitives.WriteUInt16LittleEndian(events[1..3], ptrFlags);
-                BinaryPrimitives.WriteUInt16LittleEndian(events[3..5], cmd.X);
-                BinaryPrimitives.WriteUInt16LittleEndian(events[5..7], cmd.Y);
-                numEvents = 1;
-                len = 7;
-                break;
-            }
-
             case OutboundCommandKind.RelativePointer:
             {
-                ushort ptrFlags = BuildMousePointerFlags(cmd.Button, cmd.Down, cmd.Wheel, isRelative: true);
-                events[0] = (byte)(FastPathInputEventRelMouse << 5);
-                BinaryPrimitives.WriteUInt16LittleEndian(events[1..3], ptrFlags);
-                BinaryPrimitives.WriteInt16LittleEndian(events[3..5], cmd.DeltaX);
-                BinaryPrimitives.WriteInt16LittleEndian(events[5..7], cmd.DeltaY);
-                numEvents = 1;
-                len = 7;
+                bool relative = cmd.Kind == OutboundCommandKind.RelativePointer;
+                if (!BoundedInputQueue.ValidateRelativePointer(cmd.Button, cmd.Down, cmd.Wheel, 1, 1, cmd.HorizontalWheel))
+                    return [];
+                bool extended = cmd.Button is HvRdpPointerButton.XButton1 or HvRdpPointerButton.XButton2;
+                bool scroll = cmd.Wheel != 0 || cmd.HorizontalWheel != 0;
+                byte tag = relative ? FastPathInputEventRelMouse : extended ? FastPathInputEventMouseX : FastPathInputEventMouse;
+                ushort x = relative ? unchecked((ushort)cmd.DeltaX) : cmd.X;
+                ushort y = relative ? unchecked((ushort)cmd.DeltaY) : cmd.Y;
+                // The wheel path returns before applying relative motion.
+                bool split = relative && scroll && (x != 0 || y != 0);
+                if (split)
+                    WritePointer(events, tag, PtrFlagsMove, x, y);
+                WritePointer(events[(split ? 7 : 0)..], tag, BuildMousePointerFlags(cmd),
+                    split ? (ushort)0 : x, split ? (ushort)0 : y);
+                numEvents = (byte)(split ? 2 : 1);
+                len = numEvents * 7;
                 break;
             }
 
@@ -774,30 +773,28 @@ internal sealed class FastPathCodec
         return dst;
     }
 
-    private static ushort BuildMousePointerFlags(HvRdpPointerButton button, bool down, short wheel, bool isRelative)
+    private static void WritePointer(Span<byte> dst, byte tag, ushort flags, ushort x, ushort y)
     {
-        if (wheel != 0)
-        {
-            if (wheel < 0)
-            {
-                ushort mag = (ushort)Math.Clamp(-wheel, 1, 255);
-                return (ushort)(PtrFlagsWheel | PtrFlagsWheelNegative | (0x0100 - mag));
-            }
-            return (ushort)(PtrFlagsWheel | (ushort)Math.Clamp((int)wheel, 1, 255));
-        }
+        dst[0] = (byte)(tag << 5);
+        BinaryPrimitives.WriteUInt16LittleEndian(dst[1..], flags);
+        BinaryPrimitives.WriteUInt16LittleEndian(dst[3..], x);
+        BinaryPrimitives.WriteUInt16LittleEndian(dst[5..], y);
+    }
 
-        ushort flags = button switch
+    private static ushort BuildMousePointerFlags(in OutboundCommand cmd)
+    {
+        if (cmd.Wheel != 0) return (ushort)(PtrFlagsWheel | (cmd.Wheel & 0x1ff));
+        if (cmd.HorizontalWheel != 0) return (ushort)(PtrFlagsHWheel | (cmd.HorizontalWheel & 0x1ff));
+        int button = cmd.Button switch
         {
-            HvRdpPointerButton.Left => (ushort)(PtrFlagsButton1 | (down ? PtrFlagsDown : 0)),
-            HvRdpPointerButton.Right => (ushort)(PtrFlagsButton2 | (down ? PtrFlagsDown : 0)),
-            HvRdpPointerButton.Middle => (ushort)(PtrFlagsButton3 | (down ? PtrFlagsDown : 0)),
+            HvRdpPointerButton.Left => PtrFlagsButton1,
+            HvRdpPointerButton.Right => PtrFlagsButton2,
+            HvRdpPointerButton.Middle => PtrFlagsButton3,
+            HvRdpPointerButton.XButton1 => 1,
+            HvRdpPointerButton.XButton2 => 2,
             _ => PtrFlagsMove,
         };
-
-        if (isRelative && button == HvRdpPointerButton.None)
-            flags = PtrFlagsMove;
-
-        return flags;
+        return (ushort)(button | (cmd.Down ? PtrFlagsDown : 0));
     }
 
     private static DecodedPointerImage BuildDefaultArrowCursor()

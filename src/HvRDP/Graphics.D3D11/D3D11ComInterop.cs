@@ -420,12 +420,11 @@ internal static unsafe class D3D11ComInterop
         return hr;
     }
 
-    public static void SafeRelease(ref void* comObj)
+    public static uint SafeRelease(ref void* comObj)
     {
         void* p = comObj;
         comObj = null;
-        if (p != null)
-            _ = ((delegate* unmanaged[Stdcall]<void*, uint>)Vtbl(p)[2])(p);
+        return p == null ? 0 : ((delegate* unmanaged[Stdcall]<void*, uint>)Vtbl(p)[2])(p);
     }
 
     public static void ReleaseRaw(void* comObj)
