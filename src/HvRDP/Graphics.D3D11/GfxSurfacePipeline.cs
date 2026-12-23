@@ -77,7 +77,7 @@ internal enum GfxSurfacePixelFormat : byte
 /// </summary>
 internal interface IGfxSoftwareCodecProvider : IDisposable
 {
-    void ResetCodecs(int width, int height);
+    void ResetCodecs(bool resetClearCodec);
     void CreateSurfaceContext(ushort surfaceId, int width, int height);
     void DeleteSurfaceContext(ushort surfaceId);
     bool ClearCodecNeedsExistingPixels(ReadOnlySpan<byte> data, int cmdWidth, int cmdHeight, HvRdpRect clampedDest);
@@ -533,6 +533,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         {
             FreeAllSurfacesLocked();
             EvictAllCacheLocked();
+            _softwareCodecs?.ResetCodecs(resetClearCodec: true);
             _activeHevc = false;
             _confirmedCapsVersion = 0u;
             _confirmedCapsFlags = 0u;
@@ -576,7 +577,9 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
             if (hadPublishedFrame)
                 _resizeGateStartMs = nowMs;
 
-            _softwareCodecs?.ResetCodecs(Math.Max(1, width), Math.Max(1, height));
+            // RESETGRAPHICS replaces surfaces. The next ClearCodec band can still
+            // reference slots numbered from the preceding desktop.
+            _softwareCodecs?.ResetCodecs(resetClearCodec: false);
             return true;
         }
     }

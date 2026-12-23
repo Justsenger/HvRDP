@@ -14,11 +14,10 @@ internal sealed class GfxSoftwareCodecProvider : IGfxSoftwareCodecProvider
     private readonly ProgressiveDecoder _progressive = new();
     private readonly RemoteFxDecoder _rfx = new();
 
-    public void ResetCodecs(int width, int height)
+    public void ResetCodecs(bool resetClearCodec)
     {
-        _ = width;
-        _ = height;
-        _clear.Reset();
+        if (resetClearCodec)
+            _clear.Reset();
         _progressive.Reset();
         _rfx.Reset();
     }
@@ -142,10 +141,5 @@ internal sealed class GfxSoftwareCodecProvider : IGfxSoftwareCodecProvider
             invalidRegion);
     }
 
-    public void Dispose()
-    {
-        _clear.Reset();
-        _progressive.Reset();
-        _rfx.Reset();
-    }
+    public void Dispose() => ResetCodecs(resetClearCodec: true);
 }
