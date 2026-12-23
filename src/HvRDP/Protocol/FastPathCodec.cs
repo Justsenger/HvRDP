@@ -236,8 +236,7 @@ internal sealed class FastPathCodec
             if (!securityLayer.TryUnwrapFastPathOutput(encryptionFlags, ref unwrapped))
                 throw new HvRdpProtocolException(HvRdpErrorCode.SecurityLayerFailed, "FastPath Standard RDP Security MAC/RC4 verification failed.");
 
-            int offset = copy.Length - unwrapped.Length;
-            bodyMem = copy.AsMemory(offset, unwrapped.Length);
+            bodyMem = unwrapped.ToArray();
         }
 
         int cursor = 0;

@@ -47,6 +47,7 @@ internal enum SlowPathDataPduKind : byte
     SaveSessionInfo = 8,
     AutoDetectRequest = 9,
     AutoDetectResponse = 10,
+    Licensing = 11,
 }
 
 internal readonly record struct ParsedSlowPathPdu(
@@ -231,7 +232,9 @@ internal static class RdpActivationAndPdu
 
             if ((secFlags & (SecLicensePkt | SecLicenseEncryptCs)) != 0)
             {
-                isLicensingValid = ValidateLicenseBody(unwrapped);
+                isLicensingValid = RdpClientLicensing.IsValidServerLicensingPreamble(unwrapped);
+                if (isLicensingValid)
+                    results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.Licensing, default, 0, 0, unwrapped.ToArray()));
                 return isLicensingValid;
             }
 
@@ -250,24 +253,28 @@ internal static class RdpActivationAndPdu
             if ((secFlags & SecHeartbeat) != 0)
                 return true;
 
-            int diff = copy.Length - unwrapped.Length;
-            mcsPayload = copy.AsMemory(diff, unwrapped.Length);
+            mcsPayload = unwrapped.ToArray();
             s = mcsPayload.Span;
             baseOffset = 0;
         }
         else if (expectBasicSecurityHeader && s.Length >= 4)
         {
+            // [MS-RDPBCGR §2.2.8.1.1.2.1]: TS_SECURITY_HEADER.flagsHi (bytes 2..4) is unused and MUST be
+            // ignored on receipt (e.g. Linux xrdp populates flagsHi with the licensing PDU byte length).
             ushort secFlags = BinaryPrimitives.ReadUInt16LittleEndian(s[0..2]);
-            ushort secFlagsHi = BinaryPrimitives.ReadUInt16LittleEndian(s[2..4]);
-            if (secFlagsHi == 0 &&
-                (secFlags & (SecLicensePkt | SecLicenseEncryptCs)) != 0 &&
-                (secFlags & ~(SecLicensePkt | SecLicenseEncryptCs)) == 0)
+            if ((secFlags & (SecLicensePkt | SecLicenseEncryptCs)) != 0 &&
+                (secFlags & ~(SecLicensePkt | SecLicenseEncryptCs)) == 0 &&
+                RdpClientLicensing.IsValidServerLicensingPreamble(s[4..]))
             {
-                isLicensingValid = ValidateLicenseBody(s[4..]);
-                return isLicensingValid;
+                isLicensingValid = true;
+                results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.Licensing, default, 0, 0, mcsPayload[4..]));
+                return true;
             }
 
-            if (secFlagsHi == 0 && (secFlags & (SecAutodetectReq | SecAutodetectRsp | SecHeartbeat)) != 0 &&
+            ushort secondWord = BinaryPrimitives.ReadUInt16LittleEndian(s[2..4]);
+            bool looksLikeShareControl = s.Length == secFlags && (secondWord & 0xFFF0) == TsProtocolVersion;
+            if (!looksLikeShareControl &&
+                (secFlags & (SecAutodetectReq | SecAutodetectRsp | SecHeartbeat)) != 0 &&
                 (secFlags & ~(SecAutodetectReq | SecAutodetectRsp | SecHeartbeat)) == 0)
             {
                 if ((secFlags & SecAutodetectReq) != 0)
@@ -635,13 +642,7 @@ internal static class RdpActivationAndPdu
     }
 
     private static bool ValidateLicenseBody(ReadOnlySpan<byte> body)
-    {
-        // [MS-RDPBCGR §2.2.1.12]: bMsgType(1), flags(1), wMsgSize(2)
-        if (body.Length < 4)
-            return false;
-        ushort msgSize = BinaryPrimitives.ReadUInt16LittleEndian(body[2..4]);
-        return msgSize >= 4 && msgSize <= body.Length;
-    }
+        => RdpClientLicensing.IsValidServerLicensingPreamble(body);
 
     private static bool TryParseDemandActiveBody(ReadOnlySpan<byte> body, out DemandActiveInfo info)
     {

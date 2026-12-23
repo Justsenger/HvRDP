@@ -404,7 +404,8 @@ public sealed partial class HvRdpSession
                         ioChannelId,
                         messageChannelId,
                         securityLayer,
-                        hsToken).ConfigureAwait(false);
+                        hsToken,
+                        gccResp.ServerCertificateBlob).ConfigureAwait(false);
 
                     shareId = demandInfo.ShareId;
                     Volatile.Write(ref _activeShareId, shareId);
@@ -565,9 +566,11 @@ public sealed partial class HvRdpSession
         ushort ioChannelId,
         ushort messageChannelId,
         IRdpSecurityLayer? securityLayer,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ReadOnlyMemory<byte> fallbackServerCertificateBlob = default)
     {
         var slowBatch = new List<ParsedSlowPathPdu>(4);
+        var licensing = new RdpClientLicensing(fallbackServerCertificateBlob.Span);
         bool licensingCompleted = false;
         while (true)
         {
@@ -628,8 +631,26 @@ public sealed partial class HvRdpSession
 
             if (isLicensing)
             {
-                // bMsgType == 0xFF (ERROR_ALERT) concludes the Licensing phase
-                if (sendData.Payload.Length >= 5 && sendData.Payload.Span[4] == 0xFF)
+                if (slowBatch.Count == 0 || slowBatch[0].Kind != SlowPathDataPduKind.Licensing)
+                    throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Malformed RDP Licensing PDU before Demand Active.");
+
+                if (!licensing.TryProcessServerPacket(slowBatch[0].UpdatePayload.Span, out byte[]? licRsp, out bool licDone))
+                {
+                    throw new HvRdpProtocolException(
+                        HvRdpErrorCode.SecurityLayerFailed,
+                        "RDP client licensing handshake ([MS-RDPELE]) failed or was aborted by server.");
+                }
+
+                if (licRsp is not null)
+                {
+                    ushort outLicFlags = securityLayer is { IsEncrypted: true }
+                        ? (ushort)(RdpActivationAndPdu.SecLicensePkt | RdpActivationAndPdu.SecLicenseEncryptCs)
+                        : RdpActivationAndPdu.SecLicensePkt;
+                    _options.PacketTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "LICENSE_RSP", licRsp);
+                    await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, outLicFlags, licRsp, securityLayer, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (licDone)
                     licensingCompleted = true;
                 continue;
             }
@@ -704,7 +725,6 @@ public sealed partial class HvRdpSession
     {
         CancellationToken token = runtimeCts.Token;
         uint currentShareId = initialShareId;
-        bool awaitingReactivation = false;
         var fastPath = new FastPathCodec();
         var updateBridge = new FastPathUpdateBridge(this);
 
@@ -757,7 +777,7 @@ public sealed partial class HvRdpSession
 
             if (!RdpActivationAndPdu.TryParseSlowPathIoPayloads(
                 sendData.Payload,
-                expectBasicSecurityHeader: awaitingReactivation,
+                expectBasicSecurityHeader: false,
                 securityLayer,
                 out bool isLicensing,
                 slowBatch))
@@ -773,12 +793,10 @@ public sealed partial class HvRdpSession
                 switch (slowPdu.Kind)
                 {
                     case SlowPathDataPduKind.DeactivateAll:
-                        awaitingReactivation = true;
                         fastPath.Reset();
                         break;
 
                     case SlowPathDataPduKind.DemandActive:
-                        awaitingReactivation = false;
                         currentShareId = slowPdu.DemandActive.ShareId;
                         Volatile.Write(ref _activeShareId, currentShareId);
                         Volatile.Write(ref _supportsUnicodeInput, (_options.EnhancedMode && slowPdu.DemandActive.ServerSupportsUnicodeInput) ? 1 : 0);

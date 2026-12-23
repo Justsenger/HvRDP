@@ -211,6 +211,7 @@ public sealed class ProtocolAndCodecFuzzTests
         rng.NextBytes(r2);
         var sec = new StandardRdpSecurity(StandardRdpSecurity.EncryptionMethod128Bit, StandardRdpSecurity.EncryptionLevelHigh, r1, r2);
         var autoDetect = new RdpAutoDetect();
+        var licensing = new RdpClientLicensing();
 
         byte[][] seeds =
         [
@@ -222,6 +223,8 @@ public sealed class ProtocolAndCodecFuzzTests
             [0x02, 1, 0, 0, 0, 27, 0, 0, 0, 1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0, 0, 0],
             [0x00, 0x10, 0x00, 0x00, 0x08, 0x00, 0x01, 0x00, 0x2B, 0x00, 0x04, 0x00, 0xAA, 0xBB, 0xCC, 0xDD],
             [0x00, 0x10, 0x00, 0x00, 0x12, 0x00, 0x02, 0x00, 0xC0, 0x08, 0x01, 0, 0, 0, 0x40, 0x42, 0x0F, 0, 0x02, 0, 0, 0],
+            [0xFF, 0x03, 0x10, 0x00, 0x07, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00],
+            [0x02, 0x03, 0x24, 0x00, 0, 0, 0, 0, 0x09, 0x00, 0x08, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
         ];
 
         byte[] mutBuf = new byte[256];
@@ -237,7 +240,7 @@ public sealed class ProtocolAndCodecFuzzTests
             long t0 = Stopwatch.GetTimestamp();
             try
             {
-                switch (iter % 7)
+                switch (iter % 8)
                 {
                     case 0:
                         dispInst.OnDataReceived(pkt);
@@ -265,6 +268,11 @@ public sealed class ProtocolAndCodecFuzzTests
                         _ = autoDetect.TryProcessRequestPdu(pkt, (ulong)iter, out _);
                         _ = autoDetect.TryProcessResponsePdu(pkt);
                         autoDetect.RecordInboundFrameBytes(pkt.Length);
+                        break;
+                    case 7:
+                        if ((iter & 255) == 0)
+                            licensing = new RdpClientLicensing();
+                        _ = licensing.TryProcessServerPacket(pkt, out _, out _);
                         break;
                 }
             }

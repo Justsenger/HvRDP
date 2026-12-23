@@ -86,7 +86,10 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
         bool thinClient = _qualityMode == HvRdpQualityMode.FrameRate;
         bool enableAvc = _qualityMode != HvRdpQualityMode.Quality && canH264;
-        bool enableHevc = _qualityMode == HvRdpQualityMode.FrameRate && canHevc;
+        // Windows 26100+ rdpserverbase.dll CheckCodecSupport caps H.264 at 4096x2304 (9,437,184 px) and disables
+        // hardware video above that threshold unless HEVC_ENABLE (up to 8192x8192) is advertised on V112+.
+        // Advertise HevcEnable in both Balanced and FrameRate modes while keeping AvcMmEnable on V113+ in Balanced.
+        bool enableHevc = _qualityMode != HvRdpQualityMode.Quality && canHevc;
         bool enableAvcMm = _qualityMode == HvRdpQualityMode.Balanced && enableAvc;
 
         advertised = new List<AdvertisedCapSet>(12)
