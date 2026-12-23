@@ -69,7 +69,8 @@ public sealed partial class HvRdpSession
         if (!_options.EnhancedMode)
             return;
 
-        _dispChannel = new DispChannel(SignalDispatcher, OnResizeRejectedInternal);
+        _dispChannel = new DispChannel(SignalDispatcher, OnResizeRejectedInternal,
+            () => (NegotiatedGfxVersion, Volatile.Read(ref _gfxPipeline)?.ActiveHevc == true));
         _drdynvc.RegisterListener(_dispChannel);
 
         if (_options.RedirectClipboard)

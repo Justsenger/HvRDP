@@ -408,7 +408,7 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
         byte[] adv = outbound[0];
         Assert.AreEqual((ushort)0x0012, BinaryPrimitives.ReadUInt16LittleEndian(adv.AsSpan(0, 2)));
         ushort capCount = BinaryPrimitives.ReadUInt16LittleEndian(adv.AsSpan(8, 2));
-        Assert.AreEqual((ushort)12, capCount);
+        Assert.AreEqual((ushort)15, capCount);
 
         // Verify 8.1 forces SMALL_CACHE (0x02) and 11.5 sets AVC_DISABLED | SCALEDMAP_DISABLE in Quality mode
         bool saw81 = false;
@@ -427,7 +427,7 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
             else if (ver == RdpgfxCapVersions.V115)
             {
                 saw115 = true;
-                Assert.AreEqual(RdpgfxCapsFlags.AvcDisabled | RdpgfxCapsFlags.ScaledMapDisable, flg);
+                Assert.AreEqual(RdpgfxCapsFlags.AvcDisabled, flg);
             }
             p += 8 + (int)len;
         }
@@ -438,12 +438,12 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
         ms.WriteByte(0xE0); // ZGFX_PACKET_COMPR_TYPE_RDP8 SINGLE descriptor
         ms.WriteByte(0x00); // Segment flags = uncompressed raw passthrough
 
-        // 1. CAPS_CONFIRM (11.3 with AVC_DISABLED | SCALEDMAP_DISABLE)
+        // 1. CAPS_CONFIRM (11.3 with AVC_DISABLED)
         Span<byte> confirmPdu = stackalloc byte[20];
         WriteGfxHdr(confirmPdu, 0x0013, 20);
         BinaryPrimitives.WriteUInt32LittleEndian(confirmPdu[8..12], RdpgfxCapVersions.V113);
         BinaryPrimitives.WriteUInt32LittleEndian(confirmPdu[12..16], 4u);
-        BinaryPrimitives.WriteUInt32LittleEndian(confirmPdu[16..20], RdpgfxCapsFlags.AvcDisabled | RdpgfxCapsFlags.ScaledMapDisable);
+        BinaryPrimitives.WriteUInt32LittleEndian(confirmPdu[16..20], RdpgfxCapsFlags.AvcDisabled);
         ms.Write(confirmPdu);
 
         // 2. RESET_GRAPHICS (fixed 340 bytes, 64x64, 1 monitor)
@@ -519,7 +519,7 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
         BinaryPrimitives.WriteUInt32LittleEndian(dst[4..8], length);
     }
 
-    private static void VerifySharedGpuTexturePixels(HvRdpGpuFrame gf)
+    private static void VerifySharedGpuTexturePixels(HvRdpGpuFrame gf, Action<ReadOnlySpan<byte>, int>? verify = null)
     {
         Span<uint> levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
         int hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out void* cdev, out _, out void* cctx);
@@ -558,6 +558,11 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
                 try
                 {
                     var span = new ReadOnlySpan<byte>(map.pData, (int)(map.RowPitch * sd.Height));
+                    if (verify is not null)
+                    {
+                        verify(span, (int)map.RowPitch);
+                        return;
+                    }
                     AssertPixelEquals(span, (int)map.RowPitch, 15, 15, 0x33, 0x22, 0x11, 0xFF);
                     AssertPixelEquals(span, (int)map.RowPitch, 35, 35, 0x66, 0x55, 0x44, 0xFF);
                     AssertPixelEquals(span, (int)map.RowPitch, 125, 105, 0x33, 0x22, 0x11, 0xFF);

@@ -92,7 +92,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
         bool enableHevc = _qualityMode != HvRdpQualityMode.Quality && canHevc;
         bool enableAvcMm = _qualityMode == HvRdpQualityMode.Balanced && enableAvc;
 
-        advertised = new List<AdvertisedCapSet>(12)
+        advertised = new List<AdvertisedCapSet>(15)
         {
             // 8.0: Pair ThinClient strictly with hardware H.264 availability (matching V103+ AvcThinClient).
             new(RdpgfxCapVersions.V80, 4u, (thinClient && enableAvc) ? RdpgfxCapsFlags.ThinClient : 0u),
@@ -112,8 +112,10 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
         advertised.Add(new(RdpgfxCapVersions.V103, 4u, caps103Plus & ~RdpgfxCapsFlags.SmallCache));
         advertised.Add(new(RdpgfxCapVersions.V104, 4u, caps103Plus));
-        // Omit 10.5 and 10.6 (client-side image scaling disabled); advertise 10.7 and 11.x with SCALEDMAP_DISABLE.
-        advertised.Add(new(RdpgfxCapVersions.V107, 4u, caps103Plus | RdpgfxCapsFlags.ScaledMapDisable));
+        advertised.Add(new(RdpgfxCapVersions.V105, 4u, caps103Plus));
+        advertised.Add(new(RdpgfxCapVersions.V106, 4u, caps103Plus));
+        advertised.Add(new(RdpgfxCapVersions.V106Compat, 4u, caps103Plus));
+        advertised.Add(new(RdpgfxCapVersions.V107, 4u, caps103Plus));
 
         ReadOnlySpan<uint> v11List =
         [
@@ -126,7 +128,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
         for (int i = 0; i < v11List.Length; i++)
         {
             uint ver = v11List[i];
-            uint flags = caps103Plus | RdpgfxCapsFlags.ScaledMapDisable;
+            uint flags = caps103Plus;
             if (enableHevc && ver >= RdpgfxCapVersions.V112)
                 flags |= RdpgfxCapsFlags.HevcEnable;
             if (enableAvcMm && ver >= RdpgfxCapVersions.V113)
@@ -324,11 +326,11 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
                     break;
 
                 case CmdMapSurfaceToWindow:
-                    HandleMapSurfaceToWindow(body);
+                    HandleWindowMapping(body, scaled: false);
                     break;
 
                 case CmdMapSurfaceToScaledWindow:
-                    HandleMapSurfaceToScaledWindow(body);
+                    HandleWindowMapping(body, scaled: true);
                     break;
 
                 case CmdUnused0014:
@@ -348,7 +350,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
             uint version = BinaryPrimitives.ReadUInt32LittleEndian(body[0..4]);
             uint dataLen = BinaryPrimitives.ReadUInt32LittleEndian(body[4..8]);
-            if (body.Length < 8 + dataLen)
+            if (dataLen > body.Length - 8)
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "RDPGFX_CAPS_CONFIRM_PDU capsDataLength exceeds PDU.");
 
             uint flags = dataLen >= 4 ? BinaryPrimitives.ReadUInt32LittleEndian(body[8..12]) : 0u;
@@ -388,7 +390,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             if (version == RdpgfxCapVersions.V81 && (flags & RdpgfxCapsFlags.Avc420Enabled) != 0)
                 _allowedCodecs[RdpgfxCodecIds.Avc420] = true;
 
-            if (version >= RdpgfxCapVersions.V112 && (flags & RdpgfxCapsFlags.HevcEnable) != 0)
+            if (version >= RdpgfxCapVersions.V112 && (flags & matched.Value.Flags & RdpgfxCapsFlags.HevcEnable) != 0)
                 _allowedCodecs[RdpgfxCodecIds.Hevc420] = true;
 
             _confirmedVersion = version;
@@ -537,6 +539,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
                     break;
                 }
 
+                case RdpgfxCodecIds.NsCodec:
                 case RdpgfxCodecIds.ClearCodec:
                 case RdpgfxCodecIds.CaProgressive:
                 case RdpgfxCodecIds.CaProgressiveV2:
@@ -699,38 +702,35 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             uint targetH = BinaryPrimitives.ReadUInt32LittleEndian(body[16..20]);
 
             if (originX > HvRdpLimits.MaxSurfaceDimension || originY > HvRdpLimits.MaxSurfaceDimension ||
+                targetW == 0 || targetH == 0 || (ulong)targetW * targetH > HvRdpLimits.MaxFrameBufferBytes / 4 ||
                 targetW > HvRdpLimits.MaxSurfaceDimension || targetH > HvRdpLimits.MaxSurfaceDimension)
             {
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "MapSurfaceToScaledOutput bounds exceed maximum surface size.");
             }
 
-            _owner._pipeline.MapSurfaceToOutput(surfaceId, (int)originX, (int)originY, (ulong)Environment.TickCount64);
+            _owner._pipeline.MapSurfaceToScaledOutput(surfaceId, (int)originX, (int)originY,
+                (int)targetW, (int)targetH, (ulong)Environment.TickCount64);
         }
 
-        private static void HandleMapSurfaceToWindow(ReadOnlySpan<byte> body)
+        private void HandleWindowMapping(ReadOnlySpan<byte> body, bool scaled)
         {
-            if (body.Length < 18)
-                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Truncated RDPGFX_MAP_SURFACE_TO_WINDOW_PDU.");
-            uint mappedW = BinaryPrimitives.ReadUInt32LittleEndian(body[10..14]);
-            uint mappedH = BinaryPrimitives.ReadUInt32LittleEndian(body[14..18]);
-            if (mappedW == 0 || mappedH == 0 || mappedW > HvRdpLimits.MaxSurfaceDimension || mappedH > HvRdpLimits.MaxSurfaceDimension)
-                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Invalid MapSurfaceToWindow dimensions.");
-        }
+            if (body.Length < (scaled ? 26 : 18))
+                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Truncated graphics window mapping.");
 
-        private static void HandleMapSurfaceToScaledWindow(ReadOnlySpan<byte> body)
-        {
-            if (body.Length < 26)
-                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Truncated RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU.");
-            uint mappedW = BinaryPrimitives.ReadUInt32LittleEndian(body[10..14]);
-            uint mappedH = BinaryPrimitives.ReadUInt32LittleEndian(body[14..18]);
-            uint targetW = BinaryPrimitives.ReadUInt32LittleEndian(body[18..22]);
-            uint targetH = BinaryPrimitives.ReadUInt32LittleEndian(body[22..26]);
+            ushort id = BinaryPrimitives.ReadUInt16LittleEndian(body);
+            ulong window = BinaryPrimitives.ReadUInt64LittleEndian(body[2..]);
+            uint mappedW = BinaryPrimitives.ReadUInt32LittleEndian(body[10..]);
+            uint mappedH = BinaryPrimitives.ReadUInt32LittleEndian(body[14..]);
+            uint targetW = scaled ? BinaryPrimitives.ReadUInt32LittleEndian(body[18..]) : mappedW;
+            uint targetH = scaled ? BinaryPrimitives.ReadUInt32LittleEndian(body[22..]) : mappedH;
             if (mappedW == 0 || mappedH == 0 || targetW == 0 || targetH == 0 ||
                 mappedW > HvRdpLimits.MaxSurfaceDimension || mappedH > HvRdpLimits.MaxSurfaceDimension ||
-                targetW > HvRdpLimits.MaxSurfaceDimension || targetH > HvRdpLimits.MaxSurfaceDimension)
-            {
-                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Invalid MapSurfaceToScaledWindow dimensions.");
-            }
+                targetW > HvRdpLimits.MaxSurfaceDimension || targetH > HvRdpLimits.MaxSurfaceDimension ||
+                (ulong)targetW * targetH > HvRdpLimits.MaxFrameBufferBytes / 4)
+                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Invalid graphics window dimensions.");
+
+            _owner._pipeline.MapSurfaceToScaledWindow(id, window, (int)mappedW, (int)mappedH,
+                (int)targetW, (int)targetH, (ulong)Environment.TickCount64);
         }
 
         private void EnsureCodecAllowed(ushort codecId)

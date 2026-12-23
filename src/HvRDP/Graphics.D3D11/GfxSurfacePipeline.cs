@@ -27,6 +27,9 @@ internal static class RdpgfxCapVersions
     public const uint V102 = 0x000A0200u;
     public const uint V103 = 0x000A0301u;
     public const uint V104 = 0x000A0400u;
+    public const uint V105 = 0x000A0502u;
+    public const uint V106 = 0x000A0600u;
+    public const uint V106Compat = 0x000A0601u;
     public const uint V107 = 0x000A0701u;
     public const uint V111 = 0x000B0101u;
     public const uint V112 = 0x000B0200u;
@@ -37,6 +40,7 @@ internal static class RdpgfxCapVersions
 internal static class RdpgfxCodecIds
 {
     public const ushort Uncompressed = 0x0000;
+    public const ushort NsCodec = 0x0001;
     public const ushort CaVideo = 0x0003;
     public const ushort ClearCodec = 0x0008;
     public const ushort CaProgressive = 0x0009;
@@ -59,6 +63,7 @@ internal static class RdpgfxObservedCodecBits
     public const uint Avc420 = 0x20u;
     public const uint Avc444 = 0x40u;
     public const uint Hevc420 = 0x80u;
+    public const uint NsCodec = 0x100u;
 }
 
 internal enum GfxSurfacePixelFormat : byte
@@ -128,7 +133,7 @@ internal interface IGfxSoftwareCodecProvider : IDisposable
 /// Pure C# Direct3D 11 surface compositor, DXGI MFT H.264/AVC444/HEVC pipeline, 800ms post-resize transitional-black gate,
 /// and 4-slot zero-copy shared NT handle texture publisher (with automatic software surface fallback if D3D11 is disabled/unavailable).
 /// </summary>
-internal sealed unsafe class GfxSurfacePipeline : IDisposable
+internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
 {
     private const int FrameDirtyCap = 64;
 
@@ -169,7 +174,12 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
         public readonly HvRdpRect[] FrameDirty = new HvRdpRect[FrameDirtyCap];
         public int FrameDirtyCount;
         public bool FrameDirtyFull;
-        public bool MappedToOutput;
+        public void* SrvBgra;
+        public ulong? WindowId;
+        public int SourceWidth;
+        public int SourceHeight;
+        public int TargetWidth;
+        public int TargetHeight;
         public int OriginX;
         public int OriginY;
         public bool HasContent;
@@ -253,6 +263,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
             FreeYuv444();
 
             SafeRelease(ref TexMoveScratch);
+            SafeRelease(ref SrvBgra);
             SafeRelease(ref RtvBgra);
             SafeRelease(ref TexBgra);
             CpuMirror = null;
@@ -318,13 +329,17 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
     private long _surfaceBytes;
     private long _cacheBytes;
 
+    private readonly NsCodecDecoder _nsCodec = new();
+    private volatile bool _activeHevc;
+    public bool ActiveHevc => _activeHevc;
+
     private uint _confirmedCapsVersion;
     private uint _confirmedCapsFlags;
 
     private int _outputWidth;
     private int _outputHeight;
-    private bool _hasMappedSurface;
-    private ushort _mappedSurfaceId;
+    private readonly List<GfxSurface> _mappings = [];
+    private bool _hasMappedSurface => _mappings.Count != 0;
     private bool _inFrame;
     private uint _activeFrameId;
     private uint _totalFramesDecoded;
@@ -464,7 +479,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
             bool closedAll = _pool.CloseSubscriber(callback);
             if (closedAll && _hasMappedSurface)
             {
-                GfxSurface? s = FindSurfaceLocked(_mappedSurfaceId);
+                GfxSurface? s = GetActiveMappingLocked();
                 if (s is not null)
                 {
                     s.FrameDirtyFull = true;
@@ -485,21 +500,12 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
             (newEpoch, long seq) = _pool.RequestCpuFallback();
             if (!_disposed && _hasMappedSurface && !_awaitingFullResizeFrame)
             {
-                GfxSurface? s = FindSurfaceLocked(_mappedSurfaceId);
-                if (s is { HasContent: true })
+                GfxSurface? s = GetActiveMappingLocked();
+                if (s is { HasContent: true } && SubmitMappedFrameLocked(s))
                 {
-                    var fullRect = new HvRdpRect(0, 0, s.Width, s.Height);
-                    if (EnsureCpuMirrorLocked(s, fullRect, syncExisting: false) &&
-                        ReadbackRectToCpuLocked(s, fullRect) &&
-                        s.CpuMirror is not null)
-                    {
-                        s.GpuAheadValid = false;
-                        s.FrameDirtyCount = 0;
-                        s.FrameDirtyFull = false;
-                        _syncedCpuSeq = seq;
-                        if (_compositor.SubmitFrame(s.CpuMirror.AsSpan(0, s.CpuStride * s.Height), s.Width, s.Height, s.CpuStride, bottomUp: false))
-                            wakeCpu = true;
-                    }
+                    ClearMappedDirtyLocked(s);
+                    _syncedCpuSeq = seq;
+                    wakeCpu = true;
                 }
             }
         }
@@ -514,6 +520,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
     {
         lock (_lock)
         {
+            _activeHevc = false;
             _confirmedCapsVersion = version;
             _confirmedCapsFlags = flags;
             _totalFramesDecoded = 0;
@@ -526,10 +533,9 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
         {
             FreeAllSurfacesLocked();
             EvictAllCacheLocked();
+            _activeHevc = false;
             _confirmedCapsVersion = 0u;
             _confirmedCapsFlags = 0u;
-            _hasMappedSurface = false;
-            _mappedSurfaceId = 0;
             _inFrame = false;
             _awaitingFullResizeFrame = false;
             _resizeDeferredPending = false;
@@ -548,8 +554,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
 
             FreeAllSurfacesLocked();
             bool hadPublishedFrame = _pool.CurrentSequence > 0 || _totalFramesDecoded > 0;
-            _hasMappedSurface = false;
-            _mappedSurfaceId = 0;
+            _activeHevc = false;
             _outputWidth = width;
             _outputHeight = height;
             _inFrame = false;
@@ -587,6 +592,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
                 _surfaceBytes -= replaced;
                 _softwareCodecs?.DeleteSurfaceContext(existing.SurfaceId);
                 _ = _surfaces.Remove(existing);
+                UnmapLocked(existing);
                 existing.Dispose();
             }
 
@@ -645,8 +651,6 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
                 return;
 
             _softwareCodecs?.DeleteSurfaceContext(surfaceId);
-            if (_hasMappedSurface && _mappedSurfaceId == surfaceId)
-                _hasMappedSurface = false;
 
             for (int i = 0; i < _surfaces.Count; i++)
             {
@@ -655,6 +659,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
                     GfxSurface victim = _surfaces[i];
                     _surfaceBytes -= BgraBytes(victim.Width, victim.Height);
                     _surfaces.RemoveAt(i);
+                    UnmapLocked(victim);
                     victim.Dispose();
                     break;
                 }
@@ -696,41 +701,6 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
             InvokeCallbacksSafely(gpuCallbacks);
 
         return totalDecoded;
-    }
-
-    public void MapSurfaceToOutput(ushort surfaceId, int originX, int originY, ulong nowMs)
-    {
-        Action[]? gpuCallbacks = null;
-        bool wakeCpu = false;
-        (int W, int H)? gpuDims = null;
-
-        lock (_lock)
-        {
-            if (_disposed)
-                return;
-
-            GfxSurface? s = FindSurfaceLocked(surfaceId);
-            if (s is not null)
-            {
-                s.OriginX = originX;
-                s.OriginY = originY;
-                s.MappedToOutput = true;
-                _hasMappedSurface = true;
-                _mappedSurfaceId = surfaceId;
-                if (s.HasContent)
-                {
-                    s.FrameDirtyFull = true;
-                    PublishOutputLocked(nowMs, out gpuCallbacks, out wakeCpu, out gpuDims);
-                }
-            }
-        }
-
-        if (gpuDims.HasValue)
-            _onGpuOutputDimensionsReady?.Invoke(gpuDims.Value.W, gpuDims.Value.H);
-        if (wakeCpu)
-            _signalDispatcher();
-        if (gpuCallbacks is not null)
-            InvokeCallbacksSafely(gpuCallbacks);
     }
 
     public void SolidFill(ushort surfaceId, byte b, byte g, byte r, ReadOnlySpan<HvRdpRect> rects)
@@ -1082,6 +1052,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
 
     public void WireToSurfaceUncompressed(ushort surfaceId, GfxSurfacePixelFormat format, HvRdpRect destRect, ReadOnlySpan<byte> bitmapData)
     {
+        _activeHevc = false;
         _recordCodecMask(RdpgfxObservedCodecBits.Uncompressed);
         if (bitmapData.IsEmpty || destRect.IsEmpty)
             return;
@@ -1130,6 +1101,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
 
     public void WireToSurfaceAvc420(ushort surfaceId, ReadOnlySpan<HvRdpRect> regionRects, ReadOnlySpan<byte> annexB)
     {
+        _activeHevc = false;
         _recordCodecMask(RdpgfxObservedCodecBits.Avc420);
         if (!_isHardwareD3D11 || annexB.IsEmpty)
             return;
@@ -1169,6 +1141,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
 
     public void WireToSurfaceHevc420(ushort surfaceId, ReadOnlySpan<HvRdpRect> regionRects, ReadOnlySpan<byte> annexB)
     {
+        _activeHevc = false;
         _recordCodecMask(RdpgfxObservedCodecBits.Hevc420);
         if (!_isHardwareD3D11 || annexB.IsEmpty)
             return;
@@ -1199,6 +1172,8 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
 
                     DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
                     s.MarkGpuAhead(cr);
+                    _activeHevc = _confirmedCapsVersion >= RdpgfxCapVersions.V112 &&
+                        (_confirmedCapsFlags & RdpgfxCapsFlags.HevcEnable) != 0;
                     s.RecordDirty(cr);
                 }
                 DrawShaderEnd();
@@ -1215,6 +1190,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
         ReadOnlySpan<HvRdpRect> rects1,
         ReadOnlySpan<byte> stream1)
     {
+        _activeHevc = false;
         _recordCodecMask(RdpgfxObservedCodecBits.Avc444);
         if (!_isHardwareD3D11)
             return;
@@ -1359,6 +1335,28 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
         }
     }
 
+    // Windows can switch WIRE_TO_SURFACE_1 from AVC444v2 to NSCodec after a resize
+    // and continue sending it on subsequent smaller surfaces.
+    private void DecodeNsCodec(ushort id, HvRdpRect rect, GfxSurfacePixelFormat format, ReadOnlySpan<byte> data)
+    {
+        lock (_lock)
+        {
+            if (_disposed || FindSurfaceLocked(id) is not { } s ||
+                !CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, s.Width, s.Height, out var clipped) ||
+                !EnsureCpuMirrorLocked(s, clipped, syncExisting: false) || s.CpuMirror is null)
+                return;
+
+            // GFX NSCodec rows are top-down, unlike classic SurfaceBits.
+            if (!_nsCodec.TryDecompress(data, rect.Width, rect.Height, s.CpuMirror, s.CpuStride,
+                rect.Left, rect.Top, s.Width, s.Height, format == GfxSurfacePixelFormat.Argb8888, flipVertical: false))
+                return;
+
+            _recordCodecMask(RdpgfxObservedCodecBits.NsCodec);
+            UploadCpuRectLocked(s, clipped);
+            s.RecordDirty(clipped);
+        }
+    }
+
     public void WireToSurfaceSoftwareCodec(
         ushort surfaceId,
         ushort codecId,
@@ -1366,7 +1364,13 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
         HvRdpRect destRect,
         ReadOnlySpan<byte> data)
     {
-        _ = format;
+        _activeHevc = false;
+        if (codecId == RdpgfxCodecIds.NsCodec)
+        {
+            DecodeNsCodec(surfaceId, destRect, format, data);
+            return;
+        }
+
         switch (codecId)
         {
             case RdpgfxCodecIds.ClearCodec:
@@ -1565,21 +1569,13 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
             if (!_hasMappedSurface || _syncedCpuSeq == seq)
                 goto exit;
 
-            GfxSurface? s = FindSurfaceLocked(_mappedSurfaceId);
+            GfxSurface? s = GetActiveMappingLocked();
             if (s is not { HasContent: true })
                 goto exit;
 
-            var fullR = new HvRdpRect(0, 0, s.Width, s.Height);
-            if (!EnsureCpuMirrorLocked(s, fullR, syncExisting: false) ||
-                !ReadbackRectToCpuLocked(s, fullR) ||
-                s.CpuMirror is null)
-            {
-                goto exit;
-            }
-
-            s.GpuAheadValid = false;
-            _syncedCpuSeq = seq;
-            captured = _compositor.SubmitFrame(s.CpuMirror.AsSpan(0, s.CpuStride * s.Height), s.Width, s.Height, s.CpuStride, bottomUp: false);
+            captured = SubmitMappedFrameLocked(s);
+            if (captured)
+                _syncedCpuSeq = seq;
         }
 
     exit:
@@ -1611,24 +1607,23 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
         if (!_hasMappedSurface)
             return;
 
-        GfxSurface? s = FindSurfaceLocked(_mappedSurfaceId);
+        GfxSurface? s = GetActiveMappingLocked();
         if (s is not { HasContent: true })
             return;
 
-        int outW = Math.Min(_outputWidth > 0 ? _outputWidth : s.Width, HvRdpLimits.MaxSurfaceDimension);
-        int outH = Math.Min(_outputHeight > 0 ? _outputHeight : s.Height, HvRdpLimits.MaxSurfaceDimension);
-        if (outW <= 0 || outH <= 0)
+        var (outW, outH) = GetMappingSizeLocked(s);
+        if (!IsValidSurfaceSize(outW, outH))
             return;
 
         if (_awaitingFullResizeFrame)
         {
             ulong elapsed = nowMs >= _resizeGateStartMs ? (nowMs - _resizeGateStartMs) : 0;
-            bool exactSurface = s.OriginX == 0 && s.OriginY == 0 && s.Width == outW && s.Height == outH;
-            int tolX = outW / 10;
-            int tolY = outH / 10;
+            bool exactSurface = s.OriginX == 0 && s.OriginY == 0 && s.TargetWidth == outW && s.TargetHeight == outH;
+            int tolX = s.SourceWidth / 10;
+            int tolY = s.SourceHeight / 10;
             bool covered = exactSurface &&
-                           s.PaintMinX <= tolX && s.PaintMaxX >= outW - tolX &&
-                           s.PaintMinY <= tolY && s.PaintMaxY >= outH - tolY;
+                           s.PaintMinX <= tolX && s.PaintMaxX >= s.SourceWidth - tolX &&
+                           s.PaintMinY <= tolY && s.PaintMaxY >= s.SourceHeight - tolY;
             bool ready = covered && !SurfaceLooksTransitionalBlackLocked(s);
 
             if (!ready && elapsed < HvRdpLimits.ResizeGateTimeoutMs)
@@ -1651,34 +1646,27 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
                 if (needsResize && !_pool.Resize(_dev, outW, outH))
                     return;
 
-                if (_pool.TryPublish(_ctx, s.TexBgra, s.Width, s.Height, s.OriginX, s.OriginY, outW, outH, out gpuCallbacks))
+                void* texture = GetMappedTextureLocked(s, outW, outH);
+                if (texture != null && _pool.TryPublish(_ctx, texture, outW, outH, 0, 0, outW, outH, out gpuCallbacks))
                 {
-                    s.FrameDirtyCount = 0;
-                    s.FrameDirtyFull = false;
+                    ClearMappedDirtyLocked(s);
                     gpuDimsReady = (outW, outH);
                 }
                 return;
             }
         }
 
-        // CPU fallback / no GPU subscriber path
-        if (s.FrameDirtyCount == 0 && !s.FrameDirtyFull)
+        // Keep the dirty-rectangle fast path for a direct desktop mapping.
+        if (!HasMappedChangesLocked(s))
             return;
 
-        bool full = s.FrameDirtyFull || s.OriginX != 0 || s.OriginY != 0 || s.Width != outW || s.Height != outH;
-        if (full)
+        if (s.FrameDirtyFull || !IsDirectMappingLocked(s, outW, outH))
         {
-            var fullR = new HvRdpRect(0, 0, s.Width, s.Height);
-            if (EnsureCpuMirrorLocked(s, fullR, syncExisting: false) &&
-                ReadbackRectToCpuLocked(s, fullR) &&
-                s.CpuMirror is not null)
+            if (SubmitMappedFrameLocked(s))
             {
-                s.GpuAheadValid = false;
-                s.FrameDirtyCount = 0;
-                s.FrameDirtyFull = false;
+                ClearMappedDirtyLocked(s);
                 _syncedCpuSeq = _pool.AdvanceSequenceOnly();
-                if (_compositor.SubmitFrame(s.CpuMirror.AsSpan(0, s.CpuStride * s.Height), s.Width, s.Height, s.CpuStride, bottomUp: false))
-                    wakeCpu = true;
+                wakeCpu = true;
             }
             return;
         }
@@ -2167,6 +2155,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
         }
 
         hr = Device_CreateVertexShader(_dev, HlslShaders.VsQuad, out _vsQuad);
+        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsScaleBgra, out _psScaleBgra);
         hr |= Device_CreatePixelShader(_dev, HlslShaders.PsSolidFill, out _psSolidFill);
         hr |= Device_CreatePixelShader(_dev, HlslShaders.PsAvc420, out _psAvc420);
         hr |= Device_CreatePixelShader(_dev, HlslShaders.PsAvc444Luma, out _psAvc444Luma);
@@ -2235,6 +2224,9 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
             _softwareCodecs?.DeleteSurfaceContext(_surfaces[i].SurfaceId);
             _surfaces[i].Dispose();
         }
+        _mappings.Clear();
+        _mappedCanvas?.Dispose();
+        _mappedCanvas = null;
         _surfaces.Clear();
         _surfaceBytes = 0;
     }
@@ -2300,6 +2292,7 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
         SafeRelease(ref _psAvc444ChromaV1);
         SafeRelease(ref _psAvc444Luma);
         SafeRelease(ref _psAvc420);
+        SafeRelease(ref _psScaleBgra);
         SafeRelease(ref _psSolidFill);
         SafeRelease(ref _vsQuad);
         SafeRelease(ref _dxgiMgr);

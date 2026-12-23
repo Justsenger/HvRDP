@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using HvRDP.Protocol;
+using HvRDP.Graphics.D3D11;
 
 namespace HvRDP.Channels;
 
@@ -26,9 +27,12 @@ internal sealed class DispChannel : IDynamicChannelListener, IDynamicChannelInst
     private readonly Action _signalDispatcher;
     private readonly Action<uint>? _onResizeRejected;
 
+    private readonly Func<(uint Version, bool ActiveHevc)>? _graphicsMode;
+
     private Action<ReadOnlySpan<byte>>? _sendCallback;
     private bool _isOpen;
     private bool _capsReceived;
+    private bool _invalidCaps;
     private uint _maxNumMonitors;
     private uint _maxAreaFactorA;
     private uint _maxAreaFactorB;
@@ -41,10 +45,12 @@ internal sealed class DispChannel : IDynamicChannelListener, IDynamicChannelInst
     private uint _pendingScale;
     private readonly Queue<uint> _pendingRejections = new(2);
 
-    public DispChannel(Action signalDispatcher, Action<uint>? onResizeRejected = null)
+    public DispChannel(Action signalDispatcher, Action<uint>? onResizeRejected = null,
+        Func<(uint Version, bool ActiveHevc)>? graphicsMode = null)
     {
         _signalDispatcher = signalDispatcher;
         _onResizeRejected = onResizeRejected;
+        _graphicsMode = graphicsMode;
     }
 
     public string ChannelName => DvcChannelName;
@@ -64,6 +70,8 @@ internal sealed class DispChannel : IDynamicChannelListener, IDynamicChannelInst
         lock (_gate)
         {
             _sendCallback = sendCallback;
+            _invalidCaps = false;
+            _hasSentOnce = false;
             _isOpen = false;
             _capsReceived = false;
         }
@@ -127,7 +135,8 @@ internal sealed class DispChannel : IDynamicChannelListener, IDynamicChannelInst
             _maxNumMonitors = maxMon;
             _maxAreaFactorA = factorA;
             _maxAreaFactorB = factorB;
-            _capsReceived = _maxNumMonitors >= 1;
+            _capsReceived = _maxNumMonitors >= 1 && factorA != 0 && factorB != 0;
+            _invalidCaps = !_capsReceived;
 
             if (_hasPendingResize)
             {
@@ -142,7 +151,7 @@ internal sealed class DispChannel : IDynamicChannelListener, IDynamicChannelInst
                     ulong now = (ulong)Environment.TickCount64;
                     if (!_hasSentOnce || now - _lastSendTickMs >= HvRdpLimits.DispThrottleIntervalMs)
                     {
-                        immediateLayout = BuildMonitorLayoutPdu(_pendingWidth, _pendingHeight, _pendingScale);
+                        immediateLayout = BuildSafeLayoutLocked(_pendingWidth, _pendingHeight, _pendingScale);
                         sender = _sendCallback;
                         _hasPendingResize = false;
                         _hasSentOnce = true;
@@ -183,6 +192,11 @@ internal sealed class DispChannel : IDynamicChannelListener, IDynamicChannelInst
                 _pendingRejections.Enqueue(ErrorNotReady);
                 rejected = true;
             }
+            else if (_invalidCaps)
+            {
+                _pendingRejections.Enqueue(ErrorInvalidParameter);
+                rejected = true;
+            }
             else if (!_capsReceived)
             {
                 // DVC is open and awaiting initial CAPS_PDU; coalesce until CAPS_PDU arrives.
@@ -198,7 +212,7 @@ internal sealed class DispChannel : IDynamicChannelListener, IDynamicChannelInst
             }
             else if (!_hasSentOnce || nowTickMs - _lastSendTickMs >= HvRdpLimits.DispThrottleIntervalMs)
             {
-                layoutToSend = BuildMonitorLayoutPdu(evenWidth, height, desktopScale);
+                layoutToSend = BuildSafeLayoutLocked(evenWidth, height, desktopScale);
                 sender = _sendCallback;
                 _hasPendingResize = false;
                 _hasSentOnce = true;
@@ -234,7 +248,7 @@ internal sealed class DispChannel : IDynamicChannelListener, IDynamicChannelInst
                 ulong elapsed = _hasSentOnce && nowTickMs >= _lastSendTickMs ? nowTickMs - _lastSendTickMs : HvRdpLimits.DispThrottleIntervalMs;
                 if (elapsed >= HvRdpLimits.DispThrottleIntervalMs)
                 {
-                    dueLayout = BuildMonitorLayoutPdu(_pendingWidth, _pendingHeight, _pendingScale);
+                    dueLayout = BuildSafeLayoutLocked(_pendingWidth, _pendingHeight, _pendingScale);
                     sender = _sendCallback;
                     _hasPendingResize = false;
                     _hasSentOnce = true;
@@ -267,6 +281,32 @@ internal sealed class DispChannel : IDynamicChannelListener, IDynamicChannelInst
 
             _onResizeRejected?.Invoke(err);
         }
+    }
+
+    private byte[] BuildSafeLayoutLocked(int width, int height, uint scale)
+    {
+        // Re-evaluate at send time. Negotiation may have changed during coalescing.
+        var (version, activeHevc) = _graphicsMode?.Invoke() ?? default;
+        var size = FitDesktop(version, width, height, activeHevc);
+        return BuildMonitorLayoutPdu(size.Width, size.Height, scale);
+    }
+
+    internal static (int Width, int Height) FitDesktop(uint version, int width, int height, bool activeHevc)
+    {
+        // 10.0/10.1 can disconnect with ERRINFO_GRAPHICS_SUBSYSTEM_FAILED at UHD.
+        // A version or HEVC offer alone does not identify the encoder in use.
+        bool legacy = version is 0 or RdpgfxCapVersions.V100 or RdpgfxCapVersions.V101;
+        bool hevc = version >= RdpgfxCapVersions.V112 && activeHevc;
+        int edge = legacy ? 2560 : hevc ? HvRdpLimits.MaxSurfaceDimension : 4096;
+        int pixels = legacy ? 2560 * 1440 : hevc ? HvRdpLimits.MaxFrameBufferBytes / 4 : 4096 * 2304;
+        long alignedPixels = (long)((width + 15) & ~15) * ((height + 15) & ~15);
+        if (width <= edge && height <= edge && alignedPixels <= pixels)
+            return (width, height);
+
+        double factor = Math.Min((double)edge / Math.Max(width, height), Math.Sqrt((double)pixels / alignedPixels));
+        static int Fit(int value, double ratio) =>
+            Math.Max(HvRdpLimits.MinDesktopDimension, (int)(value * ratio) & ~15);
+        return (Fit(width, factor), Fit(height, factor));
     }
 
     public static byte[] BuildMonitorLayoutPdu(int width, int height, uint desktopScale)
@@ -307,11 +347,10 @@ internal sealed class DispChannel : IDynamicChannelListener, IDynamicChannelInst
 
     private bool IsWithinServerAreaLimitLocked(int width, int height)
     {
-        if (_maxAreaFactorA == 0 || _maxAreaFactorB == 0)
-            return true;
-
-        ulong maxArea = (ulong)_maxAreaFactorA * _maxAreaFactorB;
-        return (ulong)width * (ulong)height <= maxArea;
+        // Compare by division to avoid overflowing the three-factor DISP area limit.
+        ulong area = (ulong)width * (ulong)height;
+        return _maxNumMonitors != 0 &&
+            (area + _maxNumMonitors - 1) / _maxNumMonitors <= (ulong)_maxAreaFactorA * _maxAreaFactorB;
     }
 
     private void EnqueueRejection(uint errorCode)
