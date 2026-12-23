@@ -53,6 +53,7 @@ public sealed partial class HvRdpSession
     private readonly object _stopEventGate = new();
     private nint _nativeStopEvent;
     private volatile bool _fallback2kLatched;
+    private volatile bool _inChannelQualityFallback;
     private readonly object _resizeGate = new();
     private HvRdpSessionOptions _connectionOptions;
     private int _qualityTimeoutQueued;
@@ -940,6 +941,14 @@ public sealed partial class HvRdpSession
 
                     case SlowPathDataPduKind.SetErrorInfo:
                         graphicsFailure = slowPdu.ErrorInfoCode == 0x0000112Fu;
+                        // Some peers fail while recreating surfaces before CAPS_CONFIRM.
+                        // Capture the pending change before channel teardown clears its deadline.
+                        if (graphicsFailure && _graphicsChannel is { QualityDeadline: not 0 })
+                        {
+                            _inChannelQualityFallback = true;
+                            Volatile.Write(ref _rehandshake, 1);
+                            return false;
+                        }
                         if (slowPdu.ErrorInfoCode != 0)
                             Volatile.Write(ref _lastServerErrorInfo, slowPdu.ErrorInfoCode);
                         break;
@@ -1036,7 +1045,7 @@ public sealed partial class HvRdpSession
                     {
                         HvRdpQualityMode mode;
                         lock (_qualityGate) mode = QualityMode;
-                        if (cmd.AuxA == 0 && _graphicsChannel?.RequestQuality(mode) == true)
+                        if (cmd.AuxA == 0 && !_inChannelQualityFallback && _graphicsChannel?.RequestQuality(mode) == true)
                         {
                             SignalDispatcher();
                             break;

@@ -124,6 +124,64 @@ public sealed partial class ReviewFixesAndAutoDetectTests
     private static byte[] ErrorInfo(uint error = 0x112f) =>
         BuildMcsSendDataIndicationTpkt(User, Io, BuildServerShareDataPdu(Share, 0x2f, BitConverter.GetBytes(error)));
 
+    [TestMethod]
+    public async Task QualityFailureBeforeConfirmKeepsFramesAndSkipsFurtherInChannelOffers()
+    {
+        using var first = new AsyncPipeStream();
+        using var second = new AsyncPipeStream();
+        using var third = new AsyncPipeStream();
+        var tap = new QualityTap();
+        await using var session = new HvRdpSession(new()
+        {
+            VmId = Guid.NewGuid(), EnhancedMode = true, ForceSoftwareRendering = true,
+            Width = 320, Height = 240, Quality = HvRdpQualityMode.FrameRate, PacketTap = tap
+        });
+        var opens = Channel.CreateUnbounded<HvRdpQualityMode>();
+        var frames = Channel.CreateUnbounded<byte>();
+        int attempts = 0, connects = 0, dropped = 0;
+        session.Connected += _ => connects++;
+        session.Disconnected += _ => dropped++;
+        session.FrameReceived += frame => frames.Writer.TryWrite(frame.Pixels[0]);
+        session.StartCore(() =>
+        {
+            opens.Writer.TryWrite(session.QualityMode);
+            return (++attempts switch
+            {
+                1 => first, 2 => second, 3 => third, _ => throw new InvalidOperationException()
+            }, Stream.Null);
+        });
+
+        async Task<byte[]> Open(AsyncPipeStream pipe, HvRdpQualityMode mode, byte color)
+        {
+            Assert.AreEqual(mode, await opens.Reader.ReadAsync().AsTask().WaitAsync(Deadline));
+            if (color > 1)
+            {
+                using var retained = session.CaptureFrame();
+                Assert.AreEqual((byte)(color - 1), retained!.Pixels[0]);
+                Assert.IsFalse(tap.Offers.Reader.TryPeek(out _));
+            }
+            Handshake(pipe, 1004, 320, 240);
+            pipe.Enqueue(BuildDrdynvcCreateRequestTpkt(User, 1004, 1, RdpgfxChannel.DvcChannelName));
+            var offer = await tap.Offers.Reader.ReadAsync().AsTask().WaitAsync(Deadline);
+            pipe.Enqueue(BuildDrdynvcZgfxUncompressedTpkt(User, 1004, 1,
+                BuildRdpgfxCapsConfirmPdu(RdpgfxCapVersions.V115, RdpgfxCapsFlags.AvcDisabled)));
+            SendSolidFrame(pipe, 1004, 320, 240, color);
+            Assert.AreEqual(color, await frames.Reader.ReadAsync().AsTask().WaitAsync(Deadline));
+            return offer;
+        }
+
+        await Open(first, HvRdpQualityMode.FrameRate, 1);
+        Assert.IsTrue(session.SetQualityMode(HvRdpQualityMode.Balanced));
+        var replacement = await tap.Offers.Reader.ReadAsync().AsTask().WaitAsync(Deadline);
+        first.Enqueue(ErrorInfo());
+        CollectionAssert.AreEqual(replacement, await Open(second, HvRdpQualityMode.Balanced, 2));
+        Assert.IsTrue(session.SetQualityMode(HvRdpQualityMode.Quality));
+        await Open(third, HvRdpQualityMode.Quality, 3);
+        Assert.AreEqual(1, connects);
+        Assert.AreEqual(0, dropped);
+        Assert.AreEqual(3, attempts);
+    }
+
     private sealed class DisplayTap : IHvRdpPacketTap
     {
         public readonly Channel<(int, int, uint)> Layouts = Channel.CreateUnbounded<(int, int, uint)>();
