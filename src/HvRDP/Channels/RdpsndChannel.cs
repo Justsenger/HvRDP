@@ -279,7 +279,8 @@ internal sealed class RdpsndChannel : IStaticChannelHandler, IDynamicChannelList
             throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Truncated SNDC_FORMATS.");
 
         ushort numFormats = BinaryPrimitives.ReadUInt16LittleEndian(body[14..16]);
-        ushort serverVersion = BinaryPrimitives.ReadUInt16LittleEndian(body[18..20]);
+        // wVersion follows the one-byte cLastBlockConfirmed and precedes bPad.
+        ushort serverVersion = BinaryPrimitives.ReadUInt16LittleEndian(body[17..19]);
         ReadOnlySpan<byte> cursor = body[20..];
 
         var supported = new List<NegotiatedWireAudioFormat>(Math.Min((int)numFormats, 32));

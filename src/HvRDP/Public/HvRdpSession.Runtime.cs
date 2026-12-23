@@ -93,6 +93,8 @@ public sealed partial class HvRdpSession
 
         if (_options.RedirectAudioOutput)
         {
+            // Enhanced mode only. Windows opens RDPDR before opening playback.
+            _staticMux.Register(new RdpdrAudioGateChannel(_staticMux));
             _rdpsndChannel = new RdpsndChannel(_staticMux, SignalDispatcher);
             _staticMux.Register(_rdpsndChannel);
             _drdynvc.RegisterListener(_rdpsndChannel);

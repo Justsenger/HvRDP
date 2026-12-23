@@ -125,6 +125,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
     private bool _capsReceived;
     private bool _useLongFormatNames;
     private bool _streamFileClipEnabled;
+    private bool _peerSupportsHugeFiles;
 
     private int _enableRemoteFileLists;
 
@@ -249,6 +250,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             _useLongFormatNames = false;
             _canLock = false;
             _streamFileClipEnabled = false;
+            _peerSupportsHugeFiles = false;
             _waitingListAck = false;
             _announceAgain = false;
             _remoteInFlight = false;
@@ -841,6 +843,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                     _useLongFormatNames = (generalFlags & CbUseLongFormatNames) != 0;
                     _canLock = (generalFlags & CbCanLockClipData) != 0;
                     _streamFileClipEnabled = (generalFlags & CbStreamFileClipEnabled) != 0;
+                    _peerSupportsHugeFiles = (generalFlags & CbHugeFileSupportEnabled) != 0;
                 }
             }
 
@@ -869,6 +872,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                 _useLongFormatNames = false;
                 _canLock = false;
                 _streamFileClipEnabled = false;
+                _peerSupportsHugeFiles = false;
             }
 
             _monitorReady = true;
@@ -1375,6 +1379,11 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                 throw new HvRdpProtocolException(HvRdpErrorCode.ChannelError, "Remote file clipboard epoch is stale or inactive.");
             if ((uint)fileIndex >= (uint)_remoteFiles.Count || _remoteFiles[fileIndex].IsDirectory)
                 throw new ArgumentOutOfRangeException(nameof(fileIndex), "Invalid or directory remote file index.");
+            // Older readers seek using only the signed low word. Reject before assigning a
+            // stream ID or pinning the selection, even if the descriptor reports a 64-bit size.
+            if (dwFlags == FileContentsRange && !_peerSupportsHugeFiles && offset > int.MaxValue)
+                throw new HvRdpProtocolException(HvRdpErrorCode.ChannelError,
+                    "The clipboard peer did not negotiate huge file support for this offset.");
             if (_pendingRemoteStreams.Count >= HvRdpLimits.MaxConcurrentFileStreams)
                 throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, $"Concurrent remote file streams cannot exceed {HvRdpLimits.MaxConcurrentFileStreams}.");
 

@@ -393,6 +393,65 @@ public sealed partial class M4ChannelsAndSecurityTests
     }
 
     [TestMethod]
+    public void PlaybackVersionEightUsesUnalignedVersionAndSendsQualityMode()
+    {
+        var outbound = new List<byte[]>();
+        var mux = CreateCapturingStaticMux("rdpsnd", outbound, out ushort id);
+        var audio = new RdpsndChannel(mux, () => { });
+        mux.Register(audio);
+        mux.BindServerChannelIds([id]);
+        byte[] formats = BuildSndcFormats(8, (1, 2, 48000, 4, 16));
+        CollectionAssert.AreEqual(new byte[] { 0, 8, 0, 0 }, formats[20..24]);
+        audio.OnDataReceived(formats);
+        Assert.AreEqual(2, outbound.Count);
+        Assert.AreEqual((byte)7, outbound[0][0]);
+        CollectionAssert.AreEqual(new byte[] { 0, 8, 0, 0 }, outbound[0][20..24]);
+        Assert.AreEqual(8, outbound[1].Length);
+        Assert.AreEqual((byte)0x0C, outbound[1][0]);
+    }
+
+    [TestMethod]
+    public async Task RemoteOffsetsRequireNegotiatedHugeFileSupport()
+    {
+        var outbound = new List<byte[]>();
+        var mux = CreateCapturingStaticMux("cliprdr", outbound, out ushort id);
+        var clip = new CliprdrChannel(mux, () => { }, () => true, initialEnableRemoteFileLists: true);
+        mux.Register(clip);
+        HvRdpRemoteFileList? selection = null;
+        clip.FilesReceived += files => selection = files;
+        foreach (uint flags in new uint[] { 0x1E, 0x3E, 0x1E })
+        {
+            mux.BindServerChannelIds([id]);
+            clip.OnDataReceived(BuildServerClipCaps(flags));
+            clip.OnDataReceived(CliprdrChannel.BuildPacket(CliprdrChannel.CbMonitorReady, 0, []));
+            selection = null;
+            clip.OnDataReceived(BuildLongFormatList((0xC055u, "FileGroupDescriptorW"), (0xC056u, "FileContents")));
+            var descriptors = CliprdrChannel.SerializeFileGroupDescriptorW(
+                [new HvRdpFileDescriptor("wide.bin", false, 4294971393L, null, 0)]);
+            clip.OnDataReceived(CliprdrChannel.BuildPacket(CliprdrChannel.CbFormatDataResponse, CliprdrChannel.CbResponseOk, descriptors));
+            clip.DrainPendingEventsOutsideLocks();
+            Assert.IsNotNull(selection);
+            foreach (long offset in new long[] { int.MaxValue, 1L << 31, 4294971386L, 0 })
+            {
+                outbound.Clear();
+                Task<byte[]> read = clip.ReadRemoteFileRangeAsync(selection.Value.Epoch, 0, offset, 1);
+                if (flags == 0x1E && offset > int.MaxValue)
+                {
+                    Assert.AreEqual(0, outbound.Count);
+                    await Assert.ThrowsExactlyAsync<HvRdpProtocolException>(() => read);
+                    continue;
+                }
+                Assert.AreEqual(1, outbound.Count);
+                Assert.AreEqual(offset, BinaryPrimitives.ReadInt64LittleEndian(outbound[0].AsSpan(20)));
+                byte[] body = [..outbound[0][8..12], 0x72];
+                clip.OnDataReceived(CliprdrChannel.BuildPacket(CliprdrChannel.CbFileContentsResponse, CliprdrChannel.CbResponseOk, body));
+                CollectionAssert.AreEqual(new byte[] { 0x72 }, await read);
+            }
+            clip.OnDisconnected();
+        }
+    }
+
+    [TestMethod]
     public void RdpsndAndAudinChannels_PortedAudioSelftest_UpconversionCrossThreadBarrierAndReentrantClose()
     {
         var outbound = new List<byte[]>();
@@ -739,7 +798,7 @@ public sealed partial class M4ChannelsAndSecurityTests
         pdu[0] = RdpsndChannel.SndcFormats;
         BinaryPrimitives.WriteUInt16LittleEndian(pdu.AsSpan(2, 2), (ushort)bodySize);
         BinaryPrimitives.WriteUInt16LittleEndian(pdu.AsSpan(18, 2), (ushort)formats.Length);
-        BinaryPrimitives.WriteUInt16LittleEndian(pdu.AsSpan(22, 2), serverVersion);
+        BinaryPrimitives.WriteUInt16LittleEndian(pdu.AsSpan(21, 2), serverVersion);
 
         int off = 24;
         foreach (var f in formats)
