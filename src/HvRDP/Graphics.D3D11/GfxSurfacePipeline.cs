@@ -526,6 +526,8 @@ internal sealed unsafe class GfxSurfacePipeline : IDisposable
         {
             FreeAllSurfacesLocked();
             EvictAllCacheLocked();
+            _confirmedCapsVersion = 0u;
+            _confirmedCapsFlags = 0u;
             _hasMappedSurface = false;
             _mappedSurfaceId = 0;
             _inFrame = false;

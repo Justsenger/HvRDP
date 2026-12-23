@@ -210,6 +210,7 @@ public sealed class ProtocolAndCodecFuzzTests
         rng.NextBytes(r1);
         rng.NextBytes(r2);
         var sec = new StandardRdpSecurity(StandardRdpSecurity.EncryptionMethod128Bit, StandardRdpSecurity.EncryptionLevelHigh, r1, r2);
+        var autoDetect = new RdpAutoDetect();
 
         byte[][] seeds =
         [
@@ -219,6 +220,8 @@ public sealed class ProtocolAndCodecFuzzTests
             [0x08, 0, 0, 0, 24, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0],
             [0x07, 0, 38, 0, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 1, 0, 0, 6, 0, 0, 1, 0, 2, 0, 0x80, 0xBB, 0, 0, 0, 0xEE, 2, 0, 4, 0, 16, 0, 0, 0],
             [0x02, 1, 0, 0, 0, 27, 0, 0, 0, 1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0, 0, 0],
+            [0x00, 0x10, 0x00, 0x00, 0x08, 0x00, 0x01, 0x00, 0x2B, 0x00, 0x04, 0x00, 0xAA, 0xBB, 0xCC, 0xDD],
+            [0x00, 0x10, 0x00, 0x00, 0x12, 0x00, 0x02, 0x00, 0xC0, 0x08, 0x01, 0, 0, 0, 0x40, 0x42, 0x0F, 0, 0x02, 0, 0, 0],
         ];
 
         byte[] mutBuf = new byte[256];
@@ -234,7 +237,7 @@ public sealed class ProtocolAndCodecFuzzTests
             long t0 = Stopwatch.GetTimestamp();
             try
             {
-                switch (iter % 6)
+                switch (iter % 7)
                 {
                     case 0:
                         dispInst.OnDataReceived(pkt);
@@ -256,6 +259,12 @@ public sealed class ProtocolAndCodecFuzzTests
                         _ = sec.TryUnwrapSlowPathPayload(ref s, expectSecurityHeader: true, out _);
                         ReadOnlySpan<byte> fp = pkt;
                         _ = sec.TryUnwrapFastPathOutput(0x03, ref fp);
+                        break;
+                    case 6:
+                        _ = autoDetect.TryProcessMessageChannelPayload(pkt, (iter & 1) == 0 ? null : sec, (ulong)iter, out _);
+                        _ = autoDetect.TryProcessRequestPdu(pkt, (ulong)iter, out _);
+                        _ = autoDetect.TryProcessResponsePdu(pkt);
+                        autoDetect.RecordInboundFrameBytes(pkt.Length);
                         break;
                 }
             }

@@ -38,6 +38,9 @@ public sealed partial class HvRdpSession
 
     private readonly SemaphoreSlim _dispatcherSignal = new(0, int.MaxValue);
     private readonly object _gfxInitGate = new();
+    private readonly object _gfxEventGate = new();
+    private readonly Queue<(uint Version, bool IsConfirm)> _pendingGfxCapsEvents = new(4);
+    private bool _lastDispatchedLocalDesktopScale;
     private StaticChannelMux? _staticMux;
     private DrdynvcMux? _drdynvc;
     private DispChannel? _dispChannel;
@@ -54,6 +57,7 @@ public sealed partial class HvRdpSession
     private uint _activeShareId;
     private ushort _activeUserChannelId;
     private ushort _activeIoChannelId;
+    private ushort _activeMessageChannelId;
     private IRdpSecurityLayer? _activeSecurityLayer;
 
     partial void InitializeEndpointsCore()
@@ -144,6 +148,20 @@ public sealed partial class HvRdpSession
         Volatile.Write(ref _displayReady, 1);
     }
 
+    internal void OnGfxCapsUpdatedInternal(uint version, bool isConfirm)
+    {
+        bool localScale = _options.EnhancedMode && version == RdpgfxCapVersions.V81;
+        Volatile.Write(ref _negotiatedGfxVersion, version);
+        Volatile.Write(ref _requiresLocalDesktopScale, localScale ? 1 : 0);
+
+        lock (_gfxEventGate)
+        {
+            _pendingGfxCapsEvents.Enqueue((version, isConfirm));
+        }
+
+        SignalDispatcher();
+    }
+
     partial void SyncGpuToCpuIfNeeded()
     {
         _ = Volatile.Read(ref _gfxPipeline)?.SyncGpuToCpuIfNeeded((ulong)Environment.TickCount64);
@@ -232,9 +250,11 @@ public sealed partial class HvRdpSession
         try
         {
             var recvState = new TransportReadBuffer();
+            var autoDetect = new RdpAutoDetect(SetAutoDetectMetricsInternal);
             IRdpSecurityLayer? securityLayer = null;
             ushort userChannelId;
             ushort ioChannelId;
+            ushort messageChannelId;
             uint shareId;
             uint selectedProtocol;
             DemandActiveInfo demandInfo;
@@ -256,7 +276,7 @@ public sealed partial class HvRdpSession
                 GfxSurfacePipeline? gfx = EnsureGfxPipeline();
                 if (gfx is not null)
                 {
-                    var rdpgfx = new RdpgfxChannel(gfx, _options.Quality, SetNegotiatedGfxVersionInternal);
+                    var rdpgfx = new RdpgfxChannel(gfx, _options.Quality, OnGfxCapsUpdatedInternal);
                     drdynvc.RegisterListener(rdpgfx);
                 }
             }
@@ -297,6 +317,7 @@ public sealed partial class HvRdpSession
                     selectedProtocol = x224Res.SelectedProtocol;
                     if (selectedProtocol == RdpNegotiationProtocols.ProtocolSsl)
                     {
+                        recvState.EnsureNoUnreadBytesBeforeTlsUpgrade();
                         await transport.UpgradeInnerTlsAsync(hsToken).ConfigureAwait(false);
                     }
 
@@ -319,7 +340,9 @@ public sealed partial class HvRdpSession
                         throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Failed to parse MCS Connect-Response / GCC ConferenceCreateResponse.");
 
                     ioChannelId = gccResp.IoChannelId;
+                    messageChannelId = gccResp.MessageChannelId;
                     _activeIoChannelId = ioChannelId;
+                    _activeMessageChannelId = messageChannelId;
                     staticMux.BindServerChannelIds(gccResp.StaticChannelIds);
 
                     // MCS Erect Domain + Attach User
@@ -339,6 +362,13 @@ public sealed partial class HvRdpSession
                         {
                             if (chId != 0 && chId != ioChannelId && chId != userChannelId)
                                 await JoinMcsChannelAsync(transport, recvState, userChannelId, chId, hsToken).ConfigureAwait(false);
+                        }
+                        if (messageChannelId != 0 &&
+                            messageChannelId != ioChannelId &&
+                            messageChannelId != userChannelId &&
+                            Array.IndexOf(gccResp.StaticChannelIds, messageChannelId) < 0)
+                        {
+                            await JoinMcsChannelAsync(transport, recvState, userChannelId, messageChannelId, hsToken).ConfigureAwait(false);
                         }
                     }
 
@@ -360,7 +390,7 @@ public sealed partial class HvRdpSession
                     byte[] clientInfoPayload = RdpActivationAndPdu.BuildClientInfoMcsPayload(_options, securityLayer);
                     await transport.WriteAsync(McsSession.BuildSendDataRequestTpkt(userChannelId, ioChannelId, clientInfoPayload), hsToken).ConfigureAwait(false);
 
-                    // Await Licensing + Demand Active PDU
+                    // Await Licensing + Connect-Time Auto-Detect + Demand Active PDU
                     var fastPath = new FastPathCodec();
                     var updateBridge = new FastPathUpdateBridge(this);
                     demandInfo = await WaitForDemandActiveAsync(
@@ -369,7 +399,10 @@ public sealed partial class HvRdpSession
                         staticMux,
                         fastPath,
                         updateBridge,
+                        autoDetect,
+                        userChannelId,
                         ioChannelId,
+                        messageChannelId,
                         securityLayer,
                         hsToken).ConfigureAwait(false);
 
@@ -400,8 +433,10 @@ public sealed partial class HvRdpSession
                 transport,
                 recvState,
                 staticMux,
+                autoDetect,
                 userChannelId,
                 ioChannelId,
+                messageChannelId,
                 shareId,
                 securityLayer,
                 runtimeCts);
@@ -500,7 +535,7 @@ public sealed partial class HvRdpSession
         });
     }
 
-    private static async Task JoinMcsChannelAsync(
+    internal static async Task JoinMcsChannelAsync(
         VmConnectTransport transport,
         TransportReadBuffer recvState,
         ushort userChannelId,
@@ -519,13 +554,16 @@ public sealed partial class HvRdpSession
         }
     }
 
-    private async Task<DemandActiveInfo> WaitForDemandActiveAsync(
+    internal async Task<DemandActiveInfo> WaitForDemandActiveAsync(
         VmConnectTransport transport,
         TransportReadBuffer recvState,
         StaticChannelMux staticMux,
         FastPathCodec fastPath,
-        FastPathUpdateBridge updateBridge,
+        IFastPathUpdateSink updateBridge,
+        RdpAutoDetect autoDetect,
+        ushort userChannelId,
         ushort ioChannelId,
+        ushort messageChannelId,
         IRdpSecurityLayer? securityLayer,
         CancellationToken cancellationToken)
     {
@@ -534,6 +572,8 @@ public sealed partial class HvRdpSession
         while (true)
         {
             var (header, frame) = await recvState.ReadNextFramedPduAsync(transport, cancellationToken).ConfigureAwait(false);
+            autoDetect.RecordInboundFrameBytes(frame.Length);
+
             if (header.Kind == FramedPduKind.FastPath)
             {
                 _options.PacketTap?.OnPacket(HvRdpPacketDirection.Inbound, HvRdpPacketLayer.FastPath, "FASTPATH", frame.Span);
@@ -553,6 +593,20 @@ public sealed partial class HvRdpSession
 
             if (mcsType != McsDomainPduType.SendDataIndication)
                 continue;
+
+            if (messageChannelId != 0 && sendData.ChannelId == messageChannelId)
+            {
+                _options.PacketTap?.OnPacket(HvRdpPacketDirection.Inbound, HvRdpPacketLayer.Transport, "MCS_MSGCHANNEL", sendData.Payload.Span);
+                if (!autoDetect.TryProcessMessageChannelPayload(sendData.Payload.Span, securityLayer, (ulong)Environment.TickCount64, out byte[]? autoRsp))
+                    throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Malformed Auto-Detect / MessageChannel PDU during handshake.");
+
+                if (autoRsp is not null)
+                {
+                    _options.PacketTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "AUTODETECT_RSP", autoRsp);
+                    await transport.WriteMcsSendDataAsync(userChannelId, messageChannelId, RdpActivationAndPdu.SecAutodetectRsp, autoRsp, securityLayer, cancellationToken).ConfigureAwait(false);
+                }
+                continue;
+            }
 
             if (sendData.ChannelId != ioChannelId)
             {
@@ -585,6 +639,27 @@ public sealed partial class HvRdpSession
                 if (slowPdu.Kind == SlowPathDataPduKind.SetErrorInfo && slowPdu.ErrorInfoCode != 0)
                     Volatile.Write(ref _lastServerErrorInfo, slowPdu.ErrorInfoCode);
 
+                if (slowPdu.Kind == SlowPathDataPduKind.AutoDetectRequest)
+                {
+                    if (!autoDetect.TryProcessRequestPdu(slowPdu.UpdatePayload.Span, (ulong)Environment.TickCount64, out byte[]? autoRsp))
+                        throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Malformed Slow-Path Auto-Detect Request PDU before Demand Active.");
+
+                    if (autoRsp is not null)
+                    {
+                        ushort targetCh = messageChannelId != 0 ? messageChannelId : ioChannelId;
+                        _options.PacketTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "AUTODETECT_RSP", autoRsp);
+                        await transport.WriteMcsSendDataAsync(userChannelId, targetCh, RdpActivationAndPdu.SecAutodetectRsp, autoRsp, securityLayer, cancellationToken).ConfigureAwait(false);
+                    }
+                    continue;
+                }
+
+                if (slowPdu.Kind == SlowPathDataPduKind.AutoDetectResponse)
+                {
+                    if (!autoDetect.TryProcessResponsePdu(slowPdu.UpdatePayload.Span))
+                        throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Malformed Slow-Path Auto-Detect Response PDU before Demand Active.");
+                    continue;
+                }
+
                 if (slowPdu.Kind == SlowPathDataPduKind.DemandActive)
                     return slowPdu.DemandActive;
             }
@@ -599,28 +674,30 @@ public sealed partial class HvRdpSession
         IRdpSecurityLayer? securityLayer,
         CancellationToken cancellationToken)
     {
-        byte[] confirm = RdpActivationAndPdu.BuildConfirmActiveMcsPayload(demand, userChannelId, _options, securityLayer);
-        await transport.WriteAsync(McsSession.BuildSendDataRequestTpkt(userChannelId, ioChannelId, confirm), cancellationToken).ConfigureAwait(false);
+        byte[] confirm = RdpActivationAndPdu.BuildConfirmActiveMcsPayload(demand, userChannelId, _options, securityLayer, wrapWithSecurityLayer: false);
+        await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, confirm, securityLayer, cancellationToken).ConfigureAwait(false);
 
-        byte[] sync = RdpActivationAndPdu.BuildSynchronizeMcsPayload(demand.ShareId, userChannelId, securityLayer);
-        await transport.WriteAsync(McsSession.BuildSendDataRequestTpkt(userChannelId, ioChannelId, sync), cancellationToken).ConfigureAwait(false);
+        byte[] sync = RdpActivationAndPdu.BuildSynchronizeMcsPayload(demand.ShareId, userChannelId, securityLayer: null);
+        await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, sync, securityLayer, cancellationToken).ConfigureAwait(false);
 
-        byte[] coop = RdpActivationAndPdu.BuildControlMcsPayload(demand.ShareId, userChannelId, action: 0x0004, securityLayer);
-        await transport.WriteAsync(McsSession.BuildSendDataRequestTpkt(userChannelId, ioChannelId, coop), cancellationToken).ConfigureAwait(false);
+        byte[] coop = RdpActivationAndPdu.BuildControlMcsPayload(demand.ShareId, userChannelId, action: 0x0004, securityLayer: null);
+        await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, coop, securityLayer, cancellationToken).ConfigureAwait(false);
 
-        byte[] reqCtrl = RdpActivationAndPdu.BuildControlMcsPayload(demand.ShareId, userChannelId, action: 0x0001, securityLayer);
-        await transport.WriteAsync(McsSession.BuildSendDataRequestTpkt(userChannelId, ioChannelId, reqCtrl), cancellationToken).ConfigureAwait(false);
+        byte[] reqCtrl = RdpActivationAndPdu.BuildControlMcsPayload(demand.ShareId, userChannelId, action: 0x0001, securityLayer: null);
+        await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, reqCtrl, securityLayer, cancellationToken).ConfigureAwait(false);
 
-        byte[] fontList = RdpActivationAndPdu.BuildFontListMcsPayload(demand.ShareId, userChannelId, securityLayer);
-        await transport.WriteAsync(McsSession.BuildSendDataRequestTpkt(userChannelId, ioChannelId, fontList), cancellationToken).ConfigureAwait(false);
+        byte[] fontList = RdpActivationAndPdu.BuildFontListMcsPayload(demand.ShareId, userChannelId, securityLayer: null);
+        await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, fontList, securityLayer, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task RunInboundLoopAsync(
         VmConnectTransport transport,
         TransportReadBuffer recvState,
         StaticChannelMux staticMux,
+        RdpAutoDetect autoDetect,
         ushort userChannelId,
         ushort ioChannelId,
+        ushort messageChannelId,
         uint initialShareId,
         IRdpSecurityLayer? securityLayer,
         CancellationTokenSource runtimeCts)
@@ -638,6 +715,8 @@ public sealed partial class HvRdpSession
             if (frame.IsEmpty)
                 break; // Clean EOF
 
+            autoDetect.RecordInboundFrameBytes(frame.Length);
+
             if (header.Kind == FramedPduKind.FastPath)
             {
                 _options.PacketTap?.OnPacket(HvRdpPacketDirection.Inbound, HvRdpPacketLayer.FastPath, "FASTPATH", frame.Span);
@@ -653,6 +732,20 @@ public sealed partial class HvRdpSession
 
             if (mcsType != McsDomainPduType.SendDataIndication)
                 continue;
+
+            if (messageChannelId != 0 && sendData.ChannelId == messageChannelId)
+            {
+                _options.PacketTap?.OnPacket(HvRdpPacketDirection.Inbound, HvRdpPacketLayer.Transport, "MCS_MSGCHANNEL", sendData.Payload.Span);
+                if (!autoDetect.TryProcessMessageChannelPayload(sendData.Payload.Span, securityLayer, (ulong)Environment.TickCount64, out byte[]? autoRsp))
+                    throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Malformed steady-state Auto-Detect / MessageChannel PDU.");
+
+                if (autoRsp is not null)
+                {
+                    _options.PacketTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "AUTODETECT_RSP", autoRsp);
+                    await transport.WriteMcsSendDataAsync(userChannelId, messageChannelId, RdpActivationAndPdu.SecAutodetectRsp, autoRsp, securityLayer, token).ConfigureAwait(false);
+                }
+                continue;
+            }
 
             if (sendData.ChannelId != ioChannelId)
             {
@@ -710,6 +803,38 @@ public sealed partial class HvRdpSession
                     case SlowPathDataPduKind.Update:
                         fastPath.ProcessSlowPathUpdatePayload(slowPdu.UpdatePayload, updateBridge);
                         break;
+
+                    case SlowPathDataPduKind.AutoDetectRequest:
+                    {
+                        if (!autoDetect.TryProcessRequestPdu(slowPdu.UpdatePayload.Span, (ulong)Environment.TickCount64, out byte[]? autoRsp))
+                            throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Malformed Slow-Path Auto-Detect Request PDU.");
+
+                        if (autoRsp is not null)
+                        {
+                            _options.PacketTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "AUTODETECT_RSP", autoRsp);
+                            if (messageChannelId != 0)
+                            {
+                                await transport.WriteMcsSendDataAsync(userChannelId, messageChannelId, RdpActivationAndPdu.SecAutodetectRsp, autoRsp, securityLayer, token).ConfigureAwait(false);
+                            }
+                            else if (currentShareId != 0)
+                            {
+                                byte[] shareRsp = RdpActivationAndPdu.BuildAutoDetectResponseShareDataPayload(currentShareId, userChannelId, autoRsp, securityLayer: null);
+                                await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, shareRsp, securityLayer, token).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, RdpActivationAndPdu.SecAutodetectRsp, autoRsp, securityLayer, token).ConfigureAwait(false);
+                            }
+                        }
+                        break;
+                    }
+
+                    case SlowPathDataPduKind.AutoDetectResponse:
+                    {
+                        if (!autoDetect.TryProcessResponsePdu(slowPdu.UpdatePayload.Span))
+                            throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Malformed Slow-Path Auto-Detect Response PDU.");
+                        break;
+                    }
                 }
             }
         }
@@ -734,12 +859,7 @@ public sealed partial class HvRdpSession
                     case OutboundCommandKind.AbsolutePointer:
                     case OutboundCommandKind.RelativePointer:
                     {
-                        byte[] fpPdu = FastPathCodec.EncodeInputCommand(in cmd, securityLayer);
-                        if (fpPdu.Length > 0)
-                        {
-                            _options.PacketTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.FastPath, "FASTPATH_INPUT", fpPdu);
-                            await transport.WriteAsync(fpPdu, cancellationToken).ConfigureAwait(false);
-                        }
+                        await transport.WriteFastPathInputAsync(cmd, securityLayer, _options.PacketTap, cancellationToken).ConfigureAwait(false);
                         break;
                     }
 
@@ -756,11 +876,7 @@ public sealed partial class HvRdpSession
                     {
                         if (cmd.Payload is { Length: > 0 } payload && cmd.ChannelId != 0)
                         {
-                            byte[] outPayload = securityLayer is { IsEncrypted: true }
-                                ? securityLayer.WrapSlowPathPayload(0, payload)
-                                : payload;
-                            byte[] tpkt = McsSession.BuildSendDataRequestTpkt(userChannelId, cmd.ChannelId, outPayload);
-                            await transport.WriteAsync(tpkt, cancellationToken).ConfigureAwait(false);
+                            await transport.WriteMcsSendDataAsync(userChannelId, cmd.ChannelId, 0, payload, securityLayer, cancellationToken).ConfigureAwait(false);
                         }
                         break;
                     }
@@ -824,10 +940,151 @@ public sealed partial class HvRdpSession
 
     private void DrainChannelEventsOutsideLocks()
     {
+        DrainGfxCapsEventsOutsideLocks();
         _dispChannel?.DrainPendingEventsOutsideLocks();
         _cliprdrChannel?.DrainPendingEventsOutsideLocks();
         _rdpsndChannel?.DrainPendingEventsOutsideLocks();
         _audinChannel?.DrainPendingEventsOutsideLocks();
+    }
+
+    private void DrainGfxCapsEventsOutsideLocks()
+    {
+        while (true)
+        {
+            (uint Version, bool IsConfirm) item;
+            lock (_gfxEventGate)
+            {
+                if (_pendingGfxCapsEvents.Count == 0)
+                    break;
+                item = _pendingGfxCapsEvents.Dequeue();
+            }
+
+            bool localScale = _options.EnhancedMode && item.Version == RdpgfxCapVersions.V81;
+            if (localScale != _lastDispatchedLocalDesktopScale)
+            {
+                _lastDispatchedLocalDesktopScale = localScale;
+                RaiseEventSafely(DesktopScaleModeChanged);
+            }
+
+            if (item.IsConfirm)
+                RaiseEventSafely(GfxCapsConfirmed, item.Version);
+        }
+    }
+
+    /// <summary>
+    /// Internal test seam executing the real steady-state 3-loop runtime (<c>Inbound</c> + <c>Outbound</c> + <c>Dispatcher</c>)
+    /// and <see cref="Disconnected"/> event emission against an in-memory duplex stream without opening a VMMS socket.
+    /// </summary>
+    internal async Task<HvRdpDisconnectInfo> RunSteadyStateForTestingAsync(
+        Stream serverToClientStream,
+        Stream clientToServerStream,
+        ushort userChannelId,
+        ushort ioChannelId,
+        ushort messageChannelId,
+        uint shareId,
+        ReadOnlyMemory<ushort> staticChannelIds,
+        IRdpSecurityLayer? securityLayer = null)
+    {
+        HvRdpDisconnectInfo disconnectInfo;
+        await using var transport = new VmConnectTransport(serverToClientStream, clientToServerStream);
+        _activeTransport = transport;
+        _activeUserChannelId = userChannelId;
+        _activeIoChannelId = ioChannelId;
+        _activeMessageChannelId = messageChannelId;
+        Volatile.Write(ref _activeShareId, shareId);
+        _activeSecurityLayer = securityLayer;
+
+        var staticMux = _staticMux ?? new StaticChannelMux(EnqueueRawStaticChannelWrite, _options.PacketTap);
+        var drdynvc = _drdynvc ?? new DrdynvcMux(staticMux, _options.PacketTap);
+        if (_options.EnhancedMode)
+        {
+            GfxSurfacePipeline? gfx = EnsureGfxPipeline();
+            if (gfx is not null)
+                drdynvc.RegisterListener(new RdpgfxChannel(gfx, _options.Quality, OnGfxCapsUpdatedInternal));
+        }
+
+        staticMux.BindServerChannelIds(staticChannelIds.Span);
+
+        using var runtimeCts = CancellationTokenSource.CreateLinkedTokenSource(_stopCts.Token);
+        var recvState = new TransportReadBuffer();
+        var autoDetect = new RdpAutoDetect(SetAutoDetectMetricsInternal);
+
+        OnConnectedInternal(new HvRdpConnectedInfo(
+            EnhancedMode: _options.EnhancedMode,
+            SupportsUnicodeInput: _options.EnhancedMode,
+            SupportsRelativePointer: _options.EnhancedMode,
+            SelectedProtocol: RdpNegotiationProtocols.ProtocolHybrid));
+
+        try
+        {
+            var inboundTask = RunInboundLoopAsync(
+                transport,
+                recvState,
+                staticMux,
+                autoDetect,
+                userChannelId,
+                ioChannelId,
+                messageChannelId,
+                shareId,
+                securityLayer,
+                runtimeCts);
+
+            var outboundTask = RunOutboundLoopAsync(
+                transport,
+                userChannelId,
+                securityLayer,
+                runtimeCts.Token);
+
+            var dispatcherTask = RunDispatcherLoopAsync(runtimeCts.Token);
+
+            Task completed = await Task.WhenAny(inboundTask, outboundTask).ConfigureAwait(false);
+            runtimeCts.Cancel();
+            SignalSessionStopCore();
+
+            await Task.WhenAll(
+                SuppressCancellationAsync(inboundTask),
+                SuppressCancellationAsync(outboundTask),
+                SuppressCancellationAsync(dispatcherTask)).ConfigureAwait(false);
+
+            await completed.ConfigureAwait(false);
+
+            if (_backgroundFatalException is not null)
+                throw _backgroundFatalException;
+
+            bool callerCancelled = _stopCts.IsCancellationRequested || Volatile.Read(ref _disposed) != 0;
+            disconnectInfo = new HvRdpDisconnectInfo(
+                callerCancelled ? HvRdpErrorCode.Cancelled : HvRdpErrorCode.None,
+                Volatile.Read(ref _lastServerErrorInfo),
+                null,
+                CancelledByCaller: callerCancelled);
+        }
+        catch (HvRdpProtocolException pex)
+        {
+            disconnectInfo = new HvRdpDisconnectInfo(
+                pex.ErrorCode,
+                Volatile.Read(ref _lastServerErrorInfo),
+                pex.Message,
+                CancelledByCaller: false);
+        }
+        catch (OperationCanceledException) when (_stopCts.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+        {
+            disconnectInfo = new HvRdpDisconnectInfo(
+                HvRdpErrorCode.Cancelled,
+                Volatile.Read(ref _lastServerErrorInfo),
+                null,
+                CancelledByCaller: true);
+        }
+        finally
+        {
+            Volatile.Write(ref _connected, 0);
+            Volatile.Write(ref _displayReady, 0);
+            try { staticMux.DisconnectAll(); } catch { }
+            try { DrainPendingCallbacksOutsideLocks(); } catch { }
+            _activeTransport = null;
+        }
+
+        RaiseEventSafely(Disconnected, disconnectInfo);
+        return disconnectInfo;
     }
 
     private static async Task SuppressCancellationAsync(Task task)
@@ -887,7 +1144,7 @@ public sealed partial class HvRdpSession
                         shareId,
                         userCh,
                         frameId,
-                        owner._activeSecurityLayer);
+                        securityLayer: null);
                     owner.EnqueueRawStaticChannelWrite(ioCh, ackPayload);
                 }
                 owner.SignalDispatcher();
@@ -1136,11 +1393,24 @@ public sealed partial class HvRdpSession
         }
     }
 
-    private sealed class TransportReadBuffer
+    internal sealed class TransportReadBuffer
     {
         private byte[] _buffer = new byte[65536];
         private int _filled;
         private int _consumed;
+
+        public int UnreadByteCount => _filled - _consumed;
+
+        public void EnsureNoUnreadBytesBeforeTlsUpgrade()
+        {
+            int unread = _filled - _consumed;
+            if (unread != 0)
+            {
+                throw new HvRdpProtocolException(
+                    HvRdpErrorCode.ProtocolViolation,
+                    $"Cannot upgrade inner transport to TLS with {unread} unconsumed pre-read bytes after X.224 Connection Confirm.");
+            }
+        }
 
         public async Task<ReadOnlyMemory<byte>> ReadNextPduAsync(
             VmConnectTransport transport,

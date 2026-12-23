@@ -237,6 +237,9 @@ public sealed class LiveEnvironmentSmokeTests
 
                 Assert.IsGreaterThan(0u, session.NegotiatedGfxVersion, $"Expected negotiated rdpgfx version > 0. Trace={tap.DumpSummary()}");
                 Assert.IsGreaterThan(0u, session.ObservedGfxCodecMask, $"Expected hardware/software rdpgfx codec mask > 0. Trace={tap.DumpSummary()}");
+                await WaitForDetectedBandwidthAsync(session, disconnectedTcs.Task, timeoutCts.Token);
+                Console.WriteLine($"[LiveAutoDetect] NegotiatedGfx=0x{session.NegotiatedGfxVersion:X8}, Bandwidth={session.DetectedBandwidthKbps} Kbps, AvgRtt={session.DetectedAverageRttMs} ms, BaseRtt={session.DetectedBaseRttMs} ms");
+                Assert.IsGreaterThan(10_000u, session.DetectedBandwidthKbps, $"Expected RDP8 NetworkAutoDetect bandwidth > 10 Mbps over VMBus, got {session.DetectedBandwidthKbps} Kbps (avgRtt={session.DetectedAverageRttMs}ms, baseRtt={session.DetectedBaseRttMs}ms). Trace={tap.DumpSummary()}");
                 Assert.IsGreaterThan(0, gpuWidth);
                 Assert.IsGreaterThan(0, gpuHeight);
                 Assert.IsGreaterThan(4096L, nonBlackGpuPixels, $"Expected painted zero-copy GPU texture pixels (ver=0x{session.NegotiatedGfxVersion:X8}, mask=0x{session.ObservedGfxCodecMask:X2}).");
@@ -376,6 +379,8 @@ public sealed class LiveEnvironmentSmokeTests
                     RdpgfxObservedCodecBits.Hevc420;
 
                 Assert.IsGreaterThan(0u, session.NegotiatedGfxVersion);
+                await WaitForDetectedBandwidthAsync(session, disconnectedTcs.Task, timeoutCts.Token);
+                Assert.IsGreaterThan(10_000u, session.DetectedBandwidthKbps, $"Expected RDP8 NetworkAutoDetect bandwidth > 10 Mbps in Quality mode, got {session.DetectedBandwidthKbps} Kbps.");
                 Assert.AreNotEqual(0u, mask & softwareMask, $"Expected software rdpgfx codecs in Quality mode, got mask=0x{mask:X2}.");
                 Assert.AreEqual(0u, mask & avcHevcMask, $"Expected zero AVC/HEVC frames when AVC_DISABLED is negotiated in Quality mode, got mask=0x{mask:X2}.");
                 Assert.IsGreaterThan(4096L, nonBlackGpuPixels, $"Expected painted GPU pixels from M3 software codecs (ver=0x{session.NegotiatedGfxVersion:X8}, mask=0x{mask:X2}).");
@@ -525,6 +530,8 @@ public sealed class LiveEnvironmentSmokeTests
                 Assert.AreEqual(1364, initialW, $"Expected odd width 1365 to settle to 1364x768. Trace={tap.DumpSummary()}");
                 Assert.AreEqual(768, initialH);
                 Assert.IsGreaterThan(4096L, nonBlack);
+                await WaitForDetectedBandwidthAsync(session, disconnectedTcs.Task, timeoutCts.Token);
+                Assert.IsGreaterThan(10_000u, session.DetectedBandwidthKbps, $"Expected RDP8 NetworkAutoDetect bandwidth > 10 Mbps in M4 session, got {session.DetectedBandwidthKbps} Kbps.");
 
                 // Issue dynamic resize to 1280x720 @ 125%:
                 // - If guest is logged into desktop (disp DVC open), guest resizes dynamically to 1280x720.
@@ -656,6 +663,15 @@ public sealed class LiveEnvironmentSmokeTests
         {
             Context_CopyResource(ctx, dstStg, srcShared);
             return dstStg;
+        }
+    }
+
+    private static async Task WaitForDetectedBandwidthAsync(HvRdpSession session, Task disconnectedTask, CancellationToken cancellationToken)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (session.DetectedBandwidthKbps == 0 && !disconnectedTask.IsCompleted && sw.Elapsed < TimeSpan.FromSeconds(3))
+        {
+            await Task.Delay(50, cancellationToken);
         }
     }
 

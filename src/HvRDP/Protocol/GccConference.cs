@@ -15,7 +15,8 @@ internal readonly record struct ServerGccConferenceInfo(
     uint EncryptionMethod,
     uint EncryptionLevel,
     byte[] ServerRandom,
-    byte[] ServerCertificateBlob)
+    byte[] ServerCertificateBlob,
+    ushort MessageChannelId = 0)
 {
     public bool SkipChannelJoinSupported => (EarlyCapabilityFlags & 0x00000008u) != 0;
 }
@@ -31,10 +32,12 @@ internal static class GccConference
     private const ushort CsSecurity = 0xC002;
     private const ushort CsNet = 0xC003;
     private const ushort CsCluster = 0xC004;
+    private const ushort CsMcsMsgChannel = 0xC006;
 
     private const ushort ScCore = 0x0C01;
     private const ushort ScSecurity = 0x0C02;
     private const ushort ScNet = 0x0C03;
+    private const ushort ScMcsMsgChannel = 0x0C04;
 
     public const uint ChannelOptionInitialized = 0x80000000u;
     public const uint ChannelOptionEncryptRdp = 0x40000000u;
@@ -92,6 +95,8 @@ internal static class GccConference
         WriteClientSecurityBlock(blocks, useStandardRdpSec: selectedProtocol == RdpNegotiationProtocols.ProtocolRdp);
         if (!staticChannels.IsEmpty)
             WriteClientNetworkBlock(blocks, staticChannels);
+        if (enhancedMode)
+            WriteClientMessageChannelBlock(blocks);
 
         ReadOnlySpan<byte> userData = blocks.WrittenSpan;
         var gcc = new ArrayBufferWriter<byte>(userData.Length + 32);
@@ -177,6 +182,7 @@ internal static class GccConference
         uint serverVersion = 0x00080004u;
         uint earlyCaps = 0;
         ushort ioChannelId = 1003;
+        ushort messageChannelId = 0;
         ushort[] staticChannelIds = [];
         uint encMethod = 0;
         uint encLevel = 0;
@@ -233,6 +239,12 @@ internal static class GccConference
                         serverCertBlob = body.Slice(16 + (int)randLen, (int)certLen).ToArray();
                     }
                     break;
+
+                case ScMcsMsgChannel:
+                    if (body.Length < 2)
+                        return false;
+                    messageChannelId = BinaryPrimitives.ReadUInt16LittleEndian(body[0..2]);
+                    break;
             }
         }
 
@@ -244,7 +256,8 @@ internal static class GccConference
             encMethod,
             encLevel,
             serverRandom,
-            serverCertBlob);
+            serverCertBlob,
+            messageChannelId);
         return true;
     }
 
@@ -301,10 +314,11 @@ internal static class GccConference
         // RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL (0x0100) |
         // (Enhanced only: RNS_UD_CS_RELATIVE_MOUSE_INPUT (0x0010) |
         //                 RNS_UD_CS_SUPPORT_MONITOR_LAYOUT_PDU (0x0040) |
+        //                 RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT (0x0080) |
         //                 RNS_UD_CS_SUPPORT_HEARTBEAT_PDU (0x0400))
         ushort earlyFlags = 0x0001 | 0x0002 | 0x0020 | 0x0100;
         if (enhancedMode)
-            earlyFlags |= 0x0010 | 0x0040 | 0x0400;
+            earlyFlags |= 0x0010 | 0x0040 | 0x0080 | 0x0400;
         BinaryPrimitives.WriteUInt16LittleEndian(block[144..146], earlyFlags);
 
         // clientDigProductId (64 bytes = 32 WCHARs): host Terminal Server\InstanceID unlocks VMMS Basic FBR!
@@ -369,6 +383,15 @@ internal static class GccConference
         }
 
         writer.Advance(totalLen);
+    }
+
+    private static void WriteClientMessageChannelBlock(IBufferWriter<byte> writer)
+    {
+        Span<byte> block = writer.GetSpan(8);
+        BinaryPrimitives.WriteUInt16LittleEndian(block[0..2], CsMcsMsgChannel);
+        BinaryPrimitives.WriteUInt16LittleEndian(block[2..4], 8);
+        BinaryPrimitives.WriteUInt32LittleEndian(block[4..8], 0u); // flags = 0
+        writer.Advance(8);
     }
 
     private static void WriteByte(IBufferWriter<byte> writer, byte value)

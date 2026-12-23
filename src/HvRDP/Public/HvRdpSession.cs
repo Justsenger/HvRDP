@@ -24,6 +24,10 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     private int _supportsRelativePointer;
     private uint _negotiatedGfxVersion;
     private uint _observedGfxCodecMask;
+    private int _requiresLocalDesktopScale;
+    private uint _detectedBandwidthKbps;
+    private uint _detectedAverageRttMs;
+    private uint _detectedBaseRttMs;
 
     public HvRdpSession(HvRdpSessionOptions options)
     {
@@ -44,6 +48,8 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     public event Action<HvRdpFrame>? FrameReceived;
     public event Action<HvRdpCursorUpdate>? CursorChanged;
     public event Action<uint>? ResizeRejected;
+    public event Action? DesktopScaleModeChanged;
+    public event Action<uint>? GfxCapsConfirmed;
 
     public IHvRdpInputSink Input => _inputSink;
     public IHvRdpClipboardEndpoint? Clipboard => _clipboardEndpoint;
@@ -52,7 +58,10 @@ public sealed partial class HvRdpSession : IAsyncDisposable
 
     public uint NegotiatedGfxVersion => Volatile.Read(ref _negotiatedGfxVersion);
     public uint ObservedGfxCodecMask => Volatile.Read(ref _observedGfxCodecMask);
-    public bool RequiresLocalDesktopScale => _options.EnhancedMode && NegotiatedGfxVersion == 0x00080105u;
+    public bool RequiresLocalDesktopScale => Volatile.Read(ref _requiresLocalDesktopScale) != 0;
+    public uint DetectedBandwidthKbps => Volatile.Read(ref _detectedBandwidthKbps);
+    public uint DetectedAverageRttMs => Volatile.Read(ref _detectedAverageRttMs);
+    public uint DetectedBaseRttMs => Volatile.Read(ref _detectedBaseRttMs);
 
     private IHvRdpClipboardEndpoint? _clipboardEndpoint;
     private IHvRdpAudioOutputEndpoint? _audioOutputEndpoint;
@@ -200,8 +209,12 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     internal void OnResizeRejectedInternal(uint errorCode)
         => RaiseEventSafely(ResizeRejected, errorCode);
 
-    internal void SetNegotiatedGfxVersionInternal(uint version)
-        => Volatile.Write(ref _negotiatedGfxVersion, version);
+    internal void SetAutoDetectMetricsInternal(uint bandwidthKbps, uint averageRttMs, uint baseRttMs)
+    {
+        Volatile.Write(ref _detectedBandwidthKbps, bandwidthKbps);
+        Volatile.Write(ref _detectedAverageRttMs, averageRttMs);
+        Volatile.Write(ref _detectedBaseRttMs, baseRttMs);
+    }
 
     internal void RecordObservedCodecMaskInternal(uint maskBit)
         => Interlocked.Or(ref _observedGfxCodecMask, maskBit);

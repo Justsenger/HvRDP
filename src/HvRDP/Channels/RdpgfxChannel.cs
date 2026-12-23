@@ -51,16 +51,24 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
     private readonly GfxSurfacePipeline _pipeline;
     private readonly HvRdpQualityMode _qualityMode;
-    private readonly Action<uint> _onCapsConfirmed;
+    private readonly Action<uint, bool> _onCapsUpdated;
 
     public RdpgfxChannel(
         GfxSurfacePipeline pipeline,
         HvRdpQualityMode qualityMode,
         Action<uint> onCapsConfirmed)
+        : this(pipeline, qualityMode, (ver, isConfirm) => { if (isConfirm) onCapsConfirmed(ver); })
+    {
+    }
+
+    public RdpgfxChannel(
+        GfxSurfacePipeline pipeline,
+        HvRdpQualityMode qualityMode,
+        Action<uint, bool> onCapsUpdated)
     {
         _pipeline = pipeline;
         _qualityMode = qualityMode;
-        _onCapsConfirmed = onCapsConfirmed;
+        _onCapsUpdated = onCapsUpdated;
     }
 
     public string ChannelName => DvcChannelName;
@@ -83,8 +91,8 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
         advertised = new List<AdvertisedCapSet>(12)
         {
-            // 8.0
-            new(RdpgfxCapVersions.V80, 4u, thinClient ? RdpgfxCapsFlags.ThinClient : 0u),
+            // 8.0: Pair ThinClient strictly with hardware H.264 availability (matching V103+ AvcThinClient).
+            new(RdpgfxCapVersions.V80, 4u, (thinClient && enableAvc) ? RdpgfxCapsFlags.ThinClient : 0u),
             // 8.1: Always force SMALL_CACHE (and omit AVC420_ENABLED) because Windows 8.1 AVC encoder
             // disconnects on resizes beyond 2048px.
             new(RdpgfxCapVersions.V81, 4u, RdpgfxCapsFlags.SmallCache),
@@ -231,7 +239,10 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
                     break;
 
                 case CmdCapsReset:
+                    _confirmedVersion = 0u;
+                    _confirmedFlags = 0u;
                     _owner._pipeline.DropAllSurfacesAndCache();
+                    _owner._onCapsUpdated(0u, false);
                     AdvertiseCapabilities();
                     break;
 
@@ -381,7 +392,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             _confirmedFlags = flags;
             _capsConfirmed = true;
             _owner._pipeline.SetConfirmedCaps(version, flags);
-            _owner._onCapsConfirmed(version);
+            _owner._onCapsUpdated(version, true);
         }
 
         private void HandleResetGraphics(int fullPduLength, ReadOnlySpan<byte> body)

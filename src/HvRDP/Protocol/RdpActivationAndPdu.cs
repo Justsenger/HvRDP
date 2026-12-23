@@ -45,6 +45,8 @@ internal enum SlowPathDataPduKind : byte
     Update = 6,
     SetErrorInfo = 7,
     SaveSessionInfo = 8,
+    AutoDetectRequest = 9,
+    AutoDetectResponse = 10,
 }
 
 internal readonly record struct ParsedSlowPathPdu(
@@ -66,6 +68,9 @@ internal static class RdpActivationAndPdu
     public const ushort SecLicensePkt = 0x0080;
     public const ushort SecLicenseEncryptCs = 0x0200;
     public const ushort SecSecureChecksum = 0x0800;
+    public const ushort SecAutodetectReq = 0x1000;
+    public const ushort SecAutodetectRsp = 0x2000;
+    public const ushort SecHeartbeat = 0x4000;
 
     private const ushort PduTypeDemandActive = 0x0001;
     private const ushort PduTypeConfirmActive = 0x0003;
@@ -80,6 +85,8 @@ internal static class RdpActivationAndPdu
     private const byte PduType2FontList = 0x27;
     private const byte PduType2FontMap = 0x28;
     private const byte PduType2SetErrorInfo = 0x2F;
+    public const byte PduType2AutodetectRequest = 0x32;
+    public const byte PduType2AutodetectResponse = 0x33;
 
     private const ushort CapTypeGeneral = 0x0001;
     private const ushort CapTypeBitmap = 0x0002;
@@ -228,6 +235,21 @@ internal static class RdpActivationAndPdu
                 return isLicensingValid;
             }
 
+            if ((secFlags & SecAutodetectReq) != 0)
+            {
+                results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.AutoDetectRequest, default, 0, 0, unwrapped.ToArray()));
+                return true;
+            }
+
+            if ((secFlags & SecAutodetectRsp) != 0)
+            {
+                results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.AutoDetectResponse, default, 0, 0, unwrapped.ToArray()));
+                return true;
+            }
+
+            if ((secFlags & SecHeartbeat) != 0)
+                return true;
+
             int diff = copy.Length - unwrapped.Length;
             mcsPayload = copy.AsMemory(diff, unwrapped.Length);
             s = mcsPayload.Span;
@@ -243,6 +265,16 @@ internal static class RdpActivationAndPdu
             {
                 isLicensingValid = ValidateLicenseBody(s[4..]);
                 return isLicensingValid;
+            }
+
+            if (secFlagsHi == 0 && (secFlags & (SecAutodetectReq | SecAutodetectRsp | SecHeartbeat)) != 0 &&
+                (secFlags & ~(SecAutodetectReq | SecAutodetectRsp | SecHeartbeat)) == 0)
+            {
+                if ((secFlags & SecAutodetectReq) != 0)
+                    results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.AutoDetectRequest, default, 0, 0, mcsPayload[4..]));
+                else if ((secFlags & SecAutodetectRsp) != 0)
+                    results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.AutoDetectResponse, default, 0, 0, mcsPayload[4..]));
+                return true;
             }
         }
 
@@ -338,6 +370,24 @@ internal static class RdpActivationAndPdu
                                 mcsPayload.Slice(dataBodyOffset, totalLength - 18)));
                             break;
 
+                        case PduType2AutodetectRequest:
+                            results.Add(new ParsedSlowPathPdu(
+                                SlowPathDataPduKind.AutoDetectRequest,
+                                default,
+                                0,
+                                0,
+                                mcsPayload.Slice(dataBodyOffset, totalLength - 18)));
+                            break;
+
+                        case PduType2AutodetectResponse:
+                            results.Add(new ParsedSlowPathPdu(
+                                SlowPathDataPduKind.AutoDetectResponse,
+                                default,
+                                0,
+                                0,
+                                mcsPayload.Slice(dataBodyOffset, totalLength - 18)));
+                            break;
+
                         default:
                             results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.None, default, 0, 0, ReadOnlyMemory<byte>.Empty));
                             break;
@@ -379,7 +429,8 @@ internal static class RdpActivationAndPdu
         DemandActiveInfo demand,
         ushort userChannelId,
         HvRdpSessionOptions options,
-        IRdpSecurityLayer? securityLayer = null)
+        IRdpSecurityLayer? securityLayer = null,
+        bool wrapWithSecurityLayer = true)
     {
         var caps = new ArrayBufferWriter<byte>(768);
         ushort capCount = 0;
@@ -505,7 +556,7 @@ internal static class RdpActivationAndPdu
         BinaryPrimitives.WriteUInt16LittleEndian(s.Slice(capStart + 2, 2), 0);
         caps.WrittenSpan.CopyTo(s[(capStart + 4)..]);
 
-        return WrapShareControlIfEncrypted(pdu, securityLayer);
+        return wrapWithSecurityLayer ? WrapShareControlIfEncrypted(pdu, securityLayer) : pdu;
     }
 
     public static byte[] BuildSynchronizeMcsPayload(uint shareId, ushort userChannelId, IRdpSecurityLayer? securityLayer = null)
@@ -542,6 +593,11 @@ internal static class RdpActivationAndPdu
         Span<byte> body = stackalloc byte[4];
         BinaryPrimitives.WriteUInt32LittleEndian(body, frameId);
         return BuildShareDataPdu(shareId, userChannelId, 0x38, body, securityLayer);
+    }
+
+    public static byte[] BuildAutoDetectResponseShareDataPayload(uint shareId, ushort userChannelId, ReadOnlySpan<byte> autoDetectResponse, IRdpSecurityLayer? securityLayer = null)
+    {
+        return BuildShareDataPdu(shareId, userChannelId, PduType2AutodetectResponse, autoDetectResponse, securityLayer);
     }
 
     private static byte[] BuildShareDataPdu(

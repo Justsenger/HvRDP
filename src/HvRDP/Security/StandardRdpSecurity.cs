@@ -362,9 +362,16 @@ internal sealed class StandardRdpSecurity : IRdpSecurityLayer
         secFlags = BinaryPrimitives.ReadUInt16LittleEndian(payload[0..2]);
         if ((secFlags & RdpActivationAndPdu.SecEncrypt) == 0)
         {
-            // Unencrypted licensing packet (e.g. ERROR_ALERT) is permitted during licensing phase.
+            // Unencrypted licensing or message-channel control packet (e.g. ERROR_ALERT / SEC_HEARTBEAT)
+            // is permitted when an explicit security header is expected.
+            ushort allowedUnencryptedFlags = (ushort)(
+                RdpActivationAndPdu.SecLicensePkt |
+                RdpActivationAndPdu.SecLicenseEncryptCs |
+                (expectSecurityHeader
+                    ? (RdpActivationAndPdu.SecHeartbeat | RdpActivationAndPdu.SecAutodetectReq | RdpActivationAndPdu.SecAutodetectRsp)
+                    : 0));
             if (_encryptionLevel >= EncryptionLevelClientCompatible &&
-                (secFlags & (RdpActivationAndPdu.SecLicensePkt | RdpActivationAndPdu.SecLicenseEncryptCs)) == 0)
+                (secFlags & allowedUnencryptedFlags) == 0)
             {
                 return false;
             }

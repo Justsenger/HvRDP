@@ -285,6 +285,11 @@ public sealed class HlkEightTrackLiveTests
                 Assert.AreNotEqual(0u, session.ObservedGfxCodecMask, $"Mode {mode} observed 0 rdpgfx codecs.");
                 Assert.IsGreaterThan(4096L, nonBlackGpu, $"Mode {mode} produced blank GPU frames.");
 
+                var bwWait = Stopwatch.StartNew();
+                while (session.DetectedBandwidthKbps == 0 && !discTcs.Task.IsCompleted && bwWait.Elapsed < TimeSpan.FromSeconds(3))
+                    await Task.Delay(50, cts.Token);
+                Assert.IsGreaterThan(10_000u, session.DetectedBandwidthKbps, $"Mode {mode} expected RDP8 detected bandwidth > 10 Mbps over VMBus, got {session.DetectedBandwidthKbps} Kbps.");
+
                 if (mode == HvRdpQualityMode.Quality)
                 {
                     const uint lossyVideoMask = RdpgfxObservedCodecBits.Avc420 | RdpgfxObservedCodecBits.Avc444 | RdpgfxObservedCodecBits.Hevc420;
