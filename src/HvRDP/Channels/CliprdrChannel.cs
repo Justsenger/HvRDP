@@ -88,13 +88,15 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
         Availability = 1,
         Clipboard = 2,
         Files = 3,
+        Reset = 4,
     }
 
     private readonly record struct PendingUiEvent(
         PendingUiEventKind Kind,
         bool Available,
         HvRdpClipboardSnapshot? Snapshot,
-        HvRdpRemoteFileList RemoteFiles);
+        HvRdpRemoteFileList RemoteFiles,
+        uint Epoch = 0);
 
     private readonly object _gate = new();
     private readonly StaticChannelMux _staticMux;
@@ -198,6 +200,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
     }
 
     public event Action<bool>? AvailabilityChanged;
+    public event Action<uint>? RemoteClipboardReset;
     public event Action<HvRdpClipboardSnapshot>? ClipboardReceived;
     public event Action<HvRdpRemoteFileList>? FilesReceived;
 
@@ -332,8 +335,6 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
     public bool SetClipboard(HvRdpClipboardSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        if (snapshot.IsEmpty)
-            return false;
 
         byte[]? unicodeBytes = null;
         byte[]? dibBytes = null;
@@ -376,7 +377,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             totalBytes += htmlBytes.Length;
         }
 
-        if (totalBytes <= 0 || totalBytes > HvRdpLimits.MaxClipboardSnapshotBytes)
+        if (totalBytes > HvRdpLimits.MaxClipboardSnapshotBytes)
             return false;
 
         byte[]? pduToSend = null;
@@ -584,8 +585,8 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
     {
         if (offset < 0)
             throw new ArgumentOutOfRangeException(nameof(offset), "Offset must be non-negative.");
-        if (count <= 0 || count > HvRdpLimits.MaxFileChunkBytes)
-            throw new ArgumentOutOfRangeException(nameof(count), $"Requested chunk count must be in [1..{HvRdpLimits.MaxFileChunkBytes}].");
+        if (count < 0 || count > HvRdpLimits.MaxFileChunkBytes)
+            throw new ArgumentOutOfRangeException(nameof(count), $"Requested chunk count must be in [0..{HvRdpLimits.MaxFileChunkBytes}].");
 
         return IssueRemoteFileContentsRequestAsync(
             epoch,
@@ -679,6 +680,9 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                 case PendingUiEventKind.Clipboard:
                     if (evt.Snapshot is not null)
                         ClipboardReceived?.Invoke(evt.Snapshot);
+                    break;
+                case PendingUiEventKind.Reset:
+                    RemoteClipboardReset?.Invoke(evt.Epoch);
                     break;
                 case PendingUiEventKind.Files:
                     FilesReceived?.Invoke(evt.RemoteFiles);
@@ -870,7 +874,14 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
                 _pendingFileAnnounceAck = null;
             }
 
-            _remoteEpoch++;
+            _localFiles = null;
+            _localFgdBytes = null;
+            _localFileCallback = null;
+            _localUnicodeBytes = _localHtmlBytes = _localDibBytes = null;
+            _announceAgain = false;
+            if (++_remoteEpoch == 0)
+                ++_remoteEpoch;
+            _pendingEvents.Enqueue(new PendingUiEvent(PendingUiEventKind.Reset, false, null, default, _remoteEpoch));
             _remoteFiles = null;
             foreach (PendingRemoteFileOperation op in _pendingRemoteStreams.Values)
                 cancelledRemoteStreams.Add(op.Tcs);
@@ -919,6 +930,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             }
         }
 
+        _signalDispatcher();
         supersededLocalFileAck?.TrySetResult(false);
         foreach (TaskCompletionSource<byte[]> tcs in cancelledRemoteStreams)
             tcs.TrySetException(new HvRdpProtocolException(HvRdpErrorCode.Cancelled, "Remote clipboard format list changed."));
@@ -1128,7 +1140,7 @@ internal sealed class CliprdrChannel : IStaticChannelHandler, IHvRdpClipboardEnd
             chId = _channelId;
             bool validFlags = (isSize ^ isRange) &&
                               (!isSize || (cbRequested == 8 && pos == 0)) &&
-                              (!isRange || (cbRequested > 0 && cbRequested <= HvRdpLimits.MaxFileChunkBytes && pos <= long.MaxValue));
+                              (!isRange || (cbRequested <= HvRdpLimits.MaxFileChunkBytes && pos <= long.MaxValue));
 
             if (!IsAvailableLocked ||
                 !_streamFileClipEnabled ||

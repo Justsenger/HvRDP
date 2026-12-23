@@ -20,6 +20,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="ExHyperV.Core.Tests" />
     <InternalsVisibleTo Include="HvRDP.UnitTests" />
     <InternalsVisibleTo Include="HvRDP.GoldenTests" />
     <InternalsVisibleTo Include="HvRDP.FuzzTests" />

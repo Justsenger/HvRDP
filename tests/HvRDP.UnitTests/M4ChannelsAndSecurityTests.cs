@@ -245,6 +245,35 @@ public sealed class M4ChannelsAndSecurityTests
     }
 
     [TestMethod]
+    public void CliprdrChannel_EmptyLocalAndPrivateRemoteSelectionsRevokeOwnership()
+    {
+        var sent = new List<byte[]>();
+        var mux = CreateCapturingStaticMux("cliprdr", sent, out ushort id);
+        int wakes = 0;
+        var clip = new CliprdrChannel(mux, () => wakes++, () => true, true);
+        mux.Register(clip);
+        mux.BindServerChannelIds([id]);
+        Assert.IsFalse(clip.SetClipboard(new()));
+        clip.OnDataReceived(BuildServerClipCaps(CliprdrChannel.CbUseLongFormatNames));
+        clip.OnDataReceived(CliprdrChannel.BuildPacket(CliprdrChannel.CbMonitorReady, 0, []));
+        Assert.IsTrue(clip.SetClipboard(new("before")));
+        Assert.IsTrue(clip.SetClipboard(new()));
+        clip.OnDataReceived(CliprdrChannel.BuildPacket(CliprdrChannel.CbFormatListResponse, CliprdrChannel.CbResponseOk, []));
+        CollectionAssert.AreEqual(CliprdrChannel.BuildPacket(CliprdrChannel.CbFormatList, 0, []), sent[^1]);
+        clip.OnDataReceived(BuildFormatDataRequest(CliprdrChannel.CfUnicodeText));
+        Assert.AreEqual(CliprdrChannel.CbResponseFail, BinaryPrimitives.ReadUInt16LittleEndian(sent[^1].AsSpan(2)));
+        var epochs = new List<uint>();
+        clip.RemoteClipboardReset += epochs.Add;
+        wakes = 0;
+        clip.OnDataReceived(BuildLongFormatList((0xC042u, "Private")));
+        clip.OnDataReceived(CliprdrChannel.BuildPacket(CliprdrChannel.CbFormatList, 0, []));
+        Assert.AreEqual(2, wakes);
+        Assert.IsEmpty(epochs);
+        clip.DrainPendingEventsOutsideLocks();
+        CollectionAssert.AreEqual(new uint[] { 1, 2 }, epochs);
+    }
+
+    [TestMethod]
     public async Task CliprdrChannel_StreamingFiles64BitBidirectionalAndEpochInvalidation()
     {
         var outbound = new List<byte[]>();
@@ -277,6 +306,7 @@ public sealed class M4ChannelsAndSecurityTests
                     return Task.FromResult<byte[]?>(sz);
                 }
                 Assert.AreEqual(0x1_0000_0000L, offset); // 4 GiB offset!
+                if (count == 0) return Task.FromResult<byte[]?>([]);
                 Assert.AreEqual(8, count);
                 return Task.FromResult<byte[]?>(sampleRange);
             });
@@ -307,6 +337,12 @@ public sealed class M4ChannelsAndSecurityTests
         clip.OnDataReceived(BuildFileContentsRequest(streamId: 72, listIndex: 0, CliprdrChannel.FileContentsRange, offset: 0x1_0000_0000L, cbRequested: 8));
         await WaitUntilCountAsync(outbound, 1);
         CollectionAssert.AreEqual(sampleRange, outbound[0].AsSpan(12, 8).ToArray());
+
+        outbound.Clear();
+        clip.OnDataReceived(BuildFileContentsRequest(74, 0, CliprdrChannel.FileContentsRange, 0x1_0000_0000L, 0));
+        await WaitUntilCountAsync(outbound, 1);
+        Assert.AreEqual(12, outbound[0].Length);
+        Assert.AreEqual(CliprdrChannel.CbResponseOk, BinaryPrimitives.ReadUInt16LittleEndian(outbound[0].AsSpan(2)));
 
         // Out-of-bounds listIndex = 1 -> immediate CB_RESPONSE_FAIL
         outbound.Clear();
@@ -341,6 +377,11 @@ public sealed class M4ChannelsAndSecurityTests
         BinaryPrimitives.WriteUInt64LittleEndian(sizeRespBody.AsSpan(4, 8), 9_000_000_000UL);
         clip.OnDataReceived(CliprdrChannel.BuildPacket(CliprdrChannel.CbFileContentsResponse, CliprdrChannel.CbResponseOk, sizeRespBody));
         Assert.AreEqual(9_000_000_000L, await remoteSizeTask);
+
+        outbound.Clear();
+        Task<byte[]> empty = clip.ReadRemoteFileRangeAsync(epoch, 0, 0, 0);
+        clip.OnDataReceived(CliprdrChannel.BuildPacket(CliprdrChannel.CbFileContentsResponse, CliprdrChannel.CbResponseOk, outbound[0].AsSpan(8, 4)));
+        Assert.IsEmpty(await empty);
 
         // New server CB_FORMAT_LIST invalidates old epoch and cancels in-flight remote stream
         outbound.Clear();

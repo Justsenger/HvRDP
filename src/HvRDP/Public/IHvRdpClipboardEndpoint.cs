@@ -40,6 +40,7 @@ public interface IHvRdpClipboardEndpoint
     bool EnableRemoteFileLists { get; set; }
 
     event Action<bool>? AvailabilityChanged;
+    event Action<uint>? RemoteClipboardReset;
     event Action<HvRdpClipboardSnapshot>? ClipboardReceived;
     event Action<HvRdpRemoteFileList>? FilesReceived;
 
