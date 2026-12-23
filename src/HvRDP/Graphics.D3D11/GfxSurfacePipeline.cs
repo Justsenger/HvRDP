@@ -542,6 +542,19 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         }
     }
 
+    internal void ResetConnection()
+    {
+        lock (_lock)
+        {
+            DropAllSurfacesAndCache();
+            _activeFrameId = _totalFramesDecoded = 0;
+            _outputWidth = _outputHeight = 0;
+            _resizeGateStartMs = 0;
+            _pool.DiscardPendingFrame();
+            _syncedCpuSeq = _pool.CurrentSequence;
+        }
+    }
+
     public bool ResetGraphics(int width, int height, ulong nowMs)
     {
         if (!IsValidSurfaceSize(width, height))

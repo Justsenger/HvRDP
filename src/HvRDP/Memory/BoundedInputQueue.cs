@@ -306,6 +306,34 @@ internal sealed class BoundedInputQueue : IDisposable
         }
     }
 
+    // Called only after the old writer has stopped. Even a reused MCS ID may
+    // refer to a different channel after reconnect. Only the display intent survives.
+    public (int Width, int Height, uint Scale)? ResetForReconnect()
+    {
+        lock (_gate)
+        {
+            (int, int, uint)? latest = null;
+            for (int i = _count - 1; i >= 0; i--)
+            {
+                ref var cmd = ref _ring[(_head + i) % _ring.Length];
+                if (cmd.Kind == OutboundCommandKind.DisplayResize)
+                {
+                    latest = ((int)(cmd.AuxA & 0xffff), (int)(cmd.AuxA >> 16), cmd.AuxB);
+                    break;
+                }
+            }
+            ClearLocked();
+            while (_signal.Wait(0)) { }
+            return latest;
+        }
+    }
+
+    private void ClearLocked()
+    {
+        Array.Clear(_ring);
+        _head = _count = _queuedPayloadBytes = 0;
+    }
+
     public void Close()
     {
         lock (_gate)
@@ -313,10 +341,7 @@ internal sealed class BoundedInputQueue : IDisposable
             if (_closed)
                 return;
             _closed = true;
-            Array.Clear(_ring);
-            _head = 0;
-            _count = 0;
-            _queuedPayloadBytes = 0;
+            ClearLocked();
         }
         try
         {

@@ -136,6 +136,12 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         }
     }
 
+    internal void DiscardPendingFrame()
+    {
+        lock (_poolLock)
+            _gpuReadyForTake = false;
+    }
+
     public HvRdpGpuFrame? TakeLatest()
     {
         lock (_poolLock)

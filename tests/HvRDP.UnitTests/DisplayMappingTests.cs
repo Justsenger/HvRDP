@@ -12,17 +12,17 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
     public void DisplayLayoutLimitsAreAppliedToPendingImmediateAndThrottledWrites()
     {
         uint version = RdpgfxCapVersions.V101;
-        bool hevc = false;
+        bool hevc = false, fallback2k = false;
         var wire = new List<(int, int)>();
-        var disp = new DispChannel(() => { }, graphicsMode: () => (version, hevc));
+        var disp = new DispChannel(() => { }, graphicsMode: () => (version, hevc, fallback2k));
         disp.AcceptChannel(1, b => wire.Add((BitConverter.ToInt32(b[28..]), BitConverter.ToInt32(b[32..]))));
         disp.OnOpen();
         ulong now = (ulong)Environment.TickCount64;
         disp.RequestResize(3840, 2160, 100, now);
         disp.OnDataReceived([5,0,0,0, 20,0,0,0, 16,0,0,0, 0,32,0,0, 0,32,0,0]);
-        Assert.AreEqual((2560, 1440), wire.Single());
+        Assert.AreEqual((3840, 2160), wire.Single());
         disp.RequestResize(5120, 1440, 100, now + 500);
-        Assert.AreEqual((2560, 720), wire[1]);
+        Assert.AreEqual((4096, 1152), wire[1]);
         version = RdpgfxCapVersions.V112;
         hevc = true;
         disp.RequestResize(5120, 1440, 100, now + 550);
@@ -35,9 +35,35 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
         hevc = true;
         disp.RequestResize(5120, 1440, 100, now + 1600);
         Assert.AreEqual((5120, 1440), wire[4]);
-        Assert.AreEqual((2560, 1440), DispChannel.FitDesktop(RdpgfxCapVersions.V100, 3840, 2160, true));
+        Assert.AreEqual((3840, 2160), DispChannel.FitDesktop(RdpgfxCapVersions.V100, 3840, 2160, true));
+        disp.RequestResize(3840, 2160, 150, now + 1650);
+        Assert.AreEqual((3840, 2160, 150u), disp.GetDesktopState().Target);
+        Assert.AreEqual((5120, 1440), disp.GetDesktopState().LastSent);
+        fallback2k = true;
+        _ = disp.GetWaitTimeoutMs(now + 1900);
+        Assert.AreEqual((2560, 1440), wire[5]);
+        Assert.AreEqual((2560, 1440), disp.GetDesktopState().LastSent);
+        disp.RequestResize(5120, 1440, 100, now + 2200);
+        Assert.AreEqual((2560, 720), wire[6]);
         var square = DispChannel.FitDesktop(version, 8192, 8192, true);
         Assert.IsTrue(square.Width == square.Height && (long)square.Width * square.Height * 4 <= HvRdpLimits.MaxFrameBufferBytes);
+    }
+
+    [TestMethod]
+    public void DisplayBudgetsIncludeAlignedBoundaryAndFallbackOverridesHevc()
+    {
+        foreach (uint version in new uint[] { 0, RdpgfxCapVersions.V100, RdpgfxCapVersions.V101, RdpgfxCapVersions.V112 })
+        {
+            Assert.AreEqual((4096, 2304), DispChannel.FitDesktop(version, 4096, 2304, false));
+            Assert.AreEqual((3840, 2160), DispChannel.FitDesktop(version, 3840, 2160, false));
+            Assert.AreEqual((4096, 1152), DispChannel.FitDesktop(version, 5120, 1440, false));
+            Assert.AreEqual((2560, 1440), DispChannel.FitDesktop(version, 3840, 2160, false, fallback2k: true));
+            Assert.AreEqual((2560, 720), DispChannel.FitDesktop(version, 5120, 1440, true, fallback2k: true));
+        }
+        Assert.IsFalse(DispChannel.ExceedsFallbackBudget(1440, 2560));
+        Assert.IsTrue(DispChannel.ExceedsFallbackBudget(800, 2561));
+        Assert.IsTrue(DispChannel.ExceedsFallbackBudget(2562, 800));
+        Assert.IsTrue(DispChannel.ExceedsFallbackBudget(2550, 1441));
     }
 
     private static void SendGraphics(IDynamicChannelInstance channel, ushort command, byte[] body)

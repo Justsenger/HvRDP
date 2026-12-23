@@ -49,7 +49,11 @@ public sealed partial class HvRdpSession
     private AudinChannel? _audinChannel;
     private GfxSurfacePipeline? _gfxPipeline;
     private VmConnectTransport? _activeTransport;
+    private readonly object _stopEventGate = new();
     private nint _nativeStopEvent;
+    private volatile bool _fallback2kLatched;
+    private readonly object _resizeGate = new();
+    private HvRdpSessionOptions _connectionOptions;
     private int _loginCompletedPending;
     private int _fatalExceptionCaptured;
     private HvRdpProtocolException? _backgroundFatalException;
@@ -70,7 +74,7 @@ public sealed partial class HvRdpSession
             return;
 
         _dispChannel = new DispChannel(SignalDispatcher, OnResizeRejectedInternal,
-            () => (NegotiatedGfxVersion, Volatile.Read(ref _gfxPipeline)?.ActiveHevc == true));
+            () => (NegotiatedGfxVersion, Volatile.Read(ref _gfxPipeline)?.ActiveHevc == true, _fallback2kLatched));
         _drdynvc.RegisterListener(_dispChannel);
 
         if (_options.RedirectClipboard)
@@ -170,9 +174,11 @@ public sealed partial class HvRdpSession
 
     partial void SignalSessionStopCore()
     {
-        nint evt = Volatile.Read(ref _nativeStopEvent);
-        if (evt != 0)
-            _ = SetKernelEvent(evt);
+        lock (_stopEventGate)
+        {
+            if (_nativeStopEvent != 0)
+                _ = SetKernelEvent(_nativeStopEvent);
+        }
 
         try { _activeTransport?.Abort(); } catch { }
         SignalDispatcher();
@@ -193,9 +199,6 @@ public sealed partial class HvRdpSession
         }
         gfx?.Dispose();
 
-        nint evt = Interlocked.Exchange(ref _nativeStopEvent, 0);
-        if (evt != 0)
-            _ = CloseKernelHandle(evt);
         _dispatcherSignal.Dispose();
     }
 
@@ -235,14 +238,134 @@ public sealed partial class HvRdpSession
         return sub;
     }
 
-    private partial async Task RunSessionAsync(CancellationToken cancellationToken)
+    private async Task RunSessionAsync(CancellationToken cancellationToken, Func<(Stream Read, Stream Write)>? testStreams)
     {
         HvRdpDisconnectInfo disconnectInfo;
-        var transport = new VmConnectTransport();
-        _activeTransport = transport;
+        try
+        {
+            if (_options.EnhancedMode)
+                _connectionOptions = FitConnection(_options.Width, _options.Height, _options.DesktopScale);
 
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                bool graphicsDisconnect = await RunConnectionAsync(cancellationToken, testStreams).ConfigureAwait(false);
+                if (!graphicsDisconnect || !_options.EnhancedMode || _fallback2kLatched ||
+                    cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0 || !TryPrepareFallback())
+                    break;
+            }
+
+            bool callerCancelled = cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0;
+            disconnectInfo = new HvRdpDisconnectInfo(
+                callerCancelled ? HvRdpErrorCode.Cancelled : HvRdpErrorCode.None,
+                Volatile.Read(ref _lastServerErrorInfo),
+                null,
+                CancelledByCaller: callerCancelled);
+        }
+        catch (HvRdpProtocolException pex)
+        {
+            disconnectInfo = new HvRdpDisconnectInfo(
+                pex.ErrorCode,
+                Volatile.Read(ref _lastServerErrorInfo),
+                pex.Message,
+                CancelledByCaller: false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+        {
+            disconnectInfo = new HvRdpDisconnectInfo(
+                HvRdpErrorCode.Cancelled,
+                Volatile.Read(ref _lastServerErrorInfo),
+                null,
+                CancelledByCaller: true);
+        }
+        catch (Exception ex)
+        {
+            HvRdpProtocolException? bg = _backgroundFatalException;
+            if (bg is not null)
+            {
+                disconnectInfo = new HvRdpDisconnectInfo(bg.ErrorCode, Volatile.Read(ref _lastServerErrorInfo), bg.Message, CancelledByCaller: false);
+            }
+            else
+            {
+                disconnectInfo = new HvRdpDisconnectInfo(
+                    HvRdpErrorCode.InternalError,
+                    Volatile.Read(ref _lastServerErrorInfo),
+                    ex.Message,
+                    CancelledByCaller: false);
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _connected, 0);
+            Volatile.Write(ref _displayReady, 0);
+            try { DrainChannelEventsOutsideLocks(); } catch { }
+        }
+
+        RaiseEventSafely(Disconnected, disconnectInfo);
+    }
+
+    private HvRdpSessionOptions FitConnection(int width, int height, uint scale)
+    {
+        var size = DispChannel.FitDesktop(NegotiatedGfxVersion, width & ~1, height, false, _fallback2kLatched);
+        return _options with { Width = size.Width, Height = size.Height, DesktopScale = scale };
+    }
+
+    // Both I/O loops and the dispatcher have stopped. No packet from the old MCS
+    // channel IDs can be reused, but a resize still in the queue supersedes DISP.
+    private bool TryPrepareFallback()
+    {
+        lock (_resizeGate)
+        {
+            var (requested, sent) = _dispChannel!.GetDesktopState();
+            requested = _inputQueue.ResetForReconnect() ?? requested;
+            bool active = Volatile.Read(ref _displayReady) != 0;
+            // Once output is live, the initial GCC size may be obsolete.
+            bool exceedsBudget =
+                (requested is { } next && DispChannel.ExceedsFallbackBudget(next.Width, next.Height)) ||
+                (sent is { } layout && DispChannel.ExceedsFallbackBudget(layout.Width, layout.Height)) ||
+                (active && DispChannel.ExceedsFallbackBudget(_desktopWidth, _desktopHeight)) ||
+                (!active && sent is null && DispChannel.ExceedsFallbackBudget(_connectionOptions.Width, _connectionOptions.Height));
+            if (!exceedsBudget)
+                return false;
+
+            _fallback2kLatched = true;
+            Volatile.Write(ref _displayReady, 0);
+            (int Width, int Height, uint Scale) target = requested ?? (_options.Width, _options.Height, _options.DesktopScale);
+            _connectionOptions = FitConnection(target.Width, target.Height, target.Scale);
+            _desktopWidth = _connectionOptions.Width;
+            _desktopHeight = _connectionOptions.Height;
+            _dispChannel.PrepareReconnect(_connectionOptions.Width, _connectionOptions.Height, _connectionOptions.DesktopScale);
+        }
+        _gfxPipeline?.ResetConnection();
+        _compositor.ResetConnection();
+        lock (_gfxEventGate)
+            _pendingGfxCapsEvents.Clear();
+        Volatile.Write(ref _negotiatedGfxVersion, 0);
+        Volatile.Write(ref _observedGfxCodecMask, 0);
+        Volatile.Write(ref _requiresLocalDesktopScale, 0);
+        Volatile.Write(ref _supportsUnicodeInput, 0);
+        Volatile.Write(ref _supportsRelativePointer, 0);
+        SetAutoDetectMetricsInternal(0, 0, 0);
+        _loginCompletedPending = 0;
+        _lastServerErrorInfo = 0;
+        _fatalExceptionCaptured = 0;
+        _backgroundFatalException = null;
+        _activeShareId = 0;
+        _activeUserChannelId = _activeIoChannelId = _activeMessageChannelId = 0;
+        _activeSecurityLayer = null;
+        return true;
+    }
+
+    private async Task<bool> RunConnectionAsync(CancellationToken cancellationToken, Func<(Stream Read, Stream Write)>? testStreams)
+    {
+        var streams = testStreams?.Invoke();
+        await using var transport = streams is { } pair
+            ? new VmConnectTransport(pair.Read, pair.Write)
+            : new VmConnectTransport();
+        _activeTransport = transport;
         nint stopEvent = unsafeCreateManualResetEvent();
-        Volatile.Write(ref _nativeStopEvent, stopEvent);
+        lock (_stopEventGate)
+            _nativeStopEvent = stopEvent;
 
         StaticChannelMux? staticMux = null;
         FbrBasicChannel? fbrChannel = null;
@@ -289,10 +412,10 @@ public sealed partial class HvRdpSession
                 CancellationToken hsToken = handshakeCts.Token;
                 try
                 {
-                    await transport.ConnectAndUpgradeTlsAsync(_options.VmId, _options.EnhancedMode, _options.PacketTap, hsToken).ConfigureAwait(false);
-
-                    using (var credSsp = new CredSspClient())
+                    if (streams is null)
                     {
+                        await transport.ConnectAndUpgradeTlsAsync(_options.VmId, _options.EnhancedMode, _options.PacketTap, hsToken).ConfigureAwait(false);
+                        using var credSsp = new CredSspClient();
                         await credSsp.AuthenticateAsync(transport, _options.PacketTap, hsToken).ConfigureAwait(false);
                     }
 
@@ -324,9 +447,9 @@ public sealed partial class HvRdpSession
 
                     // T.125 MCS Connect-Initial + T.124 GCC Conference Create Request
                     byte[] gccReq = GccConference.BuildConferenceCreateRequest(
-                        _options.Width,
-                        _options.Height,
-                        _options.DesktopScale,
+                        _connectionOptions.Width,
+                        _connectionOptions.Height,
+                        _connectionOptions.DesktopScale,
                         selectedProtocol,
                         _options.EnhancedMode,
                         staticMux.GetDefinitions());
@@ -427,96 +550,20 @@ public sealed partial class HvRdpSession
                 SupportsRelativePointer: _options.EnhancedMode && demandInfo.ServerSupportsRelativePointer,
                 SelectedProtocol: selectedProtocol));
 
-            // Drain any cursor/frame queued during handshake before entering steady state
-            SignalDispatcher();
-
-            // Phase 2: 3-Loop Active Session Architecture
-            var inboundTask = RunInboundLoopAsync(
-                transport,
-                recvState,
-                staticMux,
-                autoDetect,
-                userChannelId,
-                ioChannelId,
-                messageChannelId,
-                shareId,
-                securityLayer,
-                runtimeCts);
-
-            var outboundTask = RunOutboundLoopAsync(
-                transport,
-                userChannelId,
-                securityLayer,
-                runtimeCts.Token);
-
-            var dispatcherTask = RunDispatcherLoopAsync(runtimeCts.Token);
-
-            Task completed = await Task.WhenAny(inboundTask, outboundTask).ConfigureAwait(false);
-            runtimeCts.Cancel();
-            SignalSessionStopCore();
-
-            await Task.WhenAll(
-                SuppressCancellationAsync(inboundTask),
-                SuppressCancellationAsync(outboundTask),
-                SuppressCancellationAsync(dispatcherTask)).ConfigureAwait(false);
-
-            // Propagate any fault from the primary completed transport task
-            await completed.ConfigureAwait(false);
-
-            if (_backgroundFatalException is not null)
-                throw _backgroundFatalException;
-
-            bool callerCancelled = cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0;
-            disconnectInfo = new HvRdpDisconnectInfo(
-                callerCancelled ? HvRdpErrorCode.Cancelled : HvRdpErrorCode.None,
-                Volatile.Read(ref _lastServerErrorInfo),
-                null,
-                CancelledByCaller: callerCancelled);
-        }
-        catch (HvRdpProtocolException pex)
-        {
-            disconnectInfo = new HvRdpDisconnectInfo(
-                pex.ErrorCode,
-                Volatile.Read(ref _lastServerErrorInfo),
-                pex.Message,
-                CancelledByCaller: false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
-        {
-            disconnectInfo = new HvRdpDisconnectInfo(
-                HvRdpErrorCode.Cancelled,
-                Volatile.Read(ref _lastServerErrorInfo),
-                null,
-                CancelledByCaller: true);
-        }
-        catch (Exception ex)
-        {
-            HvRdpProtocolException? bg = _backgroundFatalException;
-            if (bg is not null)
-            {
-                disconnectInfo = new HvRdpDisconnectInfo(bg.ErrorCode, Volatile.Read(ref _lastServerErrorInfo), bg.Message, CancelledByCaller: false);
-            }
-            else
-            {
-                disconnectInfo = new HvRdpDisconnectInfo(
-                    HvRdpErrorCode.InternalError,
-                    Volatile.Read(ref _lastServerErrorInfo),
-                    ex.Message,
-                    CancelledByCaller: false);
-            }
+            return await RunActiveConnectionAsync(transport, recvState, staticMux, autoDetect,
+                userChannelId, ioChannelId, messageChannelId, shareId, securityLayer, runtimeCts).ConfigureAwait(false);
         }
         finally
         {
-            Volatile.Write(ref _connected, 0);
-            Volatile.Write(ref _displayReady, 0);
             try { staticMux?.DisconnectAll(); } catch { }
-            try { DrainChannelEventsOutsideLocks(); } catch { }
             try { fbrChannel?.Dispose(); } catch { }
-            await transport.DisposeAsync().ConfigureAwait(false);
             _activeTransport = null;
+            lock (_stopEventGate)
+            {
+                _nativeStopEvent = 0;
+                _ = CloseKernelHandle(stopEvent);
+            }
         }
-
-        RaiseEventSafely(Disconnected, disconnectInfo);
 
         static unsafe nint unsafeCreateManualResetEvent()
         {
@@ -525,6 +572,52 @@ public sealed partial class HvRdpSession
                 throw new OutOfMemoryException("CreateEventW failed for session stop handle.");
             return h;
         }
+    }
+
+    private async Task<bool> RunActiveConnectionAsync(VmConnectTransport transport, TransportReadBuffer recvState,
+        StaticChannelMux staticMux, RdpAutoDetect autoDetect, ushort userChannelId, ushort ioChannelId,
+        ushort messageChannelId, uint shareId, IRdpSecurityLayer? securityLayer, CancellationTokenSource runtimeCts)
+    {
+        // Drain any cursor/frame queued during handshake before entering steady state
+        SignalDispatcher();
+
+        // Phase 2: 3-Loop Active Session Architecture
+        var inboundTask = RunInboundLoopAsync(
+            transport,
+            recvState,
+            staticMux,
+            autoDetect,
+            userChannelId,
+            ioChannelId,
+            messageChannelId,
+            shareId,
+            securityLayer,
+            runtimeCts);
+
+        var outboundTask = RunOutboundLoopAsync(
+            transport,
+            userChannelId,
+            securityLayer,
+            runtimeCts.Token);
+
+        var dispatcherTask = RunDispatcherLoopAsync(runtimeCts.Token);
+
+        Task completed = await Task.WhenAny(inboundTask, outboundTask).ConfigureAwait(false);
+        runtimeCts.Cancel();
+        SignalSessionStopCore();
+
+        await Task.WhenAll(
+            SuppressCancellationAsync(inboundTask),
+            SuppressCancellationAsync(outboundTask),
+            SuppressCancellationAsync(dispatcherTask)).ConfigureAwait(false);
+
+        // Propagate any fault from the primary completed transport task
+        await completed.ConfigureAwait(false);
+
+        if (_backgroundFatalException is not null)
+            throw _backgroundFatalException;
+
+        return completed == inboundTask && await inboundTask.ConfigureAwait(false);
     }
 
     private void EnqueueRawStaticChannelWrite(ushort channelId, byte[] packet)
@@ -696,7 +789,7 @@ public sealed partial class HvRdpSession
         IRdpSecurityLayer? securityLayer,
         CancellationToken cancellationToken)
     {
-        byte[] confirm = RdpActivationAndPdu.BuildConfirmActiveMcsPayload(demand, userChannelId, _options, securityLayer, wrapWithSecurityLayer: false);
+        byte[] confirm = RdpActivationAndPdu.BuildConfirmActiveMcsPayload(demand, userChannelId, _connectionOptions, securityLayer, wrapWithSecurityLayer: false);
         await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, confirm, securityLayer, cancellationToken).ConfigureAwait(false);
 
         byte[] sync = RdpActivationAndPdu.BuildSynchronizeMcsPayload(demand.ShareId, userChannelId, securityLayer: null);
@@ -712,7 +805,7 @@ public sealed partial class HvRdpSession
         await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, fontList, securityLayer, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task RunInboundLoopAsync(
+    private async Task<bool> RunInboundLoopAsync(
         VmConnectTransport transport,
         TransportReadBuffer recvState,
         StaticChannelMux staticMux,
@@ -725,6 +818,7 @@ public sealed partial class HvRdpSession
         CancellationTokenSource runtimeCts)
     {
         CancellationToken token = runtimeCts.Token;
+        bool graphicsFailure = false;
         uint currentShareId = initialShareId;
         var fastPath = new FastPathCodec();
         var updateBridge = new FastPathUpdateBridge(this);
@@ -732,9 +826,18 @@ public sealed partial class HvRdpSession
         var slowBatch = new List<ParsedSlowPathPdu>(4);
         while (!token.IsCancellationRequested)
         {
-            var (header, frame) = await recvState.TryReadNextFramedPduOrEofAsync(transport, token).ConfigureAwait(false);
+            FramedPduHeader header;
+            ReadOnlyMemory<byte> frame;
+            try
+            {
+                (header, frame) = await recvState.TryReadNextFramedPduOrEofAsync(transport, token).ConfigureAwait(false);
+            }
+            catch (IOException) when (graphicsFailure && !token.IsCancellationRequested)
+            {
+                return true;
+            }
             if (frame.IsEmpty)
-                break; // Clean EOF
+                return graphicsFailure;
 
             autoDetect.RecordInboundFrameBytes(frame.Length);
 
@@ -749,7 +852,7 @@ public sealed partial class HvRdpSession
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Malformed steady-state MCS Domain PDU.");
 
             if (mcsType == McsDomainPduType.DisconnectProviderUltimatum)
-                break;
+                return graphicsFailure;
 
             if (mcsType != McsDomainPduType.SendDataIndication)
                 continue;
@@ -815,6 +918,7 @@ public sealed partial class HvRdpSession
                         break;
 
                     case SlowPathDataPduKind.SetErrorInfo:
+                        graphicsFailure = slowPdu.ErrorInfoCode == 0x0000112Fu;
                         if (slowPdu.ErrorInfoCode != 0)
                             Volatile.Write(ref _lastServerErrorInfo, slowPdu.ErrorInfoCode);
                         break;
@@ -857,6 +961,7 @@ public sealed partial class HvRdpSession
                 }
             }
         }
+        return false;
     }
 
     private async Task RunOutboundLoopAsync(
@@ -865,9 +970,9 @@ public sealed partial class HvRdpSession
         IRdpSecurityLayer? securityLayer,
         CancellationToken cancellationToken)
     {
-        while (await _inputQueue.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+        while (!cancellationToken.IsCancellationRequested && await _inputQueue.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            while (_inputQueue.TryDequeue(out OutboundCommand cmd))
+            while (!cancellationToken.IsCancellationRequested && _inputQueue.TryDequeue(out OutboundCommand cmd))
             {
                 switch (cmd.Kind)
                 {
@@ -1036,39 +1141,8 @@ public sealed partial class HvRdpSession
 
         try
         {
-            var inboundTask = RunInboundLoopAsync(
-                transport,
-                recvState,
-                staticMux,
-                autoDetect,
-                userChannelId,
-                ioChannelId,
-                messageChannelId,
-                shareId,
-                securityLayer,
-                runtimeCts);
-
-            var outboundTask = RunOutboundLoopAsync(
-                transport,
-                userChannelId,
-                securityLayer,
-                runtimeCts.Token);
-
-            var dispatcherTask = RunDispatcherLoopAsync(runtimeCts.Token);
-
-            Task completed = await Task.WhenAny(inboundTask, outboundTask).ConfigureAwait(false);
-            runtimeCts.Cancel();
-            SignalSessionStopCore();
-
-            await Task.WhenAll(
-                SuppressCancellationAsync(inboundTask),
-                SuppressCancellationAsync(outboundTask),
-                SuppressCancellationAsync(dispatcherTask)).ConfigureAwait(false);
-
-            await completed.ConfigureAwait(false);
-
-            if (_backgroundFatalException is not null)
-                throw _backgroundFatalException;
+            await RunActiveConnectionAsync(transport, recvState, staticMux, autoDetect,
+                userChannelId, ioChannelId, messageChannelId, shareId, securityLayer, runtimeCts).ConfigureAwait(false);
 
             bool callerCancelled = _stopCts.IsCancellationRequested || Volatile.Read(ref _disposed) != 0;
             disconnectInfo = new HvRdpDisconnectInfo(

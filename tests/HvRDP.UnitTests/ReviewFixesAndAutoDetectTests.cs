@@ -22,7 +22,7 @@ namespace HvRDP.UnitTests;
 /// </list>
 /// </summary>
 [TestClass]
-public sealed class ReviewFixesAndAutoDetectTests
+public sealed partial class ReviewFixesAndAutoDetectTests
 {
     [TestMethod]
     public void GccConference_EnhancedVsBasic_AutoDetectFlagAndMcsMsgChannel_AndChannelJoin()

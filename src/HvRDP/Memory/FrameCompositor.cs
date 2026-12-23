@@ -780,6 +780,29 @@ internal sealed unsafe class FrameCompositor : IDisposable
         return retainForCaller ? _frontFrame.Retain() : _frontFrame;
     }
 
+    // Keep allocation leases and the public frame sequence across a transport change.
+    internal void ResetConnection()
+    {
+        lock (_frontGate)
+        {
+            lock (_captureGate)
+            {
+                _frontFrame = null;
+                _pendingReady = _pendingFull = _hasBase = false;
+                _pendingRects.Clear();
+                _historyHead = _historyCount = 0;
+                _historyMinValidSeq = _pixelSeq;
+            }
+            lock (_cursorGate)
+            {
+                _cursor = null;
+                _cursorX = _cursorY = 0;
+                _cursorShapeInitialized = _cursorEmitPending = false;
+                _renderedCursorRevision = _cursorRevision;
+            }
+        }
+    }
+
     public void Dispose()
     {
         FrameBufferSlot? pending;

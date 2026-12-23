@@ -33,7 +33,7 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
-        _options = options;
+        _connectionOptions = _options = options;
         _desktopWidth = options.Width;
         _desktopHeight = options.Height;
         _compositor = new FrameCompositor(options.NativeCursorMode);
@@ -81,7 +81,10 @@ public sealed partial class HvRdpSession : IAsyncDisposable
         return _compositor.CaptureLatestFrame();
     }
 
-    public void Start()
+    public void Start() => StartCore(null);
+
+    // In-memory protocol fixtures have no socket or externally configurable peer.
+    internal void StartCore(Func<(Stream Read, Stream Write)>? testStreams)
     {
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(HvRdpSession));
@@ -89,7 +92,7 @@ public sealed partial class HvRdpSession : IAsyncDisposable
             throw new InvalidOperationException("HvRdpSession can only be started once.");
 
         _sessionTask = Task.Factory.StartNew(
-            () => RunSessionAsync(_stopCts.Token),
+            () => RunSessionAsync(_stopCts.Token, testStreams),
             CancellationToken.None,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default).Unwrap();
@@ -131,7 +134,6 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     partial void SyncGpuToCpuIfNeeded();
     partial void DisposeRuntimeResourcesCore();
 
-    private partial Task RunSessionAsync(CancellationToken cancellationToken);
     private partial IDisposable SubscribeGpuFramesCore(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader);
 
     internal void RaiseEventSafely(Action? handler)
@@ -193,8 +195,8 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     {
         Volatile.Write(ref _supportsUnicodeInput, info.SupportsUnicodeInput ? 1 : 0);
         Volatile.Write(ref _supportsRelativePointer, info.SupportsRelativePointer ? 1 : 0);
-        Volatile.Write(ref _connected, 1);
-        RaiseEventSafely(Connected, info);
+        if (Interlocked.Exchange(ref _connected, 1) == 0)
+            RaiseEventSafely(Connected, info);
     }
 
     internal void OnLoginCompletedInternal()
@@ -331,12 +333,19 @@ public sealed partial class HvRdpSession : IAsyncDisposable
             if (evenWidth < HvRdpLimits.MinDesktopDimension)
                 evenWidth = HvRdpLimits.MinDesktopDimension;
 
-            return owner._inputQueue.TryEnqueue(new OutboundCommand
+            lock (owner._resizeGate)
             {
-                Kind = OutboundCommandKind.DisplayResize,
-                AuxA = (uint)evenWidth | ((uint)height << 16),
-                AuxB = desktopScale,
-            });
+                // CAPS may arrive before the outbound loop resumes after a reconnect.
+                if (owner._fallback2kLatched && owner._dispChannel!.TryUpdateReconnectTarget(evenWidth, height, desktopScale))
+                    return true;
+
+                return owner._inputQueue.TryEnqueue(new OutboundCommand
+                {
+                    Kind = OutboundCommandKind.DisplayResize,
+                    AuxA = (uint)evenWidth | ((uint)height << 16),
+                    AuxB = desktopScale,
+                });
+            }
         }
     }
 

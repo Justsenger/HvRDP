@@ -90,6 +90,8 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
             try { ch.Instance.OnClose(); } catch { }
         }
         _channels.Clear();
+        _staticChannelId = 0;
+        _negotiatedVersion = 3;
         _activeReassemblyCount = 0;
         _capsAnswered = false;
     }
