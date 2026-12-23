@@ -41,6 +41,33 @@ public sealed unsafe partial class M1ProtocolAndFbrTests
     private static partial bool CloseHandle(nint hObject);
 
     [TestMethod]
+    [DataRow(true, true, true, 0x00200000u)]
+    [DataRow(true, true, false, 0u)]
+    [DataRow(true, false, true, 0x00280000u)]
+    [DataRow(true, false, false, 0x00080000u)]
+    [DataRow(false, true, true, 0x00080000u)]
+    [DataRow(false, true, false, 0x00080000u)]
+    [DataRow(false, false, true, 0x00080000u)]
+    [DataRow(false, false, false, 0x00080000u)]
+    public void BuildClientInfoMcsPayload_SetsAudioFlagsWithoutSmartCardPin(
+        bool enhanced, bool output, bool input, uint expected)
+    {
+        var options = new HvRdpSessionOptions
+        {
+            VmId = Guid.NewGuid(),
+            EnhancedMode = enhanced,
+            RedirectAudioOutput = output,
+            RedirectAudioInput = input
+        };
+
+        byte[] payload = RdpActivationAndPdu.BuildClientInfoMcsPayload(options);
+        // The security header and CodePage precede the Client Info flags.
+        uint flags = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(8, 4));
+        Assert.AreEqual(0u, flags & 0x00040000u, "INFO_PASSWORD_IS_SC_PIN");
+        Assert.AreEqual(expected, flags & (0x00200000u | 0x00080000u));
+    }
+
+    [TestMethod]
     public void PreconnectionPduV2_FormatsBasicAndEnhancedCorrectly()
     {
         var vmId = Guid.Parse("fee8fe15-b4c8-4dbe-bcbb-9e01cdf5618d");

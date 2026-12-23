@@ -144,9 +144,9 @@ internal static class RdpActivationAndPdu
                      0x00000040u | 0x00000100u | 0x00010000u | 0x00020000u;
 
         if (options.EnhancedMode && options.RedirectAudioInput)
-            flags |= 0x00080000u; // INFO_AUDIOCAPTURE
+            flags |= 0x00200000u; // INFO_AUDIOCAPTURE
         if (!options.EnhancedMode || !options.RedirectAudioOutput)
-            flags |= 0x00040000u; // INFO_NOAUDIOPLAYBACK
+            flags |= 0x00080000u; // INFO_NOAUDIOPLAYBACK
 
         Span<byte> fixedHdr = writer.GetSpan(28);
         fixedHdr[..28].Clear();
