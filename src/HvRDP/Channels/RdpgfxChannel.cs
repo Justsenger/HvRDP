@@ -11,6 +11,27 @@ namespace HvRDP.Channels;
 /// </summary>
 internal sealed class RdpgfxChannel : IDynamicChannelListener
 {
+    internal struct AvcRollover
+    {
+        private ushort? _lastSurface;
+        private ushort? _retained;
+
+        internal void Confirm(bool isReplacement)
+        {
+            _retained = isReplacement ? _lastSurface : null;
+            _lastSurface = null;
+        }
+
+        internal readonly bool Allows(ushort surface, ushort codec) =>
+            codec == RdpgfxCodecIds.Avc444V2 && surface == _retained;
+
+        internal void Decoded(ushort surface, ushort codec)
+        {
+            if (!Allows(surface, codec)) _retained = null;
+            _lastSurface = codec == RdpgfxCodecIds.Avc444V2 ? surface : null;
+        }
+    }
+
     public const string DvcChannelName = "Microsoft::Windows::RDS::Graphics";
 
     private const ushort CmdWireToSurface1 = 0x0001;
@@ -180,6 +201,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
         private List<AdvertisedCapSet> _lastAdvertised = [];
         private bool _capsConfirmed;
+        private AvcRollover _rollover;
         private uint _confirmedVersion;
         private uint _confirmedFlags;
         private ulong _frameStartTickMs;
@@ -228,6 +250,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             Interlocked.CompareExchange(ref _owner._active, null, this);
             Volatile.Write(ref _deadline, 0);
             _capsConfirmed = false;
+            _rollover = default;
             Array.Clear(_allowedCodecs);
         }
 
@@ -266,6 +289,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
         private void AdvertiseCapabilities()
         {
             _capsConfirmed = false;
+            _rollover = default;
             Array.Clear(_allowedCodecs);
             byte[] pdu = _owner.BuildCapsAdvertisePdu(out _lastAdvertised);
             _send(pdu);
@@ -408,6 +432,9 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             if (mandatoryMask != 0 && (flags & (RdpgfxCapsFlags.SmallCache | RdpgfxCapsFlags.AvcThinClient)) != mandatoryMask)
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Server failed to confirm mandatory RDPGFX flags 0x{mandatoryMask:X8} on version 0x{version:X8}.");
 
+            // A peer can confirm before its restarted encoder has exited the old profile.
+            _rollover.Confirm(_capsConfirmed && _deadline != 0 && _confirmedVersion == version &&
+                _allowedCodecs[RdpgfxCodecIds.Avc444V2] && (flags & RdpgfxCapsFlags.AvcDisabled) != 0);
             Array.Fill(_allowedCodecs, true);
             _allowedCodecs[RdpgfxCodecIds.Avc420] = false;
             _allowedCodecs[RdpgfxCodecIds.Avc444] = false;
@@ -456,6 +483,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Invalid dimensions or monitorCount in RDPGFX_RESET_GRAPHICS_PDU.");
             }
 
+            _rollover = default;
             if (!_owner._pipeline.ResetGraphics((int)width, (int)height, (ulong)Environment.TickCount64))
                 throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, $"ResetGraphics({width}x{height}) exceeded desktop limits.");
         }
@@ -541,7 +569,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             if (bitmapDataLength > (uint)(body.Length - 17))
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "WireToSurface1 bitmapDataLength exceeds PDU.");
 
-            EnsureCodecAllowed(codecId);
+            EnsureCodecAllowed(surfaceId, codecId);
             ReadOnlySpan<byte> payload = body.Slice(17, (int)bitmapDataLength);
 
             switch (codecId)
@@ -595,8 +623,11 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
                     break;
 
                 case RdpgfxCodecIds.Alpha:
-                    break;
+                    return;
+                default:
+                    return;
             }
+            _rollover.Decoded(surfaceId, codecId);
         }
 
         private void HandleWireToSurface2(ReadOnlySpan<byte> body)
@@ -616,9 +647,10 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             if (bitmapDataLength > (uint)(body.Length - 13))
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "WireToSurface2 bitmapDataLength exceeds PDU.");
 
-            EnsureCodecAllowed(codecId);
+            EnsureCodecAllowed(surfaceId, codecId);
             ReadOnlySpan<byte> payload = body.Slice(13, (int)bitmapDataLength);
             _owner._pipeline.WireToSurfaceSoftwareCodec(surfaceId, codecId, (GfxSurfacePixelFormat)pf, new HvRdpRect(0, 0, 0, 0), payload);
+            _rollover.Decoded(surfaceId, codecId);
         }
 
         private void HandleSolidFill(ReadOnlySpan<byte> body)
@@ -779,9 +811,9 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
                 (int)targetW, (int)targetH, (ulong)Environment.TickCount64);
         }
 
-        private void EnsureCodecAllowed(ushort codecId)
+        private void EnsureCodecAllowed(ushort surfaceId, ushort codecId)
         {
-            if (codecId >= _allowedCodecs.Length || !_allowedCodecs[codecId])
+            if (codecId >= _allowedCodecs.Length || (!_allowedCodecs[codecId] && !_rollover.Allows(surfaceId, codecId)))
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"RDPGFX codecId 0x{codecId:X4} is not allowed under negotiated caps 0x{_confirmedVersion:X8} (flags=0x{_confirmedFlags:X8}).");
         }
 
