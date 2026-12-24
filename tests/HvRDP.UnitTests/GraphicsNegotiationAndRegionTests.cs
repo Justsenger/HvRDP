@@ -44,6 +44,47 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
     }
 
     [TestMethod]
+    [DataRow(7u, 0, true)]
+    [DataRow(8u, 0, false)]
+    [DataRow(7u, 1, false)]
+    [DataRow(7u, 2, false)]
+    [DataRow(7u, 3, false)]
+    public void ProgressiveUsesEarlierTilesOnlyFromThisFrameAndSurface(uint laterFrame, int reset, bool reuse)
+    {
+        // One surface, two updates in a frame. The second clip straddles the shared tile edge.
+        var first = ProgressiveDecoder.EncodeSimpleFrameForTest(
+            Enumerable.Repeat((byte)20, 64 * 64 * 4).ToArray(), [new(0, 0, 52, 64)]);
+        var second = ProgressiveDecoder.EncodeSimpleFrameForTest(
+            Enumerable.Repeat((byte)220, 64 * 64 * 4).ToArray(), [new(52, 8, 96, 48)]);
+        second[34 + 18 + 8 + 5 + 9] = 1;
+        var decoder = new ProgressiveDecoder();
+        var dst = Enumerable.Repeat((byte)88, 128 * 64 * 4).ToArray();
+        var dirty = new Region16();
+        Assert.IsTrue(decoder.TryDecompress(1, 7, first, dst, 512, false, 128, 64, 0, 0, dirty));
+        Assert.AreNotEqual((byte)88, dst[0]);
+        Assert.AreEqual((byte)88, dst[52 * 4]);
+        if (reset == 1)
+            decoder.DeleteSurfaceContext(1);
+        if (reset == 3)
+        {
+            byte[] malformed = [.. first, 0];
+            Assert.IsFalse(decoder.TryDecompress(1, 7, malformed, dst, 512, false, 128, 64, 0, 0, dirty));
+            Assert.AreEqual((byte)88, dst[52 * 4]);
+        }
+        ushort surface = reset == 2 ? (ushort)2 : (ushort)1;
+        Assert.IsTrue(decoder.TryDecompress(surface, laterFrame, second, dst, 512, false, 128, 64, 0, 0, dirty));
+        Assert.AreEqual(reuse ? dst[0] : (byte)88, dst[12 * 512 + 60 * 4]);
+        Assert.AreNotEqual((byte)88, dst[12 * 512 + 64 * 4]);
+        Assert.AreEqual((byte)88, dst[7 * 512 + 60 * 4]);
+        Assert.AreEqual((byte)88, dst[48 * 512 + 60 * 4]);
+        Assert.AreEqual((byte)88, dst[12 * 512 + 96 * 4]);
+        Assert.AreEqual(reuse ? 52 : 64, dirty.Extents.Left);
+        Assert.AreEqual(96, dirty.Extents.Right);
+        Assert.AreEqual(8, dirty.Extents.Top);
+        Assert.AreEqual(48, dirty.Extents.Bottom);
+    }
+
+    [TestMethod]
     public void OnlyTheStillPendingQualitySwitchCanExpire()
     {
         using var compositor = new FrameCompositor();

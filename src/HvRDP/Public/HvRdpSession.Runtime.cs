@@ -197,7 +197,7 @@ public sealed partial class HvRdpSession
         SignalDispatcher();
     }
 
-    partial void DisposeRuntimeResourcesCore()
+    private async partial ValueTask DisposeRuntimeResourcesCoreAsync()
     {
         GfxSurfacePipeline? gfx;
         lock (_gfxInitGate)
@@ -205,9 +205,25 @@ public sealed partial class HvRdpSession
             gfx = _gfxPipeline;
             _gfxPipeline = null;
         }
-        gfx?.Dispose();
-
-        _dispatcherSignal.Dispose();
+        try
+        {
+            if (gfx is { IsHardwareD3D11: true })
+            {
+                // D3D teardown can convert the calling thread into a GUI thread.
+                // Release its thread-local USER objects with a short-lived worker.
+                await Task.Factory.StartNew(gfx.Dispose, CancellationToken.None,
+                    TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
+                    TaskScheduler.Default).ConfigureAwait(false);
+            }
+            else
+            {
+                gfx?.Dispose();
+            }
+        }
+        finally
+        {
+            _dispatcherSignal.Dispose();
+        }
     }
 
     private void SignalDispatcher()

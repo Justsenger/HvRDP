@@ -174,16 +174,22 @@ public sealed partial class HvRdpSession : IAsyncDisposable
             }
         }
 
-        DisposeRuntimeResourcesCore();
-        _compositor.Dispose();
-        _inputQueue.Dispose();
-        _stopCts.Dispose();
+        try
+        {
+            await DisposeRuntimeResourcesCoreAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _compositor.Dispose();
+            _inputQueue.Dispose();
+            _stopCts.Dispose();
+        }
     }
 
     partial void InitializeEndpointsCore();
     partial void SignalSessionStopCore();
     partial void SyncGpuToCpuIfNeeded();
-    partial void DisposeRuntimeResourcesCore();
+    private partial ValueTask DisposeRuntimeResourcesCoreAsync();
 
     private partial IDisposable SubscribeGpuFramesCore(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader);
 

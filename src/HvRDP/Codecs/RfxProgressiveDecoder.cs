@@ -1364,6 +1364,8 @@ internal sealed class ProgressiveDecoder
         public int GridWidth;
         public int GridHeight;
         public readonly ProgressiveTile?[] Tiles;
+        public uint? FrameId;
+        public readonly HashSet<ProgressiveTile> FrameTiles = [];
 
         public ProgressiveSurfaceContext(ushort surfaceId, int width, int height)
         {
@@ -1414,6 +1416,8 @@ internal sealed class ProgressiveDecoder
     public void Reset()
     {
         _surfaces.Clear();
+        _regionTiles.Clear();
+        _regionRects.Clear();
         _contextFlags = 0;
         _state = 0;
     }
@@ -1461,7 +1465,12 @@ internal sealed class ProgressiveDecoder
         // Each region owns its clip list. A later pass can mutate the same tile, so
         // render each pass before decoding the next one. Stage multi-region updates
         // until the whole stream has been accepted.
-        _ = frameId;
+        // A frame may split its tiles and clips across several surface updates.
+        // Keep previously decoded tiles eligible only within this surface and frame.
+        if (surface.FrameId != frameId)
+            surface.FrameTiles.Clear();
+        // Only a fully accepted stream may supply tiles to another update.
+        surface.FrameId = null;
         byte[]? staged = null;
         Region16 damage = invalidRegion;
 
@@ -1530,8 +1539,13 @@ internal sealed class ProgressiveDecoder
 
                 case WbtRegion:
                 {
+                    _regionTiles.Clear();
+                    _regionRects.Clear();
                     if (!ParseAndProcessRegion(src, subStart, subLen, surface))
                         return false;
+                    if (_regionRects.Count == 0)
+                        break;
+                    surface.FrameTiles.UnionWith(_regionTiles);
                     if (staged is null && src.Length - pos > 6)
                     {
                         staged = dst.ToArray();
@@ -1563,6 +1577,7 @@ internal sealed class ProgressiveDecoder
                 invalidRegion.UnionRect(rect);
             }
         }
+        surface.FrameId = frameId;
         return true;
     }
 
@@ -1602,8 +1617,6 @@ internal sealed class ProgressiveDecoder
         _numQuant = numQuant;
         _numProgQuant = numProgQuant;
         _regionFlags = regionFlags;
-        _regionRects.Clear();
-        _regionTiles.Clear();
 
         int off = 12;
         for (int i = 0; i < numRects; i++)
@@ -2207,9 +2220,8 @@ internal sealed class ProgressiveDecoder
         }
 
         var updateRegion = new Region16();
-        foreach (ProgressiveTile tile in _regionTiles)
+        foreach (ProgressiveTile tile in surface.FrameTiles)
         {
-
             long dl = (long)destX + tile.X;
             long dt = (long)destY + tile.Y;
             if (dl > ushort.MaxValue - 64 || dt > ushort.MaxValue - 64)
