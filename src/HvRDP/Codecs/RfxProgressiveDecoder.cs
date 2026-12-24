@@ -1445,6 +1445,8 @@ internal sealed class ProgressiveDecoder
     }
 
     private readonly Dictionary<(ushort Surface, uint Context), ProgressiveSurfaceContext> _surfaces = [];
+    // A surface can remain visible with no live encoding contexts between frames.
+    private readonly Dictionary<ushort, (int Width, int Height, ProgressiveTile?[] Tiles)> _history = [];
     internal int ContextCount => _surfaces.Count;
     private readonly record struct Blit(ProgressiveTile Tile, HvRdpRect Rect, int SourceX, int SourceY);
     private readonly short[] _bufY = new short[4096];
@@ -1467,6 +1469,7 @@ internal sealed class ProgressiveDecoder
     public void Reset()
     {
         _surfaces.Clear();
+        _history.Clear();
         _regionTiles.Clear();
         _regionRects.Clear();
         _contextFlags = 0;
@@ -1482,6 +1485,7 @@ internal sealed class ProgressiveDecoder
 
     public void DeleteSurfaceContext(ushort surfaceId)
     {
+        _history.Remove(surfaceId);
         foreach (var key in _surfaces.Keys.Where(k => k.Surface == surfaceId).ToArray())
             _surfaces.Remove(key);
     }
@@ -1517,9 +1521,11 @@ internal sealed class ProgressiveDecoder
             if (surfaceWidth <= 0 || surfaceHeight <= 0 || surfaceWidth > HvRdpLimits.MaxSurfaceDimension ||
                 surfaceHeight > HvRdpLimits.MaxSurfaceDimension ||
                 (surface is null && _surfaces.Count >= HvRdpLimits.MaxGfxSurfaces * 4)) return false;
-            var sibling = _surfaces.Values.FirstOrDefault(c => c.SurfaceId == surfaceId &&
-                c.Width == surfaceWidth && c.Height == surfaceHeight);
-            surface = new ProgressiveSurfaceContext(surfaceId, surfaceWidth, surfaceHeight, sibling?.Latest);
+            bool known = _history.TryGetValue(surfaceId, out var history);
+            if (!known && _history.Count >= HvRdpLimits.MaxGfxSurfaces) return false;
+            var latest = known && history.Width == surfaceWidth && history.Height == surfaceHeight
+                ? history.Tiles : null;
+            surface = new ProgressiveSurfaceContext(surfaceId, surfaceWidth, surfaceHeight, latest);
         }
 
         // Keep pre-update coefficients immutable. Each region references its own tile version.
@@ -1546,6 +1552,9 @@ internal sealed class ProgressiveDecoder
                 surface.Latest[index] = surface.Tiles[index] = tile;
             surface.ContextFlags = _contextFlags;
             surface.FrameId = frameId;
+            if (_history.TryGetValue(surfaceId, out var prior) && prior.Tiles != surface.Latest)
+                DeleteSurfaceContext(surfaceId);
+            _history[surfaceId] = (surfaceWidth, surfaceHeight, surface.Latest);
             _surfaces[key] = surface;
             return true;
         }

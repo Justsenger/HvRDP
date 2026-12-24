@@ -145,10 +145,19 @@ public sealed class CodecInvariantTests
         Assert.IsFalse(Decode(3, 1, [.. Tile(71), 1]));
         Assert.IsTrue(Decode(3, 1, unchanged));
         CollectionAssert.AreEqual(second, pixels);
+        codec.DeleteEncodingContext(3, 1);
+        codec.DeleteEncodingContext(3, 2);
+        Assert.AreEqual(0, codec.ContextCount);
+        Assert.IsTrue(Decode(3, 7, unchanged));
+        CollectionAssert.AreEqual(second, pixels);
         Assert.IsTrue(Decode(4, 1, unchanged));
         Assert.AreEqual(128, (int)pixels[0]);
         codec.DeleteSurfaceContext(3);
         Assert.IsTrue(Decode(3, 3, unchanged));
+        Assert.AreEqual(128, (int)pixels[0]);
+        Assert.IsTrue(Decode(3, 3, Tile(77)));
+        codec.Reset();
+        Assert.IsTrue(Decode(3, 4, unchanged));
         Assert.AreEqual(128, (int)pixels[0]);
     }
 
