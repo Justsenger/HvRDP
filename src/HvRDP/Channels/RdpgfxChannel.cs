@@ -15,6 +15,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
     {
         private ushort? _lastSurface;
         private ushort? _retained;
+        private (ushort Id, ushort Width, ushort Height, byte Format)? _surface;
         private bool _inFrame;
         private bool _pendingClear;
 
@@ -40,8 +41,31 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
         internal readonly bool Allows(ushort surface, ushort codec) =>
             codec == RdpgfxCodecIds.Avc444V2 && surface == _retained;
 
-        internal void Decoded(ushort surface, ushort codec)
+        internal void Created(ushort surface, ushort width, ushort height, byte format)
         {
+            // 同一编号、尺寸和格式的重建可紧跟热切确认。不同表面不得继承许可。
+            var next = (surface, width, height, format);
+            if (_surface != next)
+            {
+                this = default;
+                _surface = next;
+            }
+        }
+
+        internal void Deleted(ushort surface)
+        {
+            if (surface == _surface?.Id || surface == _lastSurface || surface == _retained)
+                this = default;
+        }
+
+        internal void Decoded(ushort surface, ushort codec, HvRdpRect rect = default)
+        {
+            // 确认前连续多帧可只更新局部。小块没有替换整幅视频，也不能独立授权 V2。
+            if (codec == RdpgfxCodecIds.ClearCodec && _surface is { } shape && surface == shape.Id &&
+                (surface == _lastSurface || surface == _retained) && !rect.IsEmpty &&
+                rect.IsWithin(shape.Width, shape.Height) && (rect.Width < shape.Width || rect.Height < shape.Height))
+                return;
+
             // 画质切换后同一帧可先更新 ClearCodec 小块，再更新原表面的 AVC444v2。
             // 仅将已有许可的清除推迟到帧尾。其他编码与表面仍立即结束过渡。
             _pendingClear = _inFrame && surface == _retained && codec == RdpgfxCodecIds.ClearCodec;
@@ -364,7 +388,9 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
                 case CmdDeleteSurface:
                     if (body.Length < 2)
                         throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Truncated RDPGFX_DELETE_SURFACE_PDU.");
-                    _owner._pipeline.DeleteSurface(BinaryPrimitives.ReadUInt16LittleEndian(body[0..2]));
+                    ushort deleted = BinaryPrimitives.ReadUInt16LittleEndian(body[0..2]);
+                    _owner._pipeline.DeleteSurface(deleted);
+                    _rollover.Deleted(deleted);
                     break;
 
                 case CmdStartFrame:
@@ -549,6 +575,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
             if (!_owner._pipeline.CreateSurface(surfaceId, width, height, (GfxSurfacePixelFormat)pf))
                 throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, $"CreateSurface(id={surfaceId}, {width}x{height}) exceeded surface/VRAM quota.");
+            _rollover.Created(surfaceId, width, height, pf);
         }
 
         private void HandleEndFrame(ReadOnlySpan<byte> body)
@@ -672,7 +699,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
                 default:
                     return;
             }
-            _rollover.Decoded(surfaceId, codecId);
+            _rollover.Decoded(surfaceId, codecId, destRect);
         }
 
         private void HandleWireToSurface2(ReadOnlySpan<byte> body)
