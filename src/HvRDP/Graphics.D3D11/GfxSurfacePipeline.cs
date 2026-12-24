@@ -317,6 +317,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
     private void* _psAvc444ToBgra;
     private void* _rsNone;
     private void* _paramsCb;
+    private void* _chromaV1Cb;
 
     private void* _stagingTex;
     private int _stagingW;
@@ -1312,9 +1313,9 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                         if (!CheckedRect.TryClamp(auxRects[i].Left, auxRects[i].Top, auxRects[i].Right, auxRects[i].Bottom, aw, ah, out HvRdpRect cr))
                             continue;
 
-                        DrawShaderRect(_psAvc444ChromaV1, 2, rtvs2, 2, srvs2, cr, (uint)s.Width, (uint)s.Height, alignedW, 0);
-                        if (((cr.Bottom - cr.Top) & 15) != 0)
-                            DrawShaderRect(_psAvc444ChromaV1, 1, &rtvU, 2, srvs2, cr, (uint)s.Width, (uint)s.Height, alignedW, 1);
+                        DrawChromaV1Rect(2, rtvs2, srvs2, cr, (uint)s.Width, (uint)s.Height, alignedW, 0);
+                        if (cr.Bottom > (s.Height & ~15))
+                            DrawChromaV1Rect(1, &rtvU, srvs2, cr, (uint)s.Width, (uint)s.Height, alignedW, 1);
                     }
                 }
             }
@@ -2150,6 +2151,25 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         DrawShaderEnd();
     }
 
+    private void DrawChromaV1Rect(uint numRtv, void** rtvs, void** srvs, HvRdpRect rect, uint surfW, uint surfH, uint alignedWidth, uint pass)
+    {
+        if (rect.IsEmpty)
+            return;
+        DrawShaderBegin(_psAvc444ChromaV1, numRtv, rtvs, 2, srvs, surfW, surfH);
+        // 顶点着色器只绘制本次更新区域。像素着色器以整张表面为原点读取
+        // 16 行一组的色度数据，局部矩形不能改变组内的行号。
+        GfxParamsCB sampling = new()
+        {
+            DstRight = surfW, DstBottom = surfH,
+            SurfW = surfW, SurfH = surfH, ExtraZ = alignedWidth, ExtraW = pass
+        };
+        void* buffer = _chromaV1Cb;
+        Context_UpdateSubresource(_ctx, buffer, 0, null, &sampling, 0, 0);
+        Context_PSSetConstantBuffers(_ctx, 0, 1, &buffer);
+        DrawShaderQuad(rect, surfW, surfH, alignedWidth, pass);
+        DrawShaderEnd();
+    }
+
     private bool TryInitD3D11()
     {
         if (!EnsureLoaded())
@@ -2218,6 +2238,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
             BindFlags = D3D11_BIND_CONSTANT_BUFFER,
         };
         hr |= Device_CreateBuffer(_dev, in cbd, out _paramsCb);
+        hr |= Device_CreateBuffer(_dev, in cbd, out _chromaV1Cb);
 
         if (Failed(hr))
             return false;
@@ -2328,6 +2349,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         SafeRelease(ref _stagingTex);
         SafeRelease(ref _probeTex);
         SafeRelease(ref _paramsCb);
+        SafeRelease(ref _chromaV1Cb);
         SafeRelease(ref _rsNone);
         SafeRelease(ref _psAvc444ToBgra);
         SafeRelease(ref _psAvc444ChromaV2);
