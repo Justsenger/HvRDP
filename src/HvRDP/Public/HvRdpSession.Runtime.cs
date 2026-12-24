@@ -48,8 +48,9 @@ public sealed partial class HvRdpSession
     private RdpsndChannel? _rdpsndChannel;
     private AudinChannel? _audinChannel;
     private GfxSurfacePipeline? _gfxPipeline;
+    internal GfxSurfacePipeline? CurrentGraphics => Volatile.Read(ref _gfxPipeline);
     private GraphicsReceiveThread? _graphicsReceiver;
-    private RdpgfxChannel? _graphicsChannel;
+    private volatile RdpgfxChannel? _graphicsChannel;
     private VmConnectTransport? _activeTransport;
     private readonly object _stopEventGate = new();
     private nint _nativeStopEvent;
@@ -70,6 +71,22 @@ public sealed partial class HvRdpSession
     private ushort _activeMessageChannelId;
     private IRdpSecurityLayer? _activeSecurityLayer;
 
+    // Display control is also used by peers that never open a graphics channel.
+    // Let a GPU subscriber or the first graphics channel request create the device.
+    private sealed class GraphicsListener(HvRdpSession session) : IDynamicChannelListener
+    {
+        public string ChannelName => RdpgfxChannel.DvcChannelName;
+
+        public IDynamicChannelInstance? AcceptChannel(uint dynamicChannelId, Action<ReadOnlySpan<byte>> sendCallback)
+        {
+            var gfx = session.EnsureGfxPipeline();
+            if (gfx is null) return null;
+            var channel = session._graphicsChannel ??= new RdpgfxChannel(
+                gfx, session.QualityMode, session.OnGfxCapsUpdatedInternal);
+            return channel.AcceptChannel(dynamicChannelId, sendCallback);
+        }
+    }
+
     partial void InitializeEndpointsCore()
     {
         _staticMux = new StaticChannelMux(EnqueueRawStaticChannelWrite, _options.PacketTap,
@@ -80,8 +97,9 @@ public sealed partial class HvRdpSession
         if (!_options.EnhancedMode)
             return;
 
+        _drdynvc.RegisterListener(new GraphicsListener(this));
         _dispChannel = new DispChannel(SignalDispatcher, OnResizeRejectedInternal,
-            () => (NegotiatedGfxVersion, Volatile.Read(ref _gfxPipeline)?.ActiveHevc == true, _fallback2kLatched));
+            () => (NegotiatedGfxVersion, CurrentGraphics?.ActiveHevc == true, _fallback2kLatched));
         _drdynvc.RegisterListener(_dispChannel);
 
         if (_options.RedirectClipboard)
@@ -201,7 +219,8 @@ public sealed partial class HvRdpSession
     // The handshake hands the single reader over to the active loop. Cleanup
     // awaits both before it takes ownership of the worker.
     private GraphicsReceiveThread? GraphicsReceiver(ushort channelId)
-        => channelId != 0 && channelId == _drdynvc?.StaticChannelId && _gfxPipeline is { IsHardwareD3D11: true }
+        => _options.EnhancedMode && channelId != 0 && channelId == _drdynvc?.StaticChannelId &&
+            (CurrentGraphics?.IsHardwareD3D11 ?? !_options.ForceSoftwareRendering)
             ? _graphicsReceiver ??= new GraphicsReceiveThread()
             : null;
 
@@ -460,15 +479,6 @@ public sealed partial class HvRdpSession
                     SignalDispatcher,
                     ReportBackgroundFatalError);
                 drdynvc.RegisterListener(fbrChannel);
-            }
-            else
-            {
-                GfxSurfacePipeline? gfx = EnsureGfxPipeline();
-                if (gfx is not null)
-                {
-                    var rdpgfx = _graphicsChannel = new RdpgfxChannel(gfx, QualityMode, OnGfxCapsUpdatedInternal);
-                    drdynvc.RegisterListener(rdpgfx);
-                }
             }
 
             // Phase 1: Bounded Connect + CredSSP + X.224 + MCS + Activation Handshake
@@ -1272,14 +1282,6 @@ public sealed partial class HvRdpSession
         _activeSecurityLayer = securityLayer;
 
         var staticMux = _staticMux ?? new StaticChannelMux(EnqueueRawStaticChannelWrite, _options.PacketTap);
-        var drdynvc = _drdynvc ?? new DrdynvcMux(staticMux, _options.PacketTap);
-        if (_options.EnhancedMode)
-        {
-            GfxSurfacePipeline? gfx = EnsureGfxPipeline();
-            if (gfx is not null)
-                drdynvc.RegisterListener(_graphicsChannel = new RdpgfxChannel(gfx, QualityMode, OnGfxCapsUpdatedInternal));
-        }
-
         staticMux.BindServerChannelIds(staticChannelIds.Span);
 
         using var runtimeCts = CancellationTokenSource.CreateLinkedTokenSource(_stopCts.Token);

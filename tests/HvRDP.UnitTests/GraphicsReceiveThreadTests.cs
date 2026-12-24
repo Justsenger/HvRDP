@@ -6,6 +6,29 @@ namespace HvRDP.UnitTests;
 
 public sealed partial class ReviewFixesAndAutoDetectTests
 {
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task DisplayOnlyTrafficDoesNotAllocateGraphicsResources(bool requestGraphics)
+    {
+        await using var session = new HvRdpSession(new()
+        {
+            VmId = Guid.NewGuid(), EnhancedMode = true, Width = 1280, Height = 800
+        });
+        using var input = new AsyncPipeStream();
+        using var output = new MemoryStream();
+        var run = session.RunSteadyStateForTestingAsync(input, output, 1007, 1003, 1008, 0x000103EAu, new ushort[] { 1004 });
+        input.Enqueue(BuildDrdynvcCreateRequestTpkt(1007, 1004, 1, "Microsoft::Windows::RDS::DisplayControl"));
+        if (requestGraphics)
+            input.Enqueue(BuildDrdynvcCreateRequestTpkt(1007, 1004, 2, RdpgfxChannel.DvcChannelName));
+        input.Enqueue(BuildMcsDisconnectProviderUltimatumTpkt(reason: 1));
+        input.Complete();
+
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(HvRdpErrorCode.None, result.ErrorCode);
+        Assert.AreEqual(requestGraphics, session.CurrentGraphics is not null);
+    }
+
     private sealed class GraphicsThreadTap : IHvRdpPacketTap
     {
         internal readonly List<(Thread Thread, bool Pool, string? Name)> Receivers = new();
