@@ -1400,10 +1400,14 @@ internal sealed class ProgressiveDecoder
         public int GridWidth;
         public int GridHeight;
         public readonly ProgressiveTile?[] Tiles;
+        // A delta may start a new encoding context. Its coefficients refer to
+        // the last committed version at this surface position, while refinements
+        // still need the originating context's quantization and sign history.
+        public readonly ProgressiveTile?[] Latest;
         public uint? FrameId;
         public readonly HashSet<ProgressiveTile> FrameTiles = [];
 
-        public ProgressiveSurfaceContext(ushort surfaceId, int width, int height)
+        public ProgressiveSurfaceContext(ushort surfaceId, int width, int height, ProgressiveTile?[]? latest)
         {
             SurfaceId = surfaceId;
             Width = width;
@@ -1413,19 +1417,18 @@ internal sealed class ProgressiveDecoder
             GridHeight = (height + 63) / 64 + 1;
             int gridSize = GridWidth * GridHeight;
             Tiles = new ProgressiveTile?[gridSize];
+            Latest = latest ?? new ProgressiveTile?[gridSize];
         }
 
         public byte ContextFlags;
         public readonly Dictionary<int, ProgressiveTile> Pending = [];
-        public ProgressiveTile GetOrCreateTile(int zIdx)
+        public ProgressiveTile GetOrCreateTile(int zIdx, bool delta = false)
         {
-            var previous = Pending.GetValueOrDefault(zIdx) ?? Tiles[zIdx];
+            var local = Pending.GetValueOrDefault(zIdx) ?? Tiles[zIdx];
+            var previous = delta ? Pending.GetValueOrDefault(zIdx) ?? Latest[zIdx] : local;
             var tile = new ProgressiveTile();
-            if (previous != null)
-            {
-                tile.Inherit(previous);
-                FrameTiles.Remove(previous);
-            }
+            if (previous != null) tile.Inherit(previous);
+            if (local != null) FrameTiles.Remove(local);
             Pending[zIdx] = tile;
             return tile;
         }
@@ -1514,7 +1517,9 @@ internal sealed class ProgressiveDecoder
             if (surfaceWidth <= 0 || surfaceHeight <= 0 || surfaceWidth > HvRdpLimits.MaxSurfaceDimension ||
                 surfaceHeight > HvRdpLimits.MaxSurfaceDimension ||
                 (surface is null && _surfaces.Count >= HvRdpLimits.MaxGfxSurfaces * 4)) return false;
-            surface = new ProgressiveSurfaceContext(surfaceId, surfaceWidth, surfaceHeight);
+            var sibling = _surfaces.Values.FirstOrDefault(c => c.SurfaceId == surfaceId &&
+                c.Width == surfaceWidth && c.Height == surfaceHeight);
+            surface = new ProgressiveSurfaceContext(surfaceId, surfaceWidth, surfaceHeight, sibling?.Latest);
         }
 
         // Keep pre-update coefficients immutable. Each region references its own tile version.
@@ -1537,7 +1542,8 @@ internal sealed class ProgressiveDecoder
                 }
                 invalidRegion.UnionRect(r);
             }
-            foreach (var (index, tile) in surface.Pending) surface.Tiles[index] = tile;
+            foreach (var (index, tile) in surface.Pending)
+                surface.Latest[index] = surface.Tiles[index] = tile;
             surface.ContextFlags = _contextFlags;
             surface.FrameId = frameId;
             _surfaces[key] = surface;
@@ -1760,7 +1766,7 @@ internal sealed class ProgressiveDecoder
                         return false;
 
                     int zIdx = yIdx * surface.GridWidth + xIdx;
-                    ProgressiveTile tile = surface.GetOrCreateTile(zIdx);
+                    ProgressiveTile tile = surface.GetOrCreateTile(zIdx, (flags & RfxTileDifference) != 0);
                     tile.BlockType = tBlockType;
                     tile.QuantIdxY = qY;
                     tile.QuantIdxCb = qCb;

@@ -120,6 +120,39 @@ public sealed class CodecInvariantTests
     }
 
     [TestMethod]
+    public void ProgressiveDeltaUsesLastCommittedSurfaceTileAcrossContexts()
+    {
+        var codec = new ProgressiveDecoder();
+        var region = new Region16();
+        var pixels = new byte[64 * 64 * 4];
+        static byte[] Tile(byte gray) => ProgressiveDecoder.EncodeSimpleFrameForTest(
+            Enumerable.Repeat(gray, 64 * 64 * 4).ToArray(), [new(0, 0, 64, 64)]);
+        bool Decode(ushort surface, uint context, byte[] packet) =>
+            codec.TryDecompress(surface, context, packet, pixels, 256, false, 64, 64, 0, 0, region, context);
+
+        var unchanged = Tile(128);
+        // The test encoder emits one region, one rectangle and one quant entry.
+        const int tileStart = 12 + 10 + 12 + 18 + 8 + 5;
+        Assert.AreEqual(0xCCC5, (int)BinaryPrimitives.ReadUInt16LittleEndian(unchanged.AsSpan(tileStart)));
+        unchanged[tileStart + 13] = 1;
+        Assert.IsTrue(Decode(3, 1, Tile(49)));
+        var first = pixels.ToArray();
+        Assert.IsTrue(Decode(3, 2, unchanged));
+        CollectionAssert.AreEqual(first, pixels);
+        Assert.AreEqual(2, codec.ContextCount);
+        Assert.IsTrue(Decode(3, 2, Tile(202)));
+        var second = pixels.ToArray();
+        Assert.IsFalse(Decode(3, 1, [.. Tile(71), 1]));
+        Assert.IsTrue(Decode(3, 1, unchanged));
+        CollectionAssert.AreEqual(second, pixels);
+        Assert.IsTrue(Decode(4, 1, unchanged));
+        Assert.AreEqual(128, (int)pixels[0]);
+        codec.DeleteSurfaceContext(3);
+        Assert.IsTrue(Decode(3, 3, unchanged));
+        Assert.AreEqual(128, (int)pixels[0]);
+    }
+
+    [TestMethod]
     public void IndependentProgressiveContextsRollbackAndClip()
     {
         var codec = new ProgressiveDecoder();
