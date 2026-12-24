@@ -130,7 +130,10 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
         uint caps10Base = enableAvc ? 0u : RdpgfxCapsFlags.AvcDisabled;
         advertised.Add(new(RdpgfxCapVersions.V100, 4u, caps10Base));
-        advertised.Add(new(RdpgfxCapVersions.V101, 16u, 0u));
+        // 10.1 的固定 16 字节全零通告在实测中仍协商到 AVC444。
+        // 画质优先只保留能表达禁用视频编码的档位，其他模式保持通告不变。
+        if (_qualityMode != HvRdpQualityMode.Quality)
+            advertised.Add(new(RdpgfxCapVersions.V101, 16u, 0u));
         advertised.Add(new(RdpgfxCapVersions.V102, 4u, caps10Base));
 
         uint caps103Plus = caps10Base;

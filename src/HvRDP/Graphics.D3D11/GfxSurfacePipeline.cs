@@ -1197,6 +1197,26 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         }
     }
 
+    // 实测 AVC444 v1 的两路更新可共用一条 H.264 参考帧序列。首个辅助包
+    // 只有非 IDR 切片时，空解码器既没有参数集也没有历史参考帧。
+    internal static bool ContinuesPrimarySequence(ReadOnlySpan<byte> payload)
+    {
+        while (payload.Length >= 5)
+        {
+            int offset = payload.IndexOf("\0\0\x01"u8);
+            if (offset < 0 || offset > payload.Length - 5)
+                return false;
+            byte header = payload[offset + 3];
+            if ((header & 0x80) != 0)
+                return false;
+            int kind = header & 31;
+            if (kind is not (6 or 9))
+                return kind == 1;
+            payload = payload[(offset + 4)..];
+        }
+        return false;
+    }
+
     public void WireToSurfaceAvc444(
         ushort surfaceId,
         bool isV2,
@@ -1235,8 +1255,12 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
             ReadOnlySpan<byte> auxStream = lc == 0 ? stream1 : stream0;
             if (lc is 0 or 2 && !auxStream.IsEmpty)
             {
-                s.AuxDecoder ??= new DxgiVideoMftDecoder();
-                decAux = s.AuxDecoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.AuxNv12, (uint)s.Width, (uint)s.Height, auxStream);
+                // 只共享解码历史。两份 NV12 输出保持独立，避免同一更新内互相覆盖。
+                var decoder = !isV2 && s.MainDecoder is not null && s.AuxDecoder is null
+                    && ContinuesPrimarySequence(auxStream)
+                    ? s.MainDecoder
+                    : (s.AuxDecoder ??= new DxgiVideoMftDecoder());
+                decAux = decoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.AuxNv12, (uint)s.Width, (uint)s.Height, auxStream);
                 if (decAux < 0)
                     return;
             }

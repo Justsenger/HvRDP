@@ -389,6 +389,58 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
     }
 
     [TestMethod]
+    public void QualityExcludesTheFixedAvcOfferAndRetainsAdjacentProfiles()
+    {
+        using var compositor = new FrameCompositor();
+        using var pipeline = new GfxSurfacePipeline(compositor, () => { }, _ => { }, forceSoftwareRendering: true);
+        foreach (var mode in new[] { HvRdpQualityMode.Balanced, HvRdpQualityMode.Quality, HvRdpQualityMode.FrameRate })
+        {
+            var channel = new RdpgfxChannel(pipeline, mode, _ => { });
+            byte[] wire = channel.BuildCapsAdvertisePdu(out var caps);
+            Assert.AreEqual((uint)wire.Length, BinaryPrimitives.ReadUInt32LittleEndian(wire.AsSpan(4)));
+            Assert.AreEqual((ushort)caps.Count, BinaryPrimitives.ReadUInt16LittleEndian(wire.AsSpan(8)));
+            int pos = 10;
+            foreach (var cap in caps)
+            {
+                Assert.AreEqual(cap.Version, BinaryPrimitives.ReadUInt32LittleEndian(wire.AsSpan(pos)));
+                Assert.AreEqual(cap.DataLength, BinaryPrimitives.ReadUInt32LittleEndian(wire.AsSpan(pos+4)));
+                Assert.AreEqual(cap.Flags, BinaryPrimitives.ReadUInt32LittleEndian(wire.AsSpan(pos+8)));
+                if (cap.Version == RdpgfxCapVersions.V101)
+                {
+                    Assert.AreEqual(16u, cap.DataLength);
+                    CollectionAssert.AreEqual(new byte[16], wire.AsSpan(pos+8,16).ToArray());
+                }
+                pos += checked(8+(int)cap.DataLength);
+            }
+            Assert.AreEqual(wire.Length, pos);
+            Assert.AreEqual(mode == HvRdpQualityMode.Quality ? 0 : 1,
+                caps.Count(c => c.Version == RdpgfxCapVersions.V101));
+            if (mode == HvRdpQualityMode.Quality)
+            {
+                Assert.AreEqual(RdpgfxCapsFlags.AvcDisabled, caps.Single(c => c.Version == RdpgfxCapVersions.V100).Flags);
+                Assert.AreEqual(RdpgfxCapsFlags.AvcDisabled, caps.Single(c => c.Version == RdpgfxCapVersions.V102).Flags);
+                foreach (var cap in caps.Where(c => c.Version >= RdpgfxCapVersions.V100))
+                    Assert.AreEqual(RdpgfxCapsFlags.AvcDisabled, cap.Flags);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void Avc444V1WithoutIndependentHeadersContinuesThePrimaryReferenceSequence()
+    {
+        ReadOnlySpan<byte> predicted = [0,0,0,1,0x41,0xe0,0,0,1,0x41,0x80];
+        Assert.IsTrue(GfxSurfacePipeline.ContinuesPrimarySequence(predicted));
+        Assert.IsTrue(GfxSurfacePipeline.ContinuesPrimarySequence([0,0,1,9,0x10,0,0,1,0x06,0,0,1,0x41,0x90]));
+        Assert.IsFalse(GfxSurfacePipeline.ContinuesPrimarySequence(H264Idr1));
+        Assert.IsFalse(GfxSurfacePipeline.ContinuesPrimarySequence([0,0,1,0x67,0x42,0,0,1,0x41,0xa0]));
+        Assert.IsFalse(GfxSurfacePipeline.ContinuesPrimarySequence([0,0,1,0x68,0xaa,0,0,1,0x41,0xb0]));
+        Assert.IsFalse(GfxSurfacePipeline.ContinuesPrimarySequence([0,0,1,0x65,0x90]));
+        Assert.IsFalse(GfxSurfacePipeline.ContinuesPrimarySequence([0,0,1,0x41]));
+        Assert.IsFalse(GfxSurfacePipeline.ContinuesPrimarySequence([0,0,3,1,0x41,0x80]));
+        Assert.IsFalse(GfxSurfacePipeline.ContinuesPrimarySequence([]));
+    }
+
+    [TestMethod]
     public void RdpgfxChannel_CapNegotiation_ZgfxEnvelope_BatchPduDispatch_AndSoftwareFallback()
     {
         using var compositor = new FrameCompositor();
@@ -408,7 +460,7 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
         byte[] adv = outbound[0];
         Assert.AreEqual((ushort)0x0012, BinaryPrimitives.ReadUInt16LittleEndian(adv.AsSpan(0, 2)));
         ushort capCount = BinaryPrimitives.ReadUInt16LittleEndian(adv.AsSpan(8, 2));
-        Assert.AreEqual((ushort)15, capCount);
+        Assert.AreEqual((ushort)14, capCount);
 
         // Verify 8.1 forces SMALL_CACHE (0x02) and 11.5 sets AVC_DISABLED | SCALEDMAP_DISABLE in Quality mode
         bool saw81 = false;
