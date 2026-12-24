@@ -41,9 +41,14 @@ internal sealed class RdpdrAudioGateChannel(StaticChannelMux mux) : IStaticChann
 
         switch (ReadUInt16LittleEndian(pdu[2..]))
         {
-            case ServerAnnounce when _stage == Stage.Announce && pdu.Length == 12 &&
+            case ServerAnnounce when pdu.Length == 12 &&
                                      ReadUInt16LittleEndian(pdu[4..]) == 1:
-                _clientId = ReadUInt32LittleEndian(pdu[8..]);
+                // After logon the desktop can reannounce a different ID on
+                // this same channel. Only replace a completed exchange.
+                uint id = ReadUInt32LittleEndian(pdu[8..]);
+                if (_stage != Stage.Announce && (_stage != Stage.Complete || id == _clientId))
+                    return;
+                _clientId = id;
                 _stage = Stage.Capabilities;
                 byte[] confirm = Packet(ClientIdConfirm, 12);
                 WriteUInt16LittleEndian(confirm.AsSpan(4), 1);

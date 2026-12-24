@@ -59,6 +59,48 @@ public sealed class RdpdrAudioGateTests
     }
 
     [TestMethod]
+    public void ReannounceAfterLogonNegotiatesNewClientIdWithoutDevices()
+    {
+        var sent = new List<byte[]>();
+        var mux = new StaticChannelMux((id, chunk) =>
+        {
+            Assert.AreEqual((ushort)1004, id);
+            sent.Add(chunk[8..]);
+        });
+        var gate = new RdpdrAudioGateChannel(mux);
+        mux.Register(gate);
+        mux.BindServerChannelIds([1004]);
+        byte[] initial = Convert.FromHexString("72446E4901000C0002000000");
+        byte[] resumed = Convert.FromHexString("72446E4901000C0001000000");
+        byte[] oldConfirm = Convert.FromHexString("7244434301000C0002000000");
+        byte[] newConfirm = Convert.FromHexString("7244434301000C0001000000");
+        gate.OnDataReceived(initial);
+        gate.OnDataReceived(resumed); // An incomplete exchange cannot be replaced.
+        gate.OnDataReceived(ServerCaps());
+        gate.OnDataReceived(oldConfirm);
+        gate.OnDataReceived(oldConfirm);
+        gate.OnDataReceived(initial);
+        gate.OnDataReceived(resumed.AsSpan(0, 11));
+        gate.OnDataReceived(Convert.FromHexString("72446E4902000C0001000000"));
+        Assert.AreEqual(4, sent.Count);
+
+        gate.OnDataReceived(resumed);
+        gate.OnDataReceived(resumed);
+        Assert.AreEqual(6, sent.Count);
+        CollectionAssert.AreEqual(newConfirm, sent[4]);
+        CollectionAssert.AreEqual(sent[1], sent[5]);
+        gate.OnDataReceived(ServerCaps());
+        CollectionAssert.AreEqual(sent[2], sent[6]);
+        gate.OnDataReceived(oldConfirm);
+        Assert.AreEqual(7, sent.Count);
+        gate.OnDataReceived(newConfirm);
+        gate.OnDataReceived(newConfirm);
+        gate.OnDataReceived(resumed);
+        Assert.AreEqual(8, sent.Count);
+        CollectionAssert.AreEqual(Convert.FromHexString("7244414400000000"), sent[7]);
+    }
+
+    [TestMethod]
     public void NoDeviceIoOrResponsesToTruncationDuplicatesAndStaleIds()
     {
         var sent = new List<byte[]>();
