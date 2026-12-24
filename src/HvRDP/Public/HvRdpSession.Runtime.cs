@@ -58,7 +58,9 @@ public sealed partial class HvRdpSession
     private HvRdpSessionOptions _connectionOptions;
     private int _qualityTimeoutQueued;
     private int _loginCompletedPending;
-    private int _fatalExceptionCaptured;
+    private int _classicWidth, _classicHeight;
+    private int _firstVideoError;
+    public int? FirstVideoDecodeHResult => Volatile.Read(ref _firstVideoError) is < 0 and var hr ? hr : null;
     private HvRdpProtocolException? _backgroundFatalException;
     private uint _lastServerErrorInfo;
     private uint _activeShareId;
@@ -223,11 +225,10 @@ public sealed partial class HvRdpSession
         }
     }
 
-    private void ReportBackgroundFatalError(HvRdpProtocolException ex)
+    internal void ReportBackgroundFatalError(HvRdpProtocolException ex)
     {
-        if (Interlocked.CompareExchange(ref _fatalExceptionCaptured, 1, 0) == 0)
+        if (Interlocked.CompareExchange(ref _backgroundFatalException, ex, null) is null)
         {
-            _backgroundFatalException = ex;
             SignalSessionStopCore();
             try { _stopCts.Cancel(); } catch { }
         }
@@ -255,7 +256,22 @@ public sealed partial class HvRdpSession
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                bool graphicsDisconnect = await RunConnectionAsync(cancellationToken, testStreams).ConfigureAwait(false);
+                bool graphicsDisconnect;
+                try
+                {
+                    graphicsDisconnect = await RunConnectionAsync(cancellationToken, testStreams).ConfigureAwait(false);
+                }
+                catch (HvRdpProtocolException ex) when (ex.InnerException is DxgiVideoMftDecoder.VideoDecodeFailure failure)
+                {
+                    if (failure.Status is int hr) Interlocked.CompareExchange(ref _firstVideoError, hr, 0);
+                    if (cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0 ||
+                        _gfxPipeline?.DisableFailedVideoDecoders() != true)
+                        throw;
+                    // The failed connection has stopped. Drop its surfaces and negotiate once without video.
+                    Interlocked.Exchange(ref _rehandshake, 0);
+                    TryPrepareFallback(qualityChange: true);
+                    continue;
+                }
                 if (Interlocked.Exchange(ref _rehandshake, 0) != 0 && !cancellationToken.IsCancellationRequested)
                 {
                     TryPrepareFallback(qualityChange: true);
@@ -312,7 +328,19 @@ public sealed partial class HvRdpSession
             try { DrainChannelEventsOutsideLocks(); } catch { }
         }
 
-        RaiseEventSafely(Disconnected, disconnectInfo);
+        RaiseEventSafely(Disconnected, ClassifyDisconnect(disconnectInfo));
+    }
+
+    private HvRdpDisconnectInfo ClassifyDisconnect(HvRdpDisconnectInfo result)
+        => Volatile.Read(ref _backgroundFatalException) is { } error
+            ? new(error.ErrorCode, Volatile.Read(ref _lastServerErrorInfo), error.Message, CancelledByCaller: false)
+            : result;
+
+    internal void ApplyActivation(DemandActiveInfo demand)
+    {
+        _classicWidth = demand.DesktopWidth > 0 ? demand.DesktopWidth : _connectionOptions.Width;
+        _classicHeight = demand.DesktopHeight > 0 ? demand.DesktopHeight : _connectionOptions.Height;
+        ApplyInputCapabilities(demand.ServerSupportsFastPathInput ? demand.ServerInputFlags : (ushort)0);
     }
 
     private HvRdpSessionOptions FitConnection(int width, int height, uint scale)
@@ -358,13 +386,10 @@ public sealed partial class HvRdpSession
         Volatile.Write(ref _negotiatedGfxVersion, 0);
         Volatile.Write(ref _observedGfxCodecMask, 0);
         Volatile.Write(ref _requiresLocalDesktopScale, 0);
-        Volatile.Write(ref _supportsUnicodeInput, 0);
-        Volatile.Write(ref _supportsRelativePointer, 0);
+        ApplyInputCapabilities(0);
         SetAutoDetectMetricsInternal(0, 0, 0);
         _loginCompletedPending = 0;
         _lastServerErrorInfo = 0;
-        _fatalExceptionCaptured = 0;
-        _backgroundFatalException = null;
         _activeShareId = 0;
         _activeUserChannelId = _activeIoChannelId = _activeMessageChannelId = 0;
         _activeSecurityLayer = null;
@@ -559,11 +584,11 @@ public sealed partial class HvRdpSession
                 }
             }
 
-            Volatile.Write(ref _inputFlags, demandInfo.ServerInputFlags);
+            ApplyActivation(demandInfo);
             OnConnectedInternal(new HvRdpConnectedInfo(
                 EnhancedMode: _options.EnhancedMode,
-                SupportsUnicodeInput: _options.EnhancedMode && demandInfo.ServerSupportsUnicodeInput,
-                SupportsRelativePointer: _options.EnhancedMode && demandInfo.ServerSupportsRelativePointer,
+                SupportsUnicodeInput: FastInputAvailable && _options.EnhancedMode && demandInfo.ServerSupportsUnicodeInput,
+                SupportsRelativePointer: FastInputAvailable && _options.EnhancedMode && demandInfo.ServerSupportsRelativePointer,
                 SelectedProtocol: selectedProtocol));
 
             return await RunActiveConnectionAsync(transport, recvState, staticMux, autoDetect,
@@ -618,22 +643,26 @@ public sealed partial class HvRdpSession
 
         var dispatcherTask = RunDispatcherLoopAsync(runtimeCts.Token);
 
-        Task completed = await Task.WhenAny(inboundTask, outboundTask).ConfigureAwait(false);
+        Task completed = await Task.WhenAny(inboundTask, outboundTask, dispatcherTask).ConfigureAwait(false);
         runtimeCts.Cancel();
         SignalSessionStopCore();
 
-        await Task.WhenAll(
-            SuppressCancellationAsync(inboundTask),
-            SuppressCancellationAsync(outboundTask),
-            SuppressCancellationAsync(dispatcherTask)).ConfigureAwait(false);
+        try
+        {
+            await Task.WhenAll(inboundTask, outboundTask, dispatcherTask).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!inboundTask.IsFaulted && !outboundTask.IsFaulted && !dispatcherTask.IsFaulted)
+        {
+            // Stopping one loop cancels its siblings.
+        }
+        catch when (Volatile.Read(ref _backgroundFatalException) is { } failure)
+        {
+            throw failure;
+        }
 
-        if (Volatile.Read(ref _rehandshake) != 0 && !completed.IsFaulted) return false;
-
-        // Propagate any fault from the primary completed transport task
+        if (Volatile.Read(ref _backgroundFatalException) is { } fatal) throw fatal;
+        if (Volatile.Read(ref _rehandshake) != 0) return false;
         await completed.ConfigureAwait(false);
-
-        if (_backgroundFatalException is not null)
-            throw _backgroundFatalException;
 
         return completed == inboundTask && await inboundTask.ConfigureAwait(false);
     }
@@ -920,16 +949,18 @@ public sealed partial class HvRdpSession
                 switch (slowPdu.Kind)
                 {
                     case SlowPathDataPduKind.DeactivateAll:
+                        ApplyInputCapabilities(0);
+                        updateBridge.ResetFrame();
                         fastPath.Reset();
                         break;
 
                     case SlowPathDataPduKind.DemandActive:
                         currentShareId = slowPdu.DemandActive.ShareId;
                         Volatile.Write(ref _activeShareId, currentShareId);
-                        Volatile.Write(ref _inputFlags, slowPdu.DemandActive.ServerInputFlags);
-                        Volatile.Write(ref _supportsUnicodeInput, (_options.EnhancedMode && slowPdu.DemandActive.ServerSupportsUnicodeInput) ? 1 : 0);
-                        Volatile.Write(ref _supportsRelativePointer, (_options.EnhancedMode && slowPdu.DemandActive.ServerSupportsRelativePointer) ? 1 : 0);
+                        ApplyInputCapabilities(0);
+                        updateBridge.ResetFrame();
                         await SendActivationFinalizationAsync(transport, slowPdu.DemandActive, userChannelId, ioChannelId, securityLayer, token).ConfigureAwait(false);
+                        ApplyActivation(slowPdu.DemandActive);
                         break;
 
                     case SlowPathDataPduKind.SaveSessionInfo:
@@ -1012,7 +1043,8 @@ public sealed partial class HvRdpSession
                 release.DeltaX = release.DeltaY = 0;
                 release.X = (ushort)Math.Min(press.X, _desktopWidth - 1);
                 release.Y = (ushort)Math.Min(press.Y, _desktopHeight - 1);
-                await transport.WriteFastPathInputAsync(release, securityLayer, _options.PacketTap, cancellationToken).ConfigureAwait(false);
+                if (AllowsFastInput(release))
+                    await transport.WriteFastPathInputAsync(release, securityLayer, _options.PacketTap, cancellationToken).ConfigureAwait(false);
             }
             held.Clear();
         }
@@ -1030,6 +1062,7 @@ public sealed partial class HvRdpSession
                     case OutboundCommandKind.AbsolutePointer:
                     case OutboundCommandKind.RelativePointer:
                     {
+                        if (!AllowsFastInput(cmd)) break;
                         await transport.WriteFastPathInputAsync(cmd, securityLayer, _options.PacketTap, cancellationToken).ConfigureAwait(false);
                         if (cmd.Button != HvRdpPointerButton.None)
                         {
@@ -1045,9 +1078,15 @@ public sealed partial class HvRdpSession
                         break;
                     case OutboundCommandKind.ChangeQuality:
                     {
+                        if (cmd.QualityTimer is { } queued)
+                        {
+                            Volatile.Write(ref _qualityTimeoutQueued, 0);
+                            if (_graphicsChannel?.TryExpire(queued, Environment.TickCount64) != true)
+                                break;
+                        }
                         HvRdpQualityMode mode;
                         lock (_qualityGate) mode = QualityMode;
-                        if (cmd.AuxA == 0 && !_inChannelQualityFallback && _graphicsChannel?.RequestQuality(mode) == true)
+                        if (cmd.QualityTimer is null && !_inChannelQualityFallback && _graphicsChannel?.RequestQuality(mode) == true)
                         {
                             SignalDispatcher();
                             break;
@@ -1085,7 +1124,7 @@ public sealed partial class HvRdpSession
         }
     }
 
-    private async Task RunDispatcherLoopAsync(CancellationToken cancellationToken)
+    internal async Task RunDispatcherLoopAsync(CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -1099,12 +1138,11 @@ public sealed partial class HvRdpSession
     private int ComputeDispatcherWaitTimeoutMs(ulong nowTickMs)
     {
         int waitMs = Volatile.Read(ref _gfxPipeline)?.GetResizeGateWaitTimeoutMs(nowTickMs) ?? Timeout.Infinite;
-        long deadline = _graphicsChannel?.QualityDeadline ?? 0;
-        if (deadline != 0)
+        if (_graphicsChannel?.Timer is { } timer)
         {
-            long left = deadline - (long)nowTickMs;
+            long left = timer.Deadline - (long)nowTickMs;
             if (left <= 0 && Interlocked.CompareExchange(ref _qualityTimeoutQueued, 1, 0) == 0 &&
-                !_inputQueue.TryEnqueue(new() { Kind = OutboundCommandKind.ChangeQuality, AuxA = 1 }))
+                !_inputQueue.TryEnqueue(new() { Kind = OutboundCommandKind.ChangeQuality, QualityTimer = timer }))
                 Volatile.Write(ref _qualityTimeoutQueued, 0);
             waitMs = MinTimeout(waitMs, (int)Math.Clamp(left, 50, 5000));
         }
@@ -1218,6 +1256,7 @@ public sealed partial class HvRdpSession
         var recvState = new TransportReadBuffer();
         var autoDetect = new RdpAutoDetect(SetAutoDetectMetricsInternal);
 
+        ApplyInputCapabilities(0x01BD);
         OnConnectedInternal(new HvRdpConnectedInfo(
             EnhancedMode: _options.EnhancedMode,
             SupportsUnicodeInput: _options.EnhancedMode,
@@ -1261,22 +1300,12 @@ public sealed partial class HvRdpSession
             _activeTransport = null;
         }
 
+        disconnectInfo = ClassifyDisconnect(disconnectInfo);
         RaiseEventSafely(Disconnected, disconnectInfo);
         return disconnectInfo;
     }
 
-    private static async Task SuppressCancellationAsync(Task task)
-    {
-        try
-        {
-            await task.ConfigureAwait(false);
-        }
-        catch
-        {
-        }
-    }
-
-    private sealed class FastPathUpdateBridge(HvRdpSession owner) : IFastPathUpdateSink
+    internal sealed class FastPathUpdateBridge(HvRdpSession owner) : IFastPathUpdateSink
     {
         public void OnPointerHidden()
         {
@@ -1309,10 +1338,30 @@ public sealed partial class HvRdpSession
                 owner.SignalDispatcher();
         }
 
+        private bool _inFrame, _surfaceUpdated;
+
+        public void OnSurfaceBatchEnd()
+        {
+            if (!_inFrame && _surfaceUpdated)
+            {
+                _surfaceUpdated = false;
+                owner.SignalDispatcher();
+            }
+        }
+
+        internal void ResetFrame()
+        {
+            _inFrame = _surfaceUpdated = false;
+            owner._compositor.SetSurfaceFrameOpen(false);
+        }
+
         public void OnSurfaceFrameMarker(bool isBegin, uint frameId)
         {
+            _inFrame = isBegin;
+            owner._compositor.SetSurfaceFrameOpen(isBegin);
             if (!isBegin)
             {
+                _surfaceUpdated = false;
                 uint shareId = Volatile.Read(ref owner._activeShareId);
                 ushort userCh = owner._activeUserChannelId;
                 ushort ioCh = owner._activeIoChannelId;
@@ -1331,8 +1380,7 @@ public sealed partial class HvRdpSession
 
         public void OnSurfaceBits(in SurfaceBitsCommand command)
         {
-            int deskW = Volatile.Read(ref owner._desktopWidth);
-            int deskH = Volatile.Read(ref owner._desktopHeight);
+            int deskW = owner._classicWidth, deskH = owner._classicHeight;
             if (deskW <= 0 || deskH <= 0)
                 return;
 
@@ -1341,11 +1389,14 @@ public sealed partial class HvRdpSession
             if (w <= 0 || h <= 0 || command.Width <= 0 || command.Height <= 0)
                 return;
 
+            if (command.CodecId == 0 && command.BitsPerPixel == 8)
+                throw IndexedColorUnsupported();
+
             if (command.CodecId == 0 && command.BitsPerPixel is 32 or 24 or 16 or 15)
             {
                 if (command.Width >= w && command.Height >= h)
                 {
-                    _ = BlitUncompressedSubRectToCompositor(
+                    _surfaceUpdated |= BlitUncompressedSubRectToCompositor(
                         command.DestLeft,
                         command.DestTop,
                         w,
@@ -1377,7 +1428,7 @@ public sealed partial class HvRdpSession
                     flipVertical: true))
                 {
                     var destRect = new HvRdpRect(command.DestLeft, command.DestTop, command.DestLeft + Math.Min(w, command.Width), command.DestTop + Math.Min(h, command.Height));
-                    _ = owner._compositor.SubmitSubRectBgra32(deskW, deskH, destRect, _decodeScratch, stride, destRect.Height, bottomUp: false);
+                    _surfaceUpdated |= owner._compositor.SubmitSubRectBgra32(deskW, deskH, destRect, _decodeScratch, stride, destRect.Height, bottomUp: false);
                 }
                 return;
             }
@@ -1418,7 +1469,7 @@ public sealed partial class HvRdpSession
 
                         var deskRect = new HvRdpRect(command.DestLeft + rx, command.DestTop + ry, command.DestLeft + r.Right, command.DestTop + r.Bottom);
                         ReadOnlySpan<byte> subSlice = _decodeScratch.AsSpan(ry * stride + rx * 4);
-                        _ = owner._compositor.SubmitSubRectBgra32(deskW, deskH, deskRect, subSlice, stride, r.Height, bottomUp: false);
+                        _surfaceUpdated |= owner._compositor.SubmitSubRectBgra32(deskW, deskH, deskRect, subSlice, stride, r.Height, bottomUp: false);
                     }
                 }
             }
@@ -1426,8 +1477,7 @@ public sealed partial class HvRdpSession
 
         public void OnLegacyBitmapUpdate(ReadOnlySpan<LegacyBitmapRectUpdate> rectangles)
         {
-            int deskW = Volatile.Read(ref owner._desktopWidth);
-            int deskH = Volatile.Read(ref owner._desktopHeight);
+            int deskW = owner._classicWidth, deskH = owner._classicHeight;
             if (deskW <= 0 || deskH <= 0)
                 return;
 
@@ -1440,6 +1490,7 @@ public sealed partial class HvRdpSession
                 if (w <= 0 || h <= 0 || r.Width <= 0 || r.Height <= 0)
                     continue;
 
+                if (r.BitsPerPixel == 8) throw IndexedColorUnsupported();
                 if (!r.IsCompressed)
                 {
                     if (BlitUncompressedSubRectToCompositor(r.DestLeft, r.DestTop, w, h, r.Width, r.Height, r.BitsPerPixel, r.BitmapData.Span))
@@ -1469,7 +1520,7 @@ public sealed partial class HvRdpSession
                             any = true;
                     }
                 }
-                else if (r.BitsPerPixel is 8 or 15 or 16 or 24)
+                else if (r.BitsPerPixel is 15 or 16 or 24)
                 {
                     if (!EnsureScratch(r.Width, r.Height, out int stride))
                         continue;
@@ -1518,57 +1569,26 @@ public sealed partial class HvRdpSession
             int bpp,
             ReadOnlySpan<byte> srcData)
         {
-            int deskW = Volatile.Read(ref owner._desktopWidth);
-            int deskH = Volatile.Read(ref owner._desktopHeight);
-            if (deskW <= 0 || deskH <= 0)
+            int deskW = owner._classicWidth, deskH = owner._classicHeight;
+            if (paintWidth > bitmapWidth || paintHeight > bitmapHeight || deskW <= 0 || deskH <= 0)
                 return false;
 
-            var destRect = new HvRdpRect(destLeft, destTop, destLeft + paintWidth, destTop + paintHeight);
-            int bytesPerPx = bpp / 8;
-            int srcStep = bitmapWidth * bytesPerPx;
-            if ((long)srcStep * bitmapHeight > srcData.Length)
-                return false;
-
+            var rect = new HvRdpRect(destLeft, destTop, destLeft + paintWidth, destTop + paintHeight);
             if (bpp == 32)
-            {
-                // Uncompressed SurfaceBits (32bpp) and LegacyBitmapUpdate (32bpp) are bottom-up on the wire.
-                return owner._compositor.SubmitSubRectBgra32(
-                    deskW,
-                    deskH,
-                    destRect,
-                    srcData,
-                    srcStep,
-                    bitmapHeight,
-                    bottomUp: true);
-            }
+                return owner._compositor.SubmitSubRectBgra32(deskW, deskH, rect, srcData,
+                    bitmapWidth * 4, bitmapHeight, bottomUp: true);
 
-            if (bpp == 24)
-            {
-                byte[] bgra = new byte[bitmapWidth * bitmapHeight * 4];
-                for (int y = 0; y < bitmapHeight; y++)
-                {
-                    ReadOnlySpan<byte> sRow = srcData.Slice(y * srcStep, bitmapWidth * 3);
-                    Span<byte> dRow = bgra.AsSpan(y * bitmapWidth * 4, bitmapWidth * 4);
-                    for (int x = 0; x < bitmapWidth; x++)
-                    {
-                        dRow[x * 4 + 0] = sRow[x * 3 + 0];
-                        dRow[x * 4 + 1] = sRow[x * 3 + 1];
-                        dRow[x * 4 + 2] = sRow[x * 3 + 2];
-                        dRow[x * 4 + 3] = 255;
-                    }
-                }
-                return owner._compositor.SubmitSubRectBgra32(
-                    deskW,
-                    deskH,
-                    destRect,
-                    bgra,
-                    bitmapWidth * 4,
-                    bitmapHeight,
-                    bottomUp: true);
-            }
+            if (bpp is not (15 or 16 or 24) || !EnsureScratch(bitmapWidth, bitmapHeight, out int stride))
+                return false;
 
-            return false;
+            return RleBitmapDecoder.TryConvertUncompressedToBgra32(srcData, bitmapWidth, bitmapHeight, bpp,
+                    _decodeScratch, stride, 0, 0, paintWidth, paintHeight, flipVertical: true)
+                && owner._compositor.SubmitSubRectBgra32(deskW, deskH, rect, _decodeScratch,
+                    stride, paintHeight, bottomUp: false);
         }
+
+        private static HvRdpProtocolException IndexedColorUnsupported()
+            => new(HvRdpErrorCode.CodecError, "Indexed bitmap requires a negotiated color palette.");
     }
 
     internal sealed class TransportReadBuffer

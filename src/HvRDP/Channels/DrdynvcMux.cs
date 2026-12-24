@@ -10,6 +10,8 @@ internal interface IDynamicChannelListener
     IDynamicChannelInstance? AcceptChannel(uint dynamicChannelId, Action<ReadOnlySpan<byte>> sendCallback);
 }
 
+internal interface ISingleInstanceChannel : IDynamicChannelListener, IDynamicChannelInstance { }
+
 internal interface IDynamicChannelInstance
 {
     void OnOpen();
@@ -50,7 +52,7 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
     }
 
     private readonly Dictionary<string, IDynamicChannelListener> _listeners = new(StringComparer.Ordinal);
-    private readonly Dictionary<uint, ActiveDvc> _channels = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, ActiveDvc> _channels = new();
     private readonly StaticChannelMux _staticMux;
     private readonly IHvRdpPacketTap? _packetTap;
     private ushort _staticChannelId;
@@ -238,12 +240,14 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
 
         string channelName = Encoding.ASCII.GetString(body[..nulIdx]);
 
-        // Close any stale instance on duplicate ID
-        if (_channels.Remove(channelId, out ActiveDvc? existing))
+        RetireChannel(channelId);
+        // Single-instance listeners share state across opens. A close for the previous
+        // ID must no longer reach the same object after the replacement is bound.
+        if (_listeners.TryGetValue(channelName, out var shared) && shared is ISingleInstanceChannel)
         {
-            if (existing.InReassembly)
-                _activeReassemblyCount = Math.Max(0, _activeReassemblyCount - 1);
-            try { existing.Instance.OnClose(); } catch { }
+            foreach (var old in _channels.Values)
+                if (ReferenceEquals(old.Instance, shared))
+                    RetireChannel(old.Id);
         }
 
         int creationStatus;
@@ -372,17 +376,20 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
         }
     }
 
+    private void RetireChannel(uint channelId)
+    {
+        if (!_channels.TryRemove(channelId, out ActiveDvc? channel)) return;
+        if (channel.InReassembly)
+            _activeReassemblyCount = Math.Max(0, _activeReassemblyCount - 1);
+        channel.Instance.OnClose();
+    }
+
     private void HandleCloseRequest(byte cbId, ReadOnlySpan<byte> body)
     {
         if (!TryReadVariableUInt(ref body, cbId, out uint channelId))
             throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Truncated drdynvc CLOSE_PDU.");
 
-        if (_channels.Remove(channelId, out ActiveDvc? dvc))
-        {
-            if (dvc.InReassembly)
-                _activeReassemblyCount = Math.Max(0, _activeReassemblyCount - 1);
-            try { dvc.Instance.OnClose(); } catch { }
-        }
+        RetireChannel(channelId);
 
         Span<byte> idBuf = stackalloc byte[4];
         byte outCbId = WriteVariableUIntWithWidth(idBuf, channelId, cbId, out int idBytes);

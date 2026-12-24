@@ -389,7 +389,7 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
     }
 
     [TestMethod]
-    public void QualityExcludesTheFixedAvcOfferAndRetainsAdjacentProfiles()
+    public void SoftwareRenderingExcludesTheFixedAvcOfferAndRetainsAdjacentProfiles()
     {
         using var compositor = new FrameCompositor();
         using var pipeline = new GfxSurfacePipeline(compositor, () => { }, _ => { }, forceSoftwareRendering: true);
@@ -413,9 +413,9 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
                 pos += checked(8+(int)cap.DataLength);
             }
             Assert.AreEqual(wire.Length, pos);
-            Assert.AreEqual(mode == HvRdpQualityMode.Quality ? 0 : 1,
-                caps.Count(c => c.Version == RdpgfxCapVersions.V101));
-            if (mode == HvRdpQualityMode.Quality)
+            Assert.AreEqual(178, wire.Length);
+            Assert.HasCount(14, caps);
+            Assert.IsFalse(caps.Any(c => c.Version == RdpgfxCapVersions.V101));
             {
                 Assert.AreEqual(RdpgfxCapsFlags.AvcDisabled, caps.Single(c => c.Version == RdpgfxCapVersions.V100).Flags);
                 Assert.AreEqual(RdpgfxCapsFlags.AvcDisabled, caps.Single(c => c.Version == RdpgfxCapVersions.V102).Flags);

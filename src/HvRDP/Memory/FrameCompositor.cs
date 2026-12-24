@@ -18,6 +18,7 @@ internal sealed unsafe class FrameCompositor : IDisposable
     private FrameBufferSlot? _pending;
     private FrameBufferSlot? _front;
     private HvRdpFrame? _frontFrame;
+    private long _lastDispatchedSequence = -1;
 
     private bool _pendingReady;
     private bool _pendingFull;
@@ -45,6 +46,12 @@ internal sealed unsafe class FrameCompositor : IDisposable
     private ulong _renderedCursorRevision;
     private int _nativeCursorMode;
     private bool _disposed;
+    private bool _surfaceFrameOpen;
+
+    internal void SetSurfaceFrameOpen(bool open)
+    {
+        lock (_frontGate) _surfaceFrameOpen = open;
+    }
 
     public FrameCompositor(bool initialNativeCursorMode = true)
     {
@@ -398,7 +405,11 @@ internal sealed unsafe class FrameCompositor : IDisposable
             if (_disposed)
                 return null;
 
-            return ProduceNextFrameUnderFrontGate(retainForCaller: true);
+            _ = ProduceNextFrameUnderFrontGate(retainForCaller: false);
+            if (_frontFrame is null || _lastDispatchedSequence == _frontFrame.Sequence)
+                return null;
+            _lastDispatchedSequence = _frontFrame.Sequence;
+            return _frontFrame.Retain();
         }
     }
 
@@ -434,6 +445,7 @@ internal sealed unsafe class FrameCompositor : IDisposable
 
     private HvRdpFrame? ProduceNextFrameUnderFrontGate(bool retainForCaller)
     {
+        if (_surfaceFrameOpen) return null;
         CursorImage? cursor;
         int curX, curY;
         ulong cursorRev;
@@ -656,7 +668,7 @@ internal sealed unsafe class FrameCompositor : IDisposable
             {
                 targetSlot = front;
                 _front = null;
-                _frontFrame = null;
+                // Keep the descriptor until a visible cursor change replaces it.
                 RestoreCursorUnderlay(targetSlot, targetSlot, targetStride);
                 targetSlot.UnderlayWidth = 0;
                 targetSlot.UnderlayHeight = 0;
@@ -788,6 +800,7 @@ internal sealed unsafe class FrameCompositor : IDisposable
             lock (_captureGate)
             {
                 _frontFrame = null;
+                _surfaceFrameOpen = false;
                 _pendingReady = _pendingFull = _hasBase = false;
                 _pendingRects.Clear();
                 _historyHead = _historyCount = 0;

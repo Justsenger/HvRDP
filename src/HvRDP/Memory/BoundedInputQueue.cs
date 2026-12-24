@@ -33,6 +33,7 @@ internal struct OutboundCommand
     public uint AuxA;
     public uint AuxB;
     public ushort ChannelId;
+    public Channels.RdpgfxChannel.QualityTimer? QualityTimer;
     public byte[]? Payload;
 
     public readonly bool IsPureAbsoluteMove =>
@@ -55,7 +56,8 @@ internal sealed class BoundedInputQueue : IDisposable
 {
     private readonly object _gate = new();
     private readonly OutboundCommand[] _ring = new OutboundCommand[HvRdpLimits.InputQueueCapacity];
-    private readonly SemaphoreSlim _signal = new(0, int.MaxValue);
+    private readonly SemaphoreSlim _signal = new(0, 1);
+    internal int PendingWakeups => _signal.CurrentCount;
     private int _head;
     private int _count;
     private int _queuedPayloadBytes;
@@ -149,7 +151,6 @@ internal sealed class BoundedInputQueue : IDisposable
                 return false;
         }
 
-        int enqueued = 0;
         lock (_gate)
         {
             if (_closed || _count + events.Length > HvRdpLimits.InputQueueCapacity)
@@ -169,9 +170,8 @@ internal sealed class BoundedInputQueue : IDisposable
                     Down = ev.Down,
                 };
                 _count++;
-                enqueued++;
             }
-            _signal.Release(enqueued);
+            if (_count == events.Length && _signal.CurrentCount == 0) _signal.Release();
         }
         return true;
     }
@@ -262,7 +262,7 @@ internal sealed class BoundedInputQueue : IDisposable
             _ring[idx] = command;
             _count++;
             _queuedPayloadBytes += payloadLen;
-            _signal.Release();
+            if (_count == 1 && _signal.CurrentCount == 0) _signal.Release();
         }
         return true;
     }
@@ -281,6 +281,7 @@ internal sealed class BoundedInputQueue : IDisposable
             _ring[_head] = default;
             _head = (_head + 1) % HvRdpLimits.InputQueueCapacity;
             _count--;
+            if (_count == 0) _signal.Wait(0);
             if (command.Payload is not null)
                 _queuedPayloadBytes -= command.Payload.Length;
             return true;
@@ -339,13 +340,7 @@ internal sealed class BoundedInputQueue : IDisposable
                 return;
             _closed = true;
             ClearLocked();
-        }
-        try
-        {
-            _signal.Release();
-        }
-        catch (ObjectDisposedException)
-        {
+            if (_signal.CurrentCount == 0) _signal.Release();
         }
     }
 

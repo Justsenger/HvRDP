@@ -159,7 +159,8 @@ internal static class RdpActivationAndPdu
         ReadOnlySpan<byte> addrUtf16 = Encoding.Unicode.GetBytes("127.0.0.1\0");
         ReadOnlySpan<byte> dirUtf16 = Encoding.Unicode.GetBytes("C:\\Windows\\System32\\HvRDP.dll\0");
 
-        Span<byte> extPrefix = writer.GetSpan(4 + addrUtf16.Length + 2 + dirUtf16.Length);
+        int prefixBytes = 4 + addrUtf16.Length + 2 + dirUtf16.Length;
+        Span<byte> extPrefix = writer.GetSpan(prefixBytes)[..prefixBytes];
         BinaryPrimitives.WriteUInt16LittleEndian(extPrefix[0..2], 0x0002); // AF_INET
         BinaryPrimitives.WriteUInt16LittleEndian(extPrefix[2..4], (ushort)addrUtf16.Length);
         addrUtf16.CopyTo(extPrefix.Slice(4, addrUtf16.Length));

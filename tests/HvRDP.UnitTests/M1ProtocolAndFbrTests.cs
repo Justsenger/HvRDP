@@ -61,6 +61,17 @@ public sealed unsafe partial class M1ProtocolAndFbrTests
         };
 
         byte[] payload = RdpActivationAndPdu.BuildClientInfoMcsPayload(options);
+        Assert.AreEqual(300, payload.Length);
+        var body = payload.AsSpan(4);
+        Assert.AreEqual(2, BinaryPrimitives.ReadUInt16LittleEndian(body[28..]));
+        Assert.AreEqual(20, BinaryPrimitives.ReadUInt16LittleEndian(body[30..]));
+        Assert.AreEqual("127.0.0.1\0", Encoding.Unicode.GetString(body[32..52]));
+        Assert.AreEqual(60, BinaryPrimitives.ReadUInt16LittleEndian(body[52..]));
+        Assert.AreEqual("C:\\Windows\\System32\\HvRDP.dll\0", Encoding.Unicode.GetString(body[54..114]));
+        Assert.AreEqual(-(int)TimeZoneInfo.Local.BaseUtcOffset.TotalMinutes, BinaryPrimitives.ReadInt32LittleEndian(body[114..]));
+        Assert.AreEqual(0u, BinaryPrimitives.ReadUInt32LittleEndian(body[286..]));
+        Assert.AreEqual(0x180u, BinaryPrimitives.ReadUInt32LittleEndian(body[290..]));
+        Assert.AreEqual(0, BinaryPrimitives.ReadUInt16LittleEndian(body[294..]));
         // The security header and CodePage precede the Client Info flags.
         uint flags = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(8, 4));
         Assert.AreEqual(0u, flags & 0x00040000u, "INFO_PASSWORD_IS_SC_PIN");

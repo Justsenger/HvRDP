@@ -1,0 +1,136 @@
+using System.Buffers.Binary;
+using HvRDP.Channels;
+using HvRDP.Codecs;
+using HvRDP.Graphics.D3D11;
+using HvRDP.Memory;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace HvRDP.UnitTests;
+
+public sealed unsafe partial class M2D3D11AndRdpgfxTests
+{
+    [TestMethod]
+    public void NegotiationIntersectsLocalAndConfirmedCodecs()
+    {
+        foreach (var mode in Enum.GetValues<HvRdpQualityMode>())
+        for (int mask = 0; mask < 8; mask++)
+        {
+            bool h264 = (mask & 3) == 0, hevc = (mask & 5) == 0;
+            bool avc = mode != HvRdpQualityMode.Quality && h264;
+            var pdu = RdpgfxChannel.BuildCapsAdvertisePdu(mode, h264, hevc, out var caps);
+            Assert.AreEqual(avc ? 15 : 14, caps.Count);
+            Assert.AreEqual(avc ? 202 : 178, pdu.Length);
+            Assert.AreEqual(avc, caps.Any(c => c.Version == RdpgfxCapVersions.V101));
+            foreach (var cap in caps)
+            {
+                Assert.AreEqual(avc && cap.Version >= RdpgfxCapVersions.V100,
+                    RdpgfxChannel.ChannelInstance.AllowsAvc(cap, 0));
+                if (cap.Version == RdpgfxCapVersions.V101)
+                {
+                    Assert.AreEqual(16u, cap.DataLength);
+                    Assert.AreEqual(0u, cap.Flags);
+                    Assert.IsTrue(RdpgfxChannel.ChannelInstance.AllowsAvc(cap, 1));
+                }
+                else
+                {
+                    Assert.IsFalse(RdpgfxChannel.ChannelInstance.AllowsAvc(cap, RdpgfxCapsFlags.AvcDisabled));
+                }
+                if (cap.Version == RdpgfxCapVersions.V81)
+                    Assert.IsFalse(RdpgfxChannel.ChannelInstance.AllowsAvc(cap, RdpgfxCapsFlags.Avc420Enabled));
+                Assert.AreEqual(hevc && mode != HvRdpQualityMode.Quality && cap.Version >= RdpgfxCapVersions.V112,
+                    (cap.Flags & RdpgfxCapsFlags.HevcEnable) != 0);
+            }
+        }
+    }
+
+    [TestMethod]
+    public void OnlyTheStillPendingQualitySwitchCanExpire()
+    {
+        using var compositor = new FrameCompositor();
+        using var pipeline = new GfxSurfacePipeline(compositor, () => { }, _ => { }, forceSoftwareRendering: true);
+        var gfx = new RdpgfxChannel(pipeline, HvRdpQualityMode.Balanced, _ => { });
+        var channel = gfx.AcceptChannel(1, _ => { })!;
+        channel.OnOpen();
+        void ConfirmAndPaint()
+        {
+            byte[] body = new byte[12];
+            BinaryPrimitives.WriteUInt32LittleEndian(body, RdpgfxCapVersions.V115);
+            body[4] = 4;
+            body[8] = (byte)RdpgfxCapsFlags.AvcDisabled;
+            SendGraphics(channel, 0x13, body);
+            SendGraphics(channel, 11, new byte[8]);
+            SendGraphics(channel, 12, new byte[4]);
+        }
+        ConfirmAndPaint();
+        Assert.IsTrue(gfx.RequestQuality(HvRdpQualityMode.Quality));
+        var old = gfx.Timer!;
+        ConfirmAndPaint();
+        Assert.IsFalse(gfx.TryExpire(old, old.Deadline));
+        Assert.IsTrue(gfx.RequestQuality(HvRdpQualityMode.Balanced));
+        var current = gfx.Timer!;
+        Assert.IsFalse(gfx.TryExpire(old, current.Deadline));
+        Assert.IsFalse(gfx.TryExpire(current, current.Deadline - 1));
+        Assert.IsTrue(gfx.TryExpire(current, current.Deadline));
+        Assert.IsFalse(gfx.TryExpire(current, current.Deadline));
+        channel.OnClose();
+        Assert.IsNull(gfx.Timer);
+    }
+
+    [TestMethod]
+    public void DecoderNeedsInputIsDistinctFromFailureAndRecoveryIsBounded()
+    {
+        using var decoder = new DxgiVideoMftDecoder();
+        decoder.CheckDecodeResult(0);
+        decoder.CheckDecodeResult(1);
+        Assert.IsNull(decoder.FirstFailureHResult);
+        int status = unchecked((int)0x80004005);
+        decoder.ObserveResult(status);
+        decoder.ObserveResult(-1);
+        var error = Assert.ThrowsExactly<HvRdpProtocolException>(() => decoder.CheckDecodeResult(-1));
+        Assert.AreEqual(HvRdpErrorCode.CodecError, error.ErrorCode);
+        Assert.AreEqual(status, ((DxgiVideoMftDecoder.VideoDecodeFailure)error.InnerException!).Status);
+        using var compositor = new FrameCompositor();
+        using var pipeline = new GfxSurfacePipeline(compositor, () => { }, _ => { }, forceSoftwareRendering: true);
+        Assert.IsTrue(pipeline.DisableFailedVideoDecoders());
+        pipeline.ResetConnection();
+        Assert.IsFalse(pipeline.CanDecodeH264);
+        Assert.IsFalse(pipeline.CanDecodeHevc);
+        Assert.IsFalse(pipeline.DisableFailedVideoDecoders());
+    }
+
+    [TestMethod]
+    [DataRow(0, 32)]
+    [DataRow(0, 8)]
+    [DataRow(64, 80)]
+    public void ProgressivePairsEachRegionWithItsOwnPixels(int offset, int start)
+    {
+        static byte[] Encode(byte gray, HvRdpRect rect)
+            => ProgressiveDecoder.EncodeSimpleFrameForTest(Enumerable.Repeat(gray, 64 * 64 * 4).ToArray(), [rect]);
+        var a = Encode(20, new(0, 0, 16, 64));
+        var b = Encode(220, new(start, 0, start + 16, 64));
+        b[34 + 18 + 8 + 5 + 9] = (byte)(offset / 64);
+        byte[] both = [.. a[..^6], .. b[34..]];
+        both[32] = 2;
+
+        byte[] Render(byte[][] packets)
+        {
+            var decoder = new ProgressiveDecoder();
+            var dst = Enumerable.Repeat((byte)88, 128 * 64 * 4).ToArray();
+            foreach (var packet in packets)
+            {
+                var dirty = new Region16();
+                Assert.IsTrue(decoder.TryDecompress(1, 1, packet, dst, 512, false, 128, 64, 0, 0, dirty));
+                if (packet == both)
+                {
+                    Assert.IsTrue(dirty.Rectangles.ToArray().Any(r => r.Left == 0));
+                    Assert.IsTrue(dirty.Rectangles.ToArray().Any(r => r.Right == start + 16));
+                }
+            }
+            return dst;
+        }
+        var result = Render([both]);
+        CollectionAssert.AreEqual(Render([a, b]), result);
+        Assert.AreNotEqual((byte)88, result[0]);
+        Assert.AreEqual((byte)88, result[60 * 4]);
+    }
+}

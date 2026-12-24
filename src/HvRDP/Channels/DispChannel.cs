@@ -11,7 +11,7 @@ namespace HvRDP.Channels;
 /// <c>DeviceScaleFactor</c> (<c>100/140/180</c>), and <c>200 ms</c> coalescing debounce so rapid drag-resizes
 /// are never dropped by Windows RDS server-side rate limiting.
 /// </summary>
-internal sealed class DispChannel : IDynamicChannelListener, IDynamicChannelInstance
+internal sealed class DispChannel : ISingleInstanceChannel
 {
     public const string DvcChannelName = "Microsoft::Windows::RDS::DisplayControl";
 

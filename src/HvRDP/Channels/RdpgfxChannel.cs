@@ -95,7 +95,11 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
     internal bool RequestQuality(HvRdpQualityMode mode)
         => Volatile.Read(ref _active)?.RequestQuality(mode) == true;
 
-    internal long QualityDeadline => Volatile.Read(ref _active)?.QualityDeadline ?? 0;
+    internal sealed record QualityTimer(long Deadline);
+    internal QualityTimer? Timer => Volatile.Read(ref _active)?.Timer;
+    internal long QualityDeadline => Timer?.Deadline ?? 0;
+    internal bool TryExpire(QualityTimer timer, long now)
+        => Volatile.Read(ref _active)?.TryExpire(timer, now) == true;
     private readonly Action<uint, bool> _onCapsUpdated;
 
     public RdpgfxChannel(
@@ -125,17 +129,18 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
     }
 
     internal byte[] BuildCapsAdvertisePdu(out List<AdvertisedCapSet> advertised)
-    {
-        bool canH264 = _pipeline.CanDecodeH264;
-        bool canHevc = _pipeline.CanDecodeHevc;
+        => BuildCapsAdvertisePdu(_qualityMode, _pipeline.CanDecodeH264, _pipeline.CanDecodeHevc, out advertised);
 
-        bool thinClient = _qualityMode == HvRdpQualityMode.FrameRate;
-        bool enableAvc = _qualityMode != HvRdpQualityMode.Quality && canH264;
+    internal static byte[] BuildCapsAdvertisePdu(HvRdpQualityMode mode, bool canH264, bool canHevc,
+        out List<AdvertisedCapSet> advertised)
+    {
+        bool thinClient = mode == HvRdpQualityMode.FrameRate;
+        bool enableAvc = mode != HvRdpQualityMode.Quality && canH264;
         // Windows 26100+ rdpserverbase.dll CheckCodecSupport caps H.264 at 4096x2304 (9,437,184 px) and disables
         // hardware video above that threshold unless HEVC_ENABLE (up to 8192x8192) is advertised on V112+.
         // Advertise HevcEnable in both Balanced and FrameRate modes while keeping AvcMmEnable on V113+ in Balanced.
-        bool enableHevc = _qualityMode != HvRdpQualityMode.Quality && canHevc;
-        bool enableAvcMm = _qualityMode == HvRdpQualityMode.Balanced && enableAvc;
+        bool enableHevc = mode != HvRdpQualityMode.Quality && canHevc;
+        bool enableAvcMm = mode == HvRdpQualityMode.Balanced && enableAvc;
 
         advertised = new List<AdvertisedCapSet>(15)
         {
@@ -149,8 +154,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
         uint caps10Base = enableAvc ? 0u : RdpgfxCapsFlags.AvcDisabled;
         advertised.Add(new(RdpgfxCapVersions.V100, 4u, caps10Base));
         // 10.1 的固定 16 字节全零通告在实测中仍协商到 AVC444。
-        // 画质优先只保留能表达禁用视频编码的档位，其他模式保持通告不变。
-        if (_qualityMode != HvRdpQualityMode.Quality)
+        if (enableAvc)
             advertised.Add(new(RdpgfxCapVersions.V101, 16u, 0u));
         advertised.Add(new(RdpgfxCapVersions.V102, 4u, caps10Base));
 
@@ -235,9 +239,20 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
         private readonly object _negotiation = new();
         private bool _hasFrame;
-        private long _deadline;
+        private QualityTimer? _timer;
         private HvRdpQualityMode? _next;
-        internal long QualityDeadline => Volatile.Read(ref _deadline);
+        internal QualityTimer? Timer => Volatile.Read(ref _timer);
+
+        internal bool TryExpire(QualityTimer expected, long now)
+        {
+            lock (_negotiation)
+            {
+                if (_owner._active != this || !ReferenceEquals(_timer, expected) || now < expected.Deadline)
+                    return false;
+                Volatile.Write(ref _timer, null);
+                return true;
+            }
+        }
 
         internal bool RequestQuality(HvRdpQualityMode mode)
         {
@@ -245,7 +260,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             {
                 if (_owner._active != this || !_capsConfirmed || _confirmedVersion < RdpgfxCapVersions.V106)
                     return false;
-                if (_deadline != 0)
+                if (_timer is not null)
                 {
                     _next = mode;
                     return true;
@@ -254,7 +269,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
                 if (!_hasFrame) return false;
                 _owner._qualityMode = mode;
                 // Retain the old codec table until the peer confirms the replacement.
-                Volatile.Write(ref _deadline, Environment.TickCount64 + 5000);
+                Volatile.Write(ref _timer, new QualityTimer(Environment.TickCount64 + 5000));
                 _send(_owner.BuildCapsAdvertisePdu(out _lastAdvertised));
                 return true;
             }
@@ -268,11 +283,15 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
         public void OnClose()
         {
-            Interlocked.CompareExchange(ref _owner._active, null, this);
-            Volatile.Write(ref _deadline, 0);
-            _capsConfirmed = false;
-            _rollover = default;
-            Array.Clear(_allowedCodecs);
+            lock (_negotiation)
+            {
+                Interlocked.CompareExchange(ref _owner._active, null, this);
+                Volatile.Write(ref _timer, null);
+                _next = null;
+                _capsConfirmed = false;
+                _rollover = default;
+                Array.Clear(_allowedCodecs);
+            }
         }
 
         public void OnDataReceived(ReadOnlySpan<byte> completePdu)
@@ -309,6 +328,8 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
         private void AdvertiseCapabilities()
         {
+            Volatile.Write(ref _timer, null);
+            _next = null;
             _capsConfirmed = false;
             _rollover = default;
             Array.Clear(_allowedCodecs);
@@ -455,25 +476,18 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Server failed to confirm mandatory RDPGFX flags 0x{mandatoryMask:X8} on version 0x{version:X8}.");
 
             // A peer can confirm before its restarted encoder has exited the old profile.
-            _rollover.Confirm(_capsConfirmed && _deadline != 0 && _confirmedVersion == version &&
-                _allowedCodecs[RdpgfxCodecIds.Avc444V2] && (flags & RdpgfxCapsFlags.AvcDisabled) != 0);
+            bool avc = AllowsAvc(matched.Value, flags);
+            _rollover.Confirm(_capsConfirmed && _timer is not null && _confirmedVersion == version &&
+                _allowedCodecs[RdpgfxCodecIds.Avc444V2] && !avc);
             Array.Fill(_allowedCodecs, true);
             _allowedCodecs[RdpgfxCodecIds.Avc420] = false;
             _allowedCodecs[RdpgfxCodecIds.Avc444] = false;
             _allowedCodecs[RdpgfxCodecIds.Avc444V2] = false;
             _allowedCodecs[RdpgfxCodecIds.Hevc420] = false;
 
-            if (version >= RdpgfxCapVersions.V100 && (flags & RdpgfxCapsFlags.AvcDisabled) == 0)
-            {
-                _allowedCodecs[RdpgfxCodecIds.Avc420] = true;
-                _allowedCodecs[RdpgfxCodecIds.Avc444] = true;
-            }
-
-            if (version >= RdpgfxCapVersions.V103 && (flags & RdpgfxCapsFlags.AvcDisabled) == 0)
-                _allowedCodecs[RdpgfxCodecIds.Avc444V2] = true;
-
-            if (version == RdpgfxCapVersions.V81 && (flags & RdpgfxCapsFlags.Avc420Enabled) != 0)
-                _allowedCodecs[RdpgfxCodecIds.Avc420] = true;
+            _allowedCodecs[RdpgfxCodecIds.Avc420] = avc;
+            _allowedCodecs[RdpgfxCodecIds.Avc444] = avc && version >= RdpgfxCapVersions.V100;
+            _allowedCodecs[RdpgfxCodecIds.Avc444V2] = avc && version >= RdpgfxCapVersions.V103;
 
             if (version >= RdpgfxCapVersions.V112 && (flags & matched.Value.Flags & RdpgfxCapsFlags.HevcEnable) != 0)
                 _allowedCodecs[RdpgfxCodecIds.Hevc420] = true;
@@ -482,10 +496,18 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             _confirmedFlags = flags;
             _capsConfirmed = true;
             _hasFrame = false;
-            Volatile.Write(ref _deadline, _next.HasValue ? Environment.TickCount64 + 5000 : 0);
+            Volatile.Write(ref _timer, _next.HasValue ? new QualityTimer(Environment.TickCount64 + 5000) : null);
             _owner._pipeline.SetConfirmedCaps(version, flags);
             _owner._onCapsUpdated(version, true);
         }
+
+        internal static bool AllowsAvc(AdvertisedCapSet local, uint confirmed) => local.Version switch
+        {
+            RdpgfxCapVersions.V81 => (local.Flags & confirmed & RdpgfxCapsFlags.Avc420Enabled) != 0,
+            RdpgfxCapVersions.V101 => true, // Offered only with working H.264. No disable flag in this layout.
+            >= RdpgfxCapVersions.V100 => ((local.Flags | confirmed) & RdpgfxCapsFlags.AvcDisabled) == 0,
+            _ => false
+        };
 
         private void HandleResetGraphics(int fullPduLength, ReadOnlySpan<byte> body)
         {
@@ -568,7 +590,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             {
                 _next = null;
                 _hasFrame = true;
-                Volatile.Write(ref _deadline, 0);
+                Volatile.Write(ref _timer, null);
                 RequestQuality(pending);
             }
             _hasFrame = true;

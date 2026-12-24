@@ -385,14 +385,17 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
     public bool IsHardwareD3D11 => _isHardwareD3D11;
     public long AdapterLuid => _adapterLuid;
 
+    private int _videoDisabled;
+    internal bool DisableFailedVideoDecoders() => Interlocked.Exchange(ref _videoDisabled, 1) == 0;
+
     public bool CanDecodeH264 =>
-        _isHardwareD3D11 && !_forceDisableH264 && _canDxgiMft && DxgiVideoMftDecoder.IsH264MftAvailable();
+        Volatile.Read(ref _videoDisabled) == 0 && _isHardwareD3D11 && !_forceDisableH264 && _canDxgiMft && DxgiVideoMftDecoder.IsH264MftAvailable();
 
     public bool CanDecodeHevc
     {
         get
         {
-            if (!_isHardwareD3D11 || _forceDisableHevc || !_canDxgiMft)
+            if (Volatile.Read(ref _videoDisabled) != 0 || !_isHardwareD3D11 || _forceDisableHevc || !_canDxgiMft)
                 return false;
             lock (_lock)
             {
@@ -1134,6 +1137,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
 
             s.MainDecoder ??= new DxgiVideoMftDecoder();
             int dec = s.MainDecoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.MainNv12, (uint)s.Width, (uint)s.Height, annexB);
+            s.MainDecoder.CheckDecodeResult(dec);
             if (dec > 0 && s.MainNv12.SrvY != null && s.MainNv12.SrvUV != null && !regionRects.IsEmpty)
             {
                 void** srvs = stackalloc void*[2] { s.MainNv12.SrvY, s.MainNv12.SrvUV };
@@ -1174,6 +1178,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
 
             s.HevcDecoder ??= new DxgiVideoMftDecoder();
             int dec = s.HevcDecoder.DecodeHevcToNv12(_dev, _ctx, _dxgiMgr, ref s.HevcNv12, (uint)s.Width, (uint)s.Height, annexB);
+            s.HevcDecoder.CheckDecodeResult(dec);
             if (dec > 0 && s.HevcNv12.SrvY != null && s.HevcNv12.SrvUV != null && !regionRects.IsEmpty)
             {
                 void** srvs = stackalloc void*[2] { s.HevcNv12.SrvY, s.HevcNv12.SrvUV };
@@ -1248,8 +1253,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
             {
                 s.MainDecoder ??= new DxgiVideoMftDecoder();
                 decMain = s.MainDecoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.MainNv12, (uint)s.Width, (uint)s.Height, stream0);
-                if (decMain < 0)
-                    return;
+                s.MainDecoder.CheckDecodeResult(decMain);
             }
 
             ReadOnlySpan<HvRdpRect> auxRects = lc == 0 ? rects1 : rects0;
@@ -1262,8 +1266,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                     ? s.MainDecoder
                     : (s.AuxDecoder ??= new DxgiVideoMftDecoder());
                 decAux = decoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.AuxNv12, (uint)s.Width, (uint)s.Height, auxStream);
-                if (decAux < 0)
-                    return;
+                decoder.CheckDecodeResult(decAux);
             }
 
             bool haveMain = decMain > 0 && s.MainNv12.SrvY != null && s.MainNv12.SrvUV != null;

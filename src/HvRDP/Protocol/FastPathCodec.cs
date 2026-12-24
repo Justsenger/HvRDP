@@ -37,6 +37,7 @@ internal interface IFastPathUpdateSink
     void OnPointerShape(DecodedPointerImage image);
     void OnSurfaceFrameMarker(bool isBegin, uint frameId);
     void OnSurfaceBits(in SurfaceBitsCommand command);
+    void OnSurfaceBatchEnd() { }
     void OnLegacyBitmapUpdate(ReadOnlySpan<LegacyBitmapRectUpdate> rectangles);
 }
 
@@ -355,6 +356,7 @@ internal sealed class FastPathCodec
 
             case UpdateSurfCmds:
                 ParseSurfaceCommands(data, sink);
+                sink.OnSurfaceBatchEnd();
                 break;
 
             case UpdatePtrNull:

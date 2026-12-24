@@ -85,6 +85,28 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
     private void* _allocOutSample;
     private bool _initialized;
     private bool _failed;
+    internal int? FirstFailureHResult { get; private set; }
+
+    internal int ObserveResult(int result)
+    {
+        if (Failed(result)) FirstFailureHResult ??= result;
+        return result;
+    }
+
+    internal void CheckDecodeResult(int result)
+    {
+        if (result >= 0) return; // Zero requests more input without invalidating the decoder.
+        FailAndRelease();
+        var failure = new VideoDecodeFailure(FirstFailureHResult);
+        throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, failure.Message, failure);
+    }
+
+    internal sealed class VideoDecodeFailure(int? status) : Exception(status.HasValue
+        ? $"Video decode failed (HRESULT 0x{status.Value:X8})."
+        : "Video decode failed without a native status.")
+    {
+        internal int? Status { get; } = status;
+    }
     private bool _providerSuppliesSamples;
     private bool _hevcAudSent;
     private uint _outWidth;
@@ -281,7 +303,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
             }
             else
             {
-                if (Failed(CoCreateInstance(CLSID_CMSH264DecoderMFT, CLSCTX_INPROC_SERVER, IID_IMFTransform, out mft)) || mft == null)
+                if (Failed(ObserveResult(CoCreateInstance(CLSID_CMSH264DecoderMFT, CLSCTX_INPROC_SERVER, IID_IMFTransform, out mft))) || mft == null)
                     return false;
             }
 
@@ -299,13 +321,13 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
                 SafeRelease(ref codecApi);
             }
 
-            if (Failed(Transform_ProcessMessage(mft, MFT_MESSAGE_SET_D3D_MANAGER, (nuint)dxgiManager)))
+            if (Failed(ObserveResult(Transform_ProcessMessage(mft, MFT_MESSAGE_SET_D3D_MANAGER, (nuint)dxgiManager))))
             {
                 SafeRelease(ref mft);
                 return false;
             }
 
-            if (Failed(MFCreateMediaType(out void* inType)) || inType == null)
+            if (Failed(ObserveResult(MFCreateMediaType(out void* inType))) || inType == null)
             {
                 SafeRelease(ref mft);
                 return false;
@@ -322,7 +344,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
 
             int hr = Transform_SetInputType(mft, 0, inType, 0);
             SafeRelease(ref inType);
-            if (Failed(hr))
+            if (Failed(ObserveResult(hr)))
             {
                 SafeRelease(ref mft);
                 return false;
@@ -340,7 +362,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
             _providerSuppliesSamples = (osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
             if (!_providerSuppliesSamples)
             {
-                if (Failed(MFCreateSample(out _allocOutSample)) || _allocOutSample == null)
+                if (Failed(ObserveResult(MFCreateSample(out _allocOutSample))) || _allocOutSample == null)
                 {
                     SafeRelease(ref mft);
                     return false;
@@ -362,11 +384,11 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
         }
     }
 
-    private static bool SetMftNv12Output(void* mft, ref uint outW, ref uint outH)
+    private bool SetMftNv12Output(void* mft, ref uint outW, ref uint outH)
     {
         for (uint i = 0; ; i++)
         {
-            if (Failed(Transform_GetOutputAvailableType(mft, 0, i, out void* ot)) || ot == null)
+            if (Failed(ObserveResult(Transform_GetOutputAvailableType(mft, 0, i, out void* ot))) || ot == null)
                 break;
 
             if (Succeeded(Attributes_GetGUID(ot, MF_MT_SUBTYPE, out Guid subtype)) && subtype == MFVideoFormat_NV12)
@@ -379,7 +401,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
 
                 int hr = Transform_SetOutputType(mft, 0, ot, 0);
                 SafeRelease(ref ot);
-                return Succeeded(hr);
+                return Succeeded(ObserveResult(hr));
             }
 
             SafeRelease(ref ot);
@@ -429,13 +451,13 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
         void* buf = null;
         try
         {
-            if (Failed(MFCreateSample(out samp)) || samp == null ||
-                Failed(MFCreateMemoryBuffer((uint)data.Length, out buf)) || buf == null)
+            if (Failed(ObserveResult(MFCreateSample(out samp))) || samp == null ||
+                Failed(ObserveResult(MFCreateMemoryBuffer((uint)data.Length, out buf))) || buf == null)
             {
                 return false;
             }
 
-            if (Failed(MediaBuffer_Lock(buf, out byte* ptr)) || ptr == null)
+            if (Failed(ObserveResult(MediaBuffer_Lock(buf, out byte* ptr))) || ptr == null)
                 return false;
 
             data.CopyTo(new Span<byte>(ptr, data.Length));
@@ -445,7 +467,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
             _ = Sample_SetSampleTime(samp, (long)pts);
             _ = Sample_SetSampleDuration(samp, 166667);
 
-            return Succeeded(Transform_ProcessInput(_mft, 0, samp, 0));
+            return Succeeded(ObserveResult(Transform_ProcessInput(_mft, 0, samp, 0)));
         }
         finally
         {
@@ -470,13 +492,13 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
         void* buf = null;
         try
         {
-            if (Failed(MFCreateSample(out samp)) || samp == null ||
-                Failed(MFCreateMemoryBuffer(totalLen, out buf)) || buf == null)
+            if (Failed(ObserveResult(MFCreateSample(out samp))) || samp == null ||
+                Failed(ObserveResult(MFCreateMemoryBuffer(totalLen, out buf))) || buf == null)
             {
                 return false;
             }
 
-            if (Failed(MediaBuffer_Lock(buf, out byte* ptr)) || ptr == null)
+            if (Failed(ObserveResult(MediaBuffer_Lock(buf, out byte* ptr))) || ptr == null)
                 return false;
 
             var dst = new Span<byte>(ptr, (int)totalLen);
@@ -488,7 +510,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
             _ = Sample_SetSampleTime(samp, (long)pts);
             _ = Sample_SetSampleDuration(samp, 166667);
 
-            if (Succeeded(Transform_ProcessInput(_mft, 0, samp, 0)))
+            if (Succeeded(ObserveResult(Transform_ProcessInput(_mft, 0, samp, 0))))
             {
                 _hevcAudSent = true;
                 return true;
@@ -553,11 +575,13 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
                         _ptsCounter += 166667;
                         continue;
                     }
+                    FailAndRelease();
+                    return -1;
                 }
                 return 0;
             }
 
-            if (Failed(hr) || odb.pSample == null)
+            if (Failed(ObserveResult(hr)) || odb.pSample == null)
             {
                 if (_providerSuppliesSamples)
                     SafeRelease(ref odb.pSample);
@@ -570,9 +594,9 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
             void* decTex = null;
             bool copied = false;
 
-            if (Succeeded(Sample_GetBufferByIndex(odb.pSample, 0, out obuf)) && obuf != null &&
-                Succeeded(QueryInterface(obuf, IID_IMFDXGIBuffer, out dxgiBuf)) && dxgiBuf != null &&
-                Succeeded(DxgiBuffer_GetResource(dxgiBuf, IID_ID3D11Texture2D, out decTex)) && decTex != null)
+            if (Succeeded(ObserveResult(Sample_GetBufferByIndex(odb.pSample, 0, out obuf))) && obuf != null &&
+                Succeeded(ObserveResult(QueryInterface(obuf, IID_IMFDXGIBuffer, out dxgiBuf))) && dxgiBuf != null &&
+                Succeeded(ObserveResult(DxgiBuffer_GetResource(dxgiBuf, IID_ID3D11Texture2D, out decTex))) && decTex != null)
             {
                 _ = DxgiBuffer_GetSubresourceIndex(dxgiBuf, out uint subIdx);
                 Texture2D_GetDesc(decTex, out D3D11_TEXTURE2D_DESC decDesc);

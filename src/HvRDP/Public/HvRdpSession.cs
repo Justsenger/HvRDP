@@ -14,14 +14,14 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     private readonly InputSinkImpl _inputSink;
     private readonly CancellationTokenSource _stopCts = new();
     private Task? _sessionTask;
-    private int _started;
+    private readonly object _lifetimeGate = new();
+    private TaskCompletionSource? _cleanup;
     private int _disposed;
     private int _connected;
     private int _displayReady;
     private int _desktopWidth;
     private int _desktopHeight;
-    private int _supportsUnicodeInput;
-    private int _supportsRelativePointer;
+    private int _inputFlags;
     private uint _negotiatedGfxVersion;
     private uint _observedGfxCodecMask;
     private int _requiresLocalDesktopScale;
@@ -35,8 +35,8 @@ public sealed partial class HvRdpSession : IAsyncDisposable
         options.Validate();
         _connectionOptions = _options = options;
         _quality = (int)options.Quality;
-        _desktopWidth = options.Width;
-        _desktopHeight = options.Height;
+        _classicWidth = _desktopWidth = options.Width;
+        _classicHeight = _desktopHeight = options.Height;
         _compositor = new FrameCompositor(options.NativeCursorMode);
         _inputQueue = new BoundedInputQueue();
         _inputSink = new InputSinkImpl(this);
@@ -109,27 +109,49 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     // In-memory protocol fixtures have no socket or externally configurable peer.
     internal void StartCore(Func<(Stream Read, Stream Write)>? testStreams)
     {
-        if (Volatile.Read(ref _disposed) != 0)
-            throw new ObjectDisposedException(nameof(HvRdpSession));
-        if (Interlocked.Exchange(ref _started, 1) != 0)
-            throw new InvalidOperationException("HvRdpSession can only be started once.");
+        lock (_lifetimeGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            if (_sessionTask is not null)
+                throw new InvalidOperationException("HvRdpSession can only be started once.");
 
-        _sessionTask = Task.Factory.StartNew(
-            () => RunSessionAsync(_stopCts.Token, testStreams),
-            CancellationToken.None,
-            TaskCreationOptions.LongRunning,
-            TaskScheduler.Default).Unwrap();
+            var token = _stopCts.Token;
+            _sessionTask = Task.Factory.StartNew(
+                () => RunSessionAsync(token, testStreams),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default).Unwrap();
+        }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        TaskCompletionSource completion;
+        lock (_lifetimeGate)
         {
-            if (_sessionTask is not null)
-                await _sessionTask.ConfigureAwait(false);
-            return;
+            if (_cleanup is not null) return new(_cleanup.Task);
+            Volatile.Write(ref _disposed, 1);
+            completion = _cleanup = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
+        _ = CompleteCleanupAsync(completion);
+        return new(completion.Task);
+    }
 
+    private async Task CompleteCleanupAsync(TaskCompletionSource completion)
+    {
+        try
+        {
+            await StopAndDisposeAsync().ConfigureAwait(false);
+            completion.SetResult();
+        }
+        catch (Exception error)
+        {
+            completion.SetException(error);
+        }
+    }
+
+    private async Task StopAndDisposeAsync()
+    {
         if (Volatile.Read(ref _pointerActivity) != 0 && Volatile.Read(ref _connected) != 0 &&
             _inputQueue.TryEnqueue(new() { Kind = OutboundCommandKind.ReleasePointers }))
         {
@@ -165,7 +187,7 @@ public sealed partial class HvRdpSession : IAsyncDisposable
 
     private partial IDisposable SubscribeGpuFramesCore(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader);
 
-    internal void RaiseEventSafely(Action? handler)
+    internal static void RaiseEventSafely(Action? handler)
     {
         if (handler is null)
             return;
@@ -176,7 +198,7 @@ public sealed partial class HvRdpSession : IAsyncDisposable
         }
     }
 
-    internal void RaiseEventSafely<T>(Action<T>? handler, T arg)
+    internal static void RaiseEventSafely<T>(Action<T>? handler, T arg)
     {
         if (handler is null)
             return;
@@ -222,8 +244,6 @@ public sealed partial class HvRdpSession : IAsyncDisposable
 
     internal void OnConnectedInternal(HvRdpConnectedInfo info)
     {
-        Volatile.Write(ref _supportsUnicodeInput, info.SupportsUnicodeInput ? 1 : 0);
-        Volatile.Write(ref _supportsRelativePointer, info.SupportsRelativePointer ? 1 : 0);
         if (Interlocked.Exchange(ref _connected, 1) == 0)
             RaiseEventSafely(Connected, info);
     }
@@ -254,11 +274,11 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     {
         public bool SupportsRelativePointer =>
             Volatile.Read(ref owner._connected) != 0 &&
-            Volatile.Read(ref owner._supportsRelativePointer) != 0;
+            owner.SupportsInputFeature(0x0080);
 
         public bool SupportsUnicodeInput =>
             Volatile.Read(ref owner._connected) != 0 &&
-            Volatile.Read(ref owner._supportsUnicodeInput) != 0;
+            owner.SupportsInputFeature(0x0010);
 
         public bool NativeCursorMode
         {
@@ -308,7 +328,7 @@ public sealed partial class HvRdpSession : IAsyncDisposable
 
         public bool SynchronizeKeyboard(HvRdpKeyboardToggleState toggles)
         {
-            if (((uint)toggles & ~0xFu) != 0 || Volatile.Read(ref owner._connected) == 0 || Volatile.Read(ref owner._disposed) != 0)
+            if (!owner.FastInputAvailable || ((uint)toggles & ~0xFu) != 0 || Volatile.Read(ref owner._connected) == 0 || Volatile.Read(ref owner._disposed) != 0)
                 return false;
             return owner._inputQueue.TryEnqueue(new OutboundCommand
             {
@@ -382,16 +402,33 @@ public sealed partial class HvRdpSession : IAsyncDisposable
         }
     }
 
-    private int _inputFlags = 0x013D;
-    private bool PointerSupported(HvRdpPointerButton button, short horizontalWheel)
+    private bool FastInputAvailable => (Volatile.Read(ref _inputFlags) & 0x0028) != 0;
+
+    internal void ApplyInputCapabilities(ushort flags)
+        => Volatile.Write(ref _inputFlags, (flags & 0x0028) == 0 ? 0 : flags);
+
+    private bool SupportsInputFeature(int mask)
+        => _options.EnhancedMode && (Volatile.Read(ref _inputFlags) & mask) != 0;
+
+    internal bool AllowsFastInput(in OutboundCommand command)
     {
         int flags = Volatile.Read(ref _inputFlags);
-        return (horizontalWheel == 0 || (flags & Protocol.RdpActivationAndPdu.MouseHWheel) != 0)
-            && (button is not (HvRdpPointerButton.XButton1 or HvRdpPointerButton.XButton2)
-                || (flags & Protocol.RdpActivationAndPdu.MouseX) != 0);
+        return flags != 0 &&
+            (command.Kind != OutboundCommandKind.UnicodeKey || (_options.EnhancedMode && (flags & 0x0010) != 0)) &&
+            (command.Kind != OutboundCommandKind.RelativePointer || (_options.EnhancedMode && (flags & 0x0080) != 0)) &&
+            PointerSupported(command.Button, command.HorizontalWheel, flags);
     }
 
+    private bool PointerSupported(HvRdpPointerButton button, short horizontalWheel)
+        => PointerSupported(button, horizontalWheel, Volatile.Read(ref _inputFlags));
+
+    private static bool PointerSupported(HvRdpPointerButton button, short horizontalWheel, int flags)
+        => (horizontalWheel == 0 || (flags & Protocol.RdpActivationAndPdu.MouseHWheel) != 0)
+            && (button is not (HvRdpPointerButton.XButton1 or HvRdpPointerButton.XButton2)
+                || (flags & Protocol.RdpActivationAndPdu.MouseX) != 0);
+
     private bool CanAcceptDisplayInput =>
+        FastInputAvailable &&
         Volatile.Read(ref _disposed) == 0 &&
         Volatile.Read(ref _connected) != 0 &&
         Volatile.Read(ref _displayReady) != 0;

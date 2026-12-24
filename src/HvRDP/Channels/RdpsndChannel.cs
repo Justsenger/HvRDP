@@ -528,9 +528,9 @@ internal sealed class RdpsndChannel : IStaticChannelHandler, IDynamicChannelList
             }
 
             if (evt.Kind == PendingEventKind.Availability)
-                AvailabilityChanged?.Invoke(evt.Available);
+                HvRdpSession.RaiseEventSafely(AvailabilityChanged, evt.Available);
             else if (evt.Packet is not null)
-                AudioReceived?.Invoke(evt.Packet);
+                HvRdpSession.RaiseEventSafely(AudioReceived, evt.Packet);
         }
     }
 
@@ -570,7 +570,7 @@ internal sealed class RdpsndChannel : IStaticChannelHandler, IDynamicChannelList
         s[1] = 0;
         BinaryPrimitives.WriteUInt16LittleEndian(s[2..4], checked((ushort)bodySize));
 
-        BinaryPrimitives.WriteUInt32LittleEndian(s[4..8], TsCapsAlive | TsCapsVolume);
+        BinaryPrimitives.WriteUInt32LittleEndian(s[4..8], TsCapsAlive);
         BinaryPrimitives.WriteUInt32LittleEndian(s[8..12], 0xFFFFFFFFu); // dwVolume
         BinaryPrimitives.WriteUInt32LittleEndian(s[12..16], 0u);         // dwPitch
         BinaryPrimitives.WriteUInt16LittleEndian(s[16..18], 0);          // wDGramPort

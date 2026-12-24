@@ -95,7 +95,7 @@ public sealed partial class ReviewFixesAndAutoDetectTests
     private static void OpenGraphics(AsyncPipeStream pipe, ushort dvc)
     {
         pipe.Enqueue(BuildDrdynvcCreateRequestTpkt(User, dvc, 1, RdpgfxChannel.DvcChannelName));
-        pipe.Enqueue(BuildDrdynvcZgfxUncompressedTpkt(User, dvc, 1, BuildRdpgfxCapsConfirmPdu(RdpgfxCapVersions.V101, 0)));
+        pipe.Enqueue(BuildDrdynvcZgfxUncompressedTpkt(User, dvc, 1, BuildRdpgfxCapsConfirmPdu(RdpgfxCapVersions.V100, RdpgfxCapsFlags.AvcDisabled)));
         pipe.Enqueue(BuildDrdynvcCreateRequestTpkt(User, dvc, 2, DispChannel.DvcChannelName));
         pipe.Enqueue(WrapStaticChannelSingleChunkTpkt(User, dvc, [0x30,2, 5,0,0,0, 20,0,0,0, 16,0,0,0, 0,32,0,0, 0,32,0,0]));
     }
@@ -280,7 +280,7 @@ public sealed partial class ReviewFixesAndAutoDetectTests
         Assert.AreEqual((1280, 800, 100u), await Next(tap.Handshakes));
         var initial = await Next(frames);
         Assert.AreEqual((1280, 800), (initial.Width, initial.Height));
-        Assert.AreEqual(RdpgfxCapVersions.V101, session.NegotiatedGfxVersion);
+        Assert.AreEqual(RdpgfxCapVersions.V100, session.NegotiatedGfxVersion);
         Assert.IsTrue(session.Input.RequestResize(3840, 2160, 150));
         Assert.AreEqual((3840, 2160, 150u), await Next(tap.Layouts));
         SendSolidFrame(first, 1004, 3840, 2160, 13);

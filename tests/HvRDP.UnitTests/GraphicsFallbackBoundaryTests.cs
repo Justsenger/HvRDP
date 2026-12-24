@@ -8,7 +8,7 @@ public sealed partial class ReviewFixesAndAutoDetectTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
-    public async Task V101ResizeSequencePublishesFreshFramesAcrossRepeated4KRequests(bool failFirst4K)
+    public async Task V100ResizeSequencePublishesFreshFramesAcrossRepeated4KRequests(bool failFirst4K)
     {
         using var first = new AsyncPipeStream();
         using var second = new AsyncPipeStream();

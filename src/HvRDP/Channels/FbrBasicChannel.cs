@@ -11,7 +11,7 @@ namespace HvRDP.Channels;
 /// copies only dirty or full regions, zeroes the 16-byte dirty rectangle header before <c>ReleaseMutex</c>,
 /// and drives incremental updates from a dedicated kernel event wait thread.
 /// </summary>
-internal sealed unsafe partial class FbrBasicChannel : IDynamicChannelListener, IDynamicChannelInstance, IDisposable
+internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, IDisposable
 {
     public const string FbrChannelName = "Microsoft::Windows::RDS::Frame_Buffer::Control::v08.01";
     private const string GlobalFbrObjectPrefix = @"Global\Microsoft::Windows::RDS::FBR-";

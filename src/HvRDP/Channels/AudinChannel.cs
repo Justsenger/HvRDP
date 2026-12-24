@@ -8,7 +8,7 @@ namespace HvRDP.Channels;
 /// <c>64</c>-packet / <c>1 MiB</c> outbound capture queue, and maintains a generation + in-flight drain barrier on close
 /// that prevents use-after-close races across threads while avoiding self-deadlock on re-entrant close.
 /// </summary>
-internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelInstance, IHvRdpAudioInputEndpoint
+internal sealed class AudinChannel : ISingleInstanceChannel, IHvRdpAudioInputEndpoint
 {
     public const string DvcChannelName = "AUDIO_INPUT";
 
@@ -21,6 +21,8 @@ internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelIns
     public const byte MsgSndinFormatChange = 0x07;
 
     private readonly object _gate = new();
+    private readonly object _wireGate = new();
+    private bool _draining;
     private readonly Action _signalDispatcher;
 
     private Action<ReadOnlySpan<byte>>? _sendCallback;
@@ -31,12 +33,9 @@ internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelIns
     private bool _deviceOpenedByServer;
     private bool _lastPublishedAvailable;
 
-    // Cross-thread close barrier state (ported from audio.c audinInFlight + generation barrier)
     private uint _generation;
-    private int _inFlightCount;
-    private int _inFlightThreadId;
 
-    private readonly Queue<byte[]> _outboundQueue = new(16);
+    private readonly Queue<(uint Generation, HvRdpAudioFormat Format, byte[] Pdu)> _outboundQueue = new(16);
     private int _outboundBytes;
     private readonly Queue<bool> _pendingAvailabilityEvents = new(4);
 
@@ -81,6 +80,7 @@ internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelIns
     public IDynamicChannelInstance? AcceptChannel(uint dynamicChannelId, Action<ReadOnlySpan<byte>> sendCallback)
     {
         _ = dynamicChannelId;
+        lock (_wireGate)
         lock (_gate)
         {
             _generation++;
@@ -107,8 +107,7 @@ internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelIns
     public void OnClose()
     {
         bool signal;
-        int currentTid = Environment.CurrentManagedThreadId;
-
+        lock (_wireGate)
         lock (_gate)
         {
             _generation++;
@@ -119,13 +118,6 @@ internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelIns
             _outboundQueue.Clear();
             _outboundBytes = 0;
 
-            // Cross-thread barrier: wait until any in-flight send callback completes,
-            // EXCEPT when OnClose is invoked re-entrantly on the sending thread itself!
-            while (_inFlightCount > 0 && _inFlightThreadId != currentTid)
-            {
-                Monitor.Wait(_gate);
-            }
-
             signal = UpdateAvailabilityLocked();
         }
 
@@ -134,6 +126,11 @@ internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelIns
     }
 
     public void OnDataReceived(ReadOnlySpan<byte> completePdu)
+    {
+        lock (_wireGate) ProcessControl(completePdu);
+    }
+
+    private void ProcessControl(ReadOnlySpan<byte> completePdu)
     {
         if (completePdu.IsEmpty)
             return;
@@ -185,7 +182,7 @@ internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelIns
             byte[] dataPdu = new byte[1 + pcmBytes.Length];
             dataPdu[0] = MsgSndinData;
             pcmBytes.CopyTo(dataPdu.AsSpan(1));
-            _outboundQueue.Enqueue(dataPdu);
+            _outboundQueue.Enqueue((_generation, format, dataPdu));
             _outboundBytes += pcmBytes.Length;
         }
 
@@ -195,56 +192,33 @@ internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelIns
 
     internal void FlushPendingOutbound()
     {
-        ReadOnlySpan<byte> incomingHdr = [MsgSndinDataIncoming];
-
-        while (true)
+        lock (_wireGate)
         {
-            byte[]? nextData;
-            Action<ReadOnlySpan<byte>>? sender;
-            uint gen;
-
-            lock (_gate)
-            {
-                if (!IsAvailableLocked || _outboundQueue.Count == 0)
-                    return;
-
-                nextData = _outboundQueue.Dequeue();
-                _outboundBytes = Math.Max(0, _outboundBytes - (nextData.Length - 1));
-                sender = _sendCallback;
-                gen = _generation;
-
-                _inFlightCount++;
-                _inFlightThreadId = Environment.CurrentManagedThreadId;
-            }
-
+            if (_draining) return;
+            _draining = true;
             try
             {
-                if (sender is not null)
+                while (true)
                 {
-                    sender(incomingHdr);
-
-                    bool stillValid;
+                    Action<ReadOnlySpan<byte>> send;
+                    (uint Generation, HvRdpAudioFormat Format, byte[] Pdu) block;
                     lock (_gate)
                     {
-                        stillValid = _generation == gen && IsAvailableLocked;
+                        if (!IsAvailableLocked || _sendCallback is null || !_outboundQueue.TryDequeue(out block))
+                            return;
+                        _outboundBytes -= block.Pdu.Length - 1;
+                        if (block.Generation != _generation || block.Format != _activeFormat) continue;
+                        send = _sendCallback;
                     }
-
-                    if (stillValid)
-                        sender(nextData);
+                    send([MsgSndinDataIncoming]);
+                    // The callback may have synchronously closed or renegotiated the channel.
+                    lock (_gate)
+                        if (block.Generation != _generation || block.Format != _activeFormat || !IsAvailableLocked)
+                            continue;
+                    send(block.Pdu);
                 }
             }
-            finally
-            {
-                lock (_gate)
-                {
-                    _inFlightCount--;
-                    if (_inFlightCount == 0)
-                    {
-                        _inFlightThreadId = 0;
-                        Monitor.PulseAll(_gate);
-                    }
-                }
-            }
+            finally { _draining = false; }
         }
     }
 
@@ -260,7 +234,7 @@ internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelIns
                 avail = _pendingAvailabilityEvents.Dequeue();
             }
 
-            AvailabilityChanged?.Invoke(avail);
+            HvRdpSession.RaiseEventSafely(AvailabilityChanged, avail);
         }
     }
 
@@ -354,6 +328,9 @@ internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelIns
 
         lock (_gate)
         {
+            _generation++;
+            _outboundQueue.Clear();
+            _outboundBytes = 0;
             sender = _sendCallback;
             if (framesPerPacket >= int.MaxValue || initialFormat >= (uint)_clientFormats.Length)
             {
@@ -367,8 +344,6 @@ internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelIns
                 _framesPerPacket = framesPerPacket;
                 _activeFormat = _clientFormats[initialFormat].PublicFormat;
                 _deviceOpenedByServer = true;
-                _outboundQueue.Clear();
-                _outboundBytes = 0;
                 openHResult = 0u; // S_OK
                 signal = UpdateAvailabilityLocked();
             }
@@ -407,6 +382,7 @@ internal sealed class AudinChannel : IDynamicChannelListener, IDynamicChannelIns
             if (newFormat >= (uint)_clientFormats.Length)
                 return;
 
+            _generation++;
             _activeFormat = _clientFormats[newFormat].PublicFormat;
             _outboundQueue.Clear();
             _outboundBytes = 0;

@@ -462,6 +462,8 @@ public sealed partial class M4ChannelsAndSecurityTests
 
         var audioPackets = new List<HvRdpAudioPacket>();
         var sndAvail = new List<bool>();
+        rdpsnd.AvailabilityChanged += _ => throw new InvalidOperationException();
+        rdpsnd.AudioReceived += _ => throw new InvalidOperationException();
         rdpsnd.AvailabilityChanged += a => sndAvail.Add(a);
         rdpsnd.AudioReceived += p => audioPackets.Add(p);
 
@@ -479,6 +481,9 @@ public sealed partial class M4ChannelsAndSecurityTests
         Assert.IsTrue(sndAvail[0]);
         Assert.AreEqual(2, outbound.Count); // Client SNDC_FORMATS (3 formats) + SNDC_QUALITYMODE
 
+        Assert.AreEqual(RdpsndChannel.TsCapsAlive, BinaryPrimitives.ReadUInt32LittleEndian(outbound[0].AsSpan(4)));
+        foreach (uint volume in new uint[] { 0, uint.MaxValue, 0xFFFF })
+            rdpsnd.OnDataReceived([RdpsndChannel.SndcSetVolume, 0, 4, 0, .. BitConverter.GetBytes(volume)]);
         // SNDC_TRAINING echo
         outbound.Clear();
         rdpsnd.OnDataReceived([RdpsndChannel.SndcTraining, 0, 4, 0, 0x34, 0x12, 0x00, 0x04]);

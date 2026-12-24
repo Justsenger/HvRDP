@@ -145,6 +145,9 @@ internal sealed class RleBitmapDecoder
             return false;
 
         int srcStride = srcWidth * bytesPerPixel;
+        int alignedStride = (srcStride + 3) & ~3;
+        if (src.Length == (long)alignedStride * srcHeight)
+            srcStride = alignedStride;
         if ((long)srcStride * srcHeight > src.Length)
             return false;
 

@@ -1329,7 +1329,6 @@ internal sealed class ProgressiveDecoder
         public ushort YIdx;
         public byte Flags;
         public byte Quality;
-        public bool Dirty;
         public int X;
         public int Y;
         public ushort Pass;
@@ -1364,10 +1363,7 @@ internal sealed class ProgressiveDecoder
         public int Height;
         public int GridWidth;
         public int GridHeight;
-        public uint FrameId = uint.MaxValue;
         public readonly ProgressiveTile?[] Tiles;
-        public readonly int[] UpdatedTileIndices;
-        public int NumUpdatedTiles;
 
         public ProgressiveSurfaceContext(ushort surfaceId, int width, int height)
         {
@@ -1379,18 +1375,6 @@ internal sealed class ProgressiveDecoder
             GridHeight = (height + 63) / 64 + 1;
             int gridSize = GridWidth * GridHeight;
             Tiles = new ProgressiveTile?[gridSize];
-            UpdatedTileIndices = new int[gridSize];
-        }
-
-        public void ClearUpdatedTiles()
-        {
-            for (int i = 0; i < NumUpdatedTiles; i++)
-            {
-                ProgressiveTile? t = Tiles[UpdatedTileIndices[i]];
-                if (t is not null)
-                    t.Dirty = false;
-            }
-            NumUpdatedTiles = 0;
         }
 
         public ProgressiveTile GetOrCreateTile(int zIdx)
@@ -1474,11 +1458,12 @@ internal sealed class ProgressiveDecoder
             _surfaces[surfaceId] = surface;
         }
 
-        if (surface.FrameId != frameId)
-        {
-            surface.FrameId = frameId;
-            surface.ClearUpdatedTiles();
-        }
+        // Each region owns its clip list. A later pass can mutate the same tile, so
+        // render each pass before decoding the next one. Stage multi-region updates
+        // until the whole stream has been accepted.
+        _ = frameId;
+        byte[]? staged = null;
+        Region16 damage = invalidRegion;
 
         _state = 0;
         _regionRects.Clear();
@@ -1547,6 +1532,14 @@ internal sealed class ProgressiveDecoder
                 {
                     if (!ParseAndProcessRegion(src, subStart, subLen, surface))
                         return false;
+                    if (staged is null && src.Length - pos > 6)
+                    {
+                        staged = dst.ToArray();
+                        damage = new Region16();
+                    }
+                    if (!UpdateTiles(surface, staged is null ? dst : staged, dstStride,
+                            dstHasAlpha, destX, destY, damage))
+                        return false;
                     break;
                 }
 
@@ -1558,7 +1551,19 @@ internal sealed class ProgressiveDecoder
         if (pos != src.Length)
             return false;
 
-        return UpdateTiles(surface, dst, dstStride, dstHasAlpha, destX, destY, invalidRegion);
+        if (staged is not null)
+        {
+            foreach (var rect in damage.Rectangles)
+            {
+                for (int y = rect.Top; y < rect.Bottom; y++)
+                {
+                    int start = y * dstStride + rect.Left * 4;
+                    staged.AsSpan(start, rect.Width * 4).CopyTo(dst[start..]);
+                }
+                invalidRegion.UnionRect(rect);
+            }
+        }
+        return true;
     }
 
     private bool ParseAndProcessRegion(
@@ -1704,11 +1709,6 @@ internal sealed class ProgressiveDecoder
                         return false;
 
                     _regionTiles.Add(tile);
-                    if (!tile.Dirty)
-                    {
-                        surface.UpdatedTileIndices[surface.NumUpdatedTiles++] = zIdx;
-                        tile.Dirty = true;
-                    }
                     break;
                 }
 
@@ -1760,11 +1760,6 @@ internal sealed class ProgressiveDecoder
                         return false;
 
                     _regionTiles.Add(tile);
-                    if (!tile.Dirty)
-                    {
-                        surface.UpdatedTileIndices[surface.NumUpdatedTiles++] = zIdx;
-                        tile.Dirty = true;
-                    }
                     break;
                 }
 
@@ -2212,11 +2207,8 @@ internal sealed class ProgressiveDecoder
         }
 
         var updateRegion = new Region16();
-        for (int i = 0; i < surface.NumUpdatedTiles; i++)
+        foreach (ProgressiveTile tile in _regionTiles)
         {
-            ProgressiveTile? tile = surface.Tiles[surface.UpdatedTileIndices[i]];
-            if (tile is null)
-                continue;
 
             long dl = (long)destX + tile.X;
             long dt = (long)destY + tile.Y;
