@@ -15,11 +15,26 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
     {
         private ushort? _lastSurface;
         private ushort? _retained;
+        private bool _inFrame;
+        private bool _pendingClear;
 
         internal void Confirm(bool isReplacement)
         {
             _retained = isReplacement ? _lastSurface : null;
             _lastSurface = null;
+            _inFrame = _pendingClear = false;
+        }
+
+        internal void BeginFrame()
+        {
+            EndFrame();
+            _inFrame = true;
+        }
+
+        internal void EndFrame()
+        {
+            if (_pendingClear) _retained = null;
+            _inFrame = _pendingClear = false;
         }
 
         internal readonly bool Allows(ushort surface, ushort codec) =>
@@ -27,7 +42,10 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
         internal void Decoded(ushort surface, ushort codec)
         {
-            if (!Allows(surface, codec)) _retained = null;
+            // 画质切换后同一帧可先更新 ClearCodec 小块，再更新原表面的 AVC444v2。
+            // 仅将已有许可的清除推迟到帧尾。其他编码与表面仍立即结束过渡。
+            _pendingClear = _inFrame && surface == _retained && codec == RdpgfxCodecIds.ClearCodec;
+            if (!_pendingClear && !Allows(surface, codec)) _retained = null;
             _lastSurface = codec == RdpgfxCodecIds.Avc444V2 ? surface : null;
         }
     }
@@ -335,6 +353,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
                     _owner._pipeline.StartFrame(
                         timestamp: BinaryPrimitives.ReadUInt32LittleEndian(body[0..4]),
                         frameId: BinaryPrimitives.ReadUInt32LittleEndian(body[4..8]));
+                    _rollover.BeginFrame();
                     break;
 
                 case CmdEndFrame:
@@ -519,6 +538,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             ulong endStart = (ulong)Environment.TickCount64;
             uint totalDecoded = _owner._pipeline.EndFrame(frameId, endStart);
             ulong endFinish = (ulong)Environment.TickCount64;
+            _rollover.EndFrame();
 
             // Send RDPGFX_FRAME_ACKNOWLEDGE_PDU (20 bytes)
             Span<byte> ack = stackalloc byte[20];
