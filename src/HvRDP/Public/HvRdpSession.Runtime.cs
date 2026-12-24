@@ -48,6 +48,7 @@ public sealed partial class HvRdpSession
     private RdpsndChannel? _rdpsndChannel;
     private AudinChannel? _audinChannel;
     private GfxSurfacePipeline? _gfxPipeline;
+    private GraphicsReceiveThread? _graphicsReceiver;
     private RdpgfxChannel? _graphicsChannel;
     private VmConnectTransport? _activeTransport;
     private readonly object _stopEventGate = new();
@@ -197,6 +198,13 @@ public sealed partial class HvRdpSession
         SignalDispatcher();
     }
 
+    // The handshake hands the single reader over to the active loop. Cleanup
+    // awaits both before it takes ownership of the worker.
+    private GraphicsReceiveThread? GraphicsReceiver(ushort channelId)
+        => channelId != 0 && channelId == _drdynvc?.StaticChannelId && _gfxPipeline is { IsHardwareD3D11: true }
+            ? _graphicsReceiver ??= new GraphicsReceiveThread()
+            : null;
+
     private async partial ValueTask DisposeRuntimeResourcesCoreAsync()
     {
         GfxSurfacePipeline? gfx;
@@ -209,11 +217,8 @@ public sealed partial class HvRdpSession
         {
             if (gfx is { IsHardwareD3D11: true })
             {
-                // D3D teardown can convert the calling thread into a GUI thread.
-                // Release its thread-local USER objects with a short-lived worker.
-                await Task.Factory.StartNew(gfx.Dispose, CancellationToken.None,
-                    TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
-                    TaskScheduler.Default).ConfigureAwait(false);
+                await (_graphicsReceiver ??= new GraphicsReceiveThread());
+                gfx.Dispose();
             }
             else
             {
@@ -222,6 +227,11 @@ public sealed partial class HvRdpSession
         }
         finally
         {
+            if (_graphicsReceiver is { } receiver)
+            {
+                _graphicsReceiver = null;
+                await receiver.DisposeAsync().ConfigureAwait(false);
+            }
             _dispatcherSignal.Dispose();
         }
     }
@@ -775,6 +785,8 @@ public sealed partial class HvRdpSession
 
             if (sendData.ChannelId != ioChannelId)
             {
+                if (GraphicsReceiver(sendData.ChannelId) is { } receiver)
+                    await receiver;
                 _ = staticMux.TryProcessChannelData(sendData.ChannelId, sendData.Payload.Span, securityLayer);
                 continue;
             }
@@ -941,6 +953,8 @@ public sealed partial class HvRdpSession
 
             if (sendData.ChannelId != ioChannelId)
             {
+                if (GraphicsReceiver(sendData.ChannelId) is { } receiver)
+                    await receiver;
                 _ = staticMux.TryProcessChannelData(sendData.ChannelId, sendData.Payload.Span, securityLayer);
                 continue;
             }

@@ -67,6 +67,7 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
     }
 
     public string Name => "drdynvc";
+    internal ushort StaticChannelId => _staticChannelId;
 
     public uint Options =>
         GccConference.ChannelOptionInitialized |

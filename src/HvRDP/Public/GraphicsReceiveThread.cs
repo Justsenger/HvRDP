@@ -1,0 +1,55 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+
+namespace HvRDP;
+
+// A hardware session has one reader. Its I/O may complete on any pool thread, but
+// creating D3D surfaces and querying video support can attach USER state to that
+// thread. Switch back before processing the dynamic channel, including activation.
+internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncDisposable
+{
+    private readonly BlockingCollection<Action> _next = new(1);
+    private readonly Thread _thread;
+    private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public GraphicsReceiveThread()
+    {
+        _thread = new Thread(Pump) { IsBackground = true, Name = "HvRDP graphics receive" };
+        _thread.UnsafeStart();
+    }
+
+    public GraphicsReceiveThread GetAwaiter() => this;
+    public bool IsCompleted => Thread.CurrentThread == _thread;
+    public void GetResult() { }
+    public void OnCompleted(Action continuation) => _next.Add(continuation);
+    public void UnsafeOnCompleted(Action continuation) => _next.Add(continuation);
+
+    private void Pump()
+    {
+        try
+        {
+            foreach (var resume in _next.GetConsumingEnumerable())
+                resume();
+            _done.SetResult();
+        }
+        catch (Exception error)
+        {
+            _done.SetException(error);
+        }
+    }
+
+    // Only called once, after the reader and all other session loops have stopped.
+    public async ValueTask DisposeAsync()
+    {
+        _next.CompleteAdding();
+        try
+        {
+            await _done.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            _thread.Join();
+            _next.Dispose();
+        }
+    }
+}
