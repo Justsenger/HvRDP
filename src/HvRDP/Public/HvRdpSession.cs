@@ -116,11 +116,9 @@ public sealed partial class HvRdpSession : IAsyncDisposable
                 throw new InvalidOperationException("HvRdpSession can only be started once.");
 
             var token = _stopCts.Token;
-            _sessionTask = Task.Factory.StartNew(
-                () => RunSessionAsync(token, testStreams),
-                CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default).Unwrap();
+            // The handshake awaits transport I/O. A dedicated thread would exit
+            // at the first incomplete await and leave its handle for finalization.
+            _sessionTask = Task.Run(() => RunSessionAsync(token, testStreams));
         }
     }
 

@@ -218,10 +218,16 @@ public sealed partial class HvRdpSession
 
     // The handshake hands the single reader over to the active loop. Cleanup
     // awaits both before it takes ownership of the worker.
+    private GraphicsReceiveThread GetGraphicsWorker()
+    {
+        lock (_gfxInitGate)
+            return _graphicsReceiver ??= new GraphicsReceiveThread();
+    }
+
     private GraphicsReceiveThread? GraphicsReceiver(ushort channelId)
         => _options.EnhancedMode && channelId != 0 && channelId == _drdynvc?.StaticChannelId &&
             (CurrentGraphics?.IsHardwareD3D11 ?? !_options.ForceSoftwareRendering)
-            ? _graphicsReceiver ??= new GraphicsReceiveThread()
+            ? GetGraphicsWorker()
             : null;
 
     private async partial ValueTask DisposeRuntimeResourcesCoreAsync()
@@ -236,7 +242,7 @@ public sealed partial class HvRdpSession
         {
             if (gfx is { IsHardwareD3D11: true })
             {
-                await (_graphicsReceiver ??= new GraphicsReceiveThread());
+                await GetGraphicsWorker();
                 gfx.Dispose();
             }
             else
@@ -312,17 +318,20 @@ public sealed partial class HvRdpSession
                 int deviceFailure = 0;
                 try
                 {
-                    graphicsDisconnect = await RunConnectionAsync(cancellationToken, testStreams).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (!cancellationToken.IsCancellationRequested && Volatile.Read(ref _disposed) == 0 &&
-                    _gfxPipeline is { IsHardwareD3D11: true } gfx &&
-                    GfxSurfacePipeline.IsDeviceLoss(deviceFailure = DeviceFailureStatus(ex, gfx)))
-                {
-                    await (_graphicsReceiver ??= new GraphicsReceiveThread());
-                    if (!gfx.RecoverDevice(deviceFailure)) throw;
-                    Interlocked.Exchange(ref _rehandshake, 0);
-                    TryPrepareFallback(qualityChange: true);
-                    continue;
+                    try
+                    {
+                        graphicsDisconnect = await RunConnectionAsync(cancellationToken, testStreams).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
+                        Volatile.Read(ref _disposed) == 0 && CurrentGraphics is { IsHardwareD3D11: true } gfx)
+                    {
+                        await GetGraphicsWorker();
+                        deviceFailure = DeviceFailureStatus(ex, gfx);
+                        if (!GfxSurfacePipeline.IsDeviceLoss(deviceFailure) || !gfx.RecoverDevice(deviceFailure)) throw;
+                        Interlocked.Exchange(ref _rehandshake, 0);
+                        TryPrepareFallback(qualityChange: true);
+                        continue;
+                    }
                 }
                 catch (HvRdpProtocolException ex) when (ex.InnerException is DxgiVideoMftDecoder.VideoDecodeFailure failure)
                 {
@@ -335,6 +344,8 @@ public sealed partial class HvRdpSession
                     TryPrepareFallback(qualityChange: true);
                     continue;
                 }
+                if (CurrentGraphics is { IsHardwareD3D11: true } && (graphicsDisconnect || Volatile.Read(ref _rehandshake) != 0))
+                    await GetGraphicsWorker();
                 if (Interlocked.Exchange(ref _rehandshake, 0) != 0 && !cancellationToken.IsCancellationRequested)
                 {
                     TryPrepareFallback(qualityChange: true);
@@ -650,6 +661,9 @@ public sealed partial class HvRdpSession
         }
         finally
         {
+            // Closing drdynvc calls RdpgfxChannel.OnClose, which releases the
+            // surface decoders before the outer session is disposed.
+            if (CurrentGraphics is { IsHardwareD3D11: true }) await GetGraphicsWorker();
             try { staticMux?.DisconnectAll(); } catch { }
             try { fbrChannel?.Dispose(); } catch { }
             _activeTransport = null;
@@ -1186,22 +1200,22 @@ public sealed partial class HvRdpSession
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            int waitMs = ComputeDispatcherWaitTimeoutMs((ulong)Environment.TickCount64);
-            if (CurrentGraphics is { IsHardwareD3D11: true } device)
-            {
-                if (GfxSurfacePipeline.IsDeviceLoss(device.DeviceStatus))
-                    throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, "D3D11 device lost.");
-                if (waitMs < 0 || waitMs > 1000) waitMs = 1000;
-            }
+            int waitMs = await DispatcherDelayAsync().ConfigureAwait(false);
             _ = await _dispatcherSignal.WaitAsync(waitMs, cancellationToken).ConfigureAwait(false);
-            _ = ComputeDispatcherWaitTimeoutMs((ulong)Environment.TickCount64);
+            _ = await DispatcherDelayAsync().ConfigureAwait(false);
             DrainPendingCallbacksOutsideLocks();
         }
     }
 
-    private int ComputeDispatcherWaitTimeoutMs(ulong nowTickMs)
+    private async ValueTask<int> DispatcherDelayAsync()
     {
-        int waitMs = Volatile.Read(ref _gfxPipeline)?.GetResizeGateWaitTimeoutMs(nowTickMs) ?? Timeout.Infinite;
+        // Use one snapshot. A newly published pipeline must not accidentally be
+        // polled on this thread between the hardware check and the resize gate.
+        var gfx = CurrentGraphics;
+        int waitMs = gfx is { IsHardwareD3D11: true }
+            ? await GetGraphicsWorker().InvokeAsync(gfx.PollDispatcher).ConfigureAwait(false)
+            : gfx?.GetResizeGateWaitTimeoutMs((ulong)Environment.TickCount64) ?? Timeout.Infinite;
+        ulong nowTickMs = (ulong)Environment.TickCount64;
         if (_graphicsChannel?.Timer is { } timer)
         {
             long left = timer.Deadline - (long)nowTickMs;
@@ -1351,6 +1365,7 @@ public sealed partial class HvRdpSession
         {
             Volatile.Write(ref _connected, 0);
             Volatile.Write(ref _displayReady, 0);
+            if (CurrentGraphics is { IsHardwareD3D11: true }) await GetGraphicsWorker();
             try { staticMux.DisconnectAll(); } catch { }
             try { DrainPendingCallbacksOutsideLocks(); } catch { }
             _activeTransport = null;

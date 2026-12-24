@@ -386,6 +386,14 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
     }
 
     private int _deviceLosses;
+    internal int PollDispatcher()
+    {
+        if (IsDeviceLoss(DeviceStatus))
+            throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, "D3D11 device lost.");
+        int wait = GetResizeGateWaitTimeoutMs((ulong)Environment.TickCount64);
+        return wait < 0 || wait > 1000 ? 1000 : wait;
+    }
+
     internal int DeviceStatus
     {
         get { lock (_lock) return _disposed || _dev == null ? S_OK : Device_GetDeviceRemovedReason(_dev); }

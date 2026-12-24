@@ -9,7 +9,8 @@ namespace HvRDP;
 // thread. Switch back before processing the dynamic channel, including activation.
 internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncDisposable
 {
-    private readonly BlockingCollection<Action> _next = new(1);
+    // One pending inbound continuation and one dispatcher request at most.
+    private readonly BlockingCollection<Action> _next = new(2);
     private readonly Thread _thread;
     private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -24,6 +25,20 @@ internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncD
     public void GetResult() { }
     public void OnCompleted(Action continuation) => _next.Add(continuation);
     public void UnsafeOnCompleted(Action continuation) => _next.Add(continuation);
+
+    // A device poll must not move the callback loop onto the receive thread.
+    // Both producers await their previous request before submitting another.
+    internal Task<T> InvokeAsync<T>(Func<T> action)
+    {
+        if (IsCompleted) return Task.FromResult(action());
+        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _next.Add(() =>
+        {
+            try { completion.SetResult(action()); }
+            catch (Exception error) { completion.SetException(error); }
+        });
+        return completion.Task;
+    }
 
     private void Pump()
     {

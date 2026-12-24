@@ -7,6 +7,29 @@ namespace HvRDP.UnitTests;
 public sealed partial class ReviewFixesAndAutoDetectTests
 {
     [TestMethod]
+    public async Task DispatcherRequestsRunOnOneReceiverAndIsolateFaults()
+    {
+        // Only exercise the managed dispatch queue. No device or transport.
+        await using var receiver = new GraphicsReceiveThread();
+        var owner = await receiver.InvokeAsync(() => Thread.CurrentThread).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(owner.IsThreadPoolThread);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            receiver.InvokeAsync<int>(() => throw new InvalidOperationException()));
+        async Task Producer()
+        {
+            for (int i = 0; i < 100; i++)
+            {
+                var thread = await receiver.InvokeAsync(() => Thread.CurrentThread);
+                Assert.AreSame(owner, thread);
+            }
+        }
+        await Task.WhenAll(Task.Run(Producer), Task.Run(Producer)).WaitAsync(TimeSpan.FromSeconds(10));
+        var inline = await receiver.InvokeAsync(() => receiver.InvokeAsync(() => Thread.CurrentThread).Result)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreSame(owner, inline);
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task DisplayOnlyTrafficDoesNotAllocateGraphicsResources(bool requestGraphics)
