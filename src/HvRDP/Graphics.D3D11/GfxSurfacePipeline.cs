@@ -78,6 +78,7 @@ internal enum GfxSurfacePixelFormat : byte
 internal interface IGfxSoftwareCodecProvider : IDisposable
 {
     void ResetCodecs(bool resetClearCodec);
+    void OnQualityConfirmed();
     void CreateSurfaceContext(ushort surfaceId, int width, int height);
     void DeleteSurfaceContext(ushort surfaceId);
     bool ClearCodecNeedsExistingPixels(ReadOnlySpan<byte> data, int cmdWidth, int cmdHeight, HvRdpRect clampedDest);
@@ -520,11 +521,12 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         return newEpoch;
     }
 
-    public void SetConfirmedCaps(uint version, uint flags)
+    public void SetConfirmedCaps(uint version, uint flags, bool switching = false)
     {
         lock (_lock)
         {
             _activeHevc = false;
+            if (switching) _softwareCodecs?.OnQualityConfirmed();
             _confirmedCapsVersion = version;
             _confirmedCapsFlags = flags;
             _totalFramesDecoded = 0;

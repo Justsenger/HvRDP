@@ -39,11 +39,15 @@ internal sealed class ClearCodecDecoder
     private readonly NsCodecDecoder _nsc = new();
     private byte[] _residualScratch = [];
     private uint _seqNumber;
+    private bool _firstAfterQualityConfirm;
     private int _vBarCursor;
     private int _shortVBarCursor;
 
+    public void OnQualityConfirmed() => _firstAfterQualityConfirm = true;
+
     public void Reset()
     {
+        _firstAfterQualityConfirm = false;
         _seqNumber = 0;
         _vBarCursor = 0;
         _shortVBarCursor = 0;
@@ -93,6 +97,15 @@ internal sealed class ClearCodecDecoder
         int pos = 0;
         byte glyphFlags = src[pos++];
         byte pktSeq = src[pos++];
+
+        // A confirmed quality change can restart the encoder without RESETGRAPHICS.
+        // Only the first packet can signal a restart. A continuing sequence keeps its caches.
+        if (_firstAfterQualityConfirm)
+        {
+            _firstAfterQualityConfirm = false;
+            if (pktSeq == 0 && _seqNumber != 0)
+                Reset();
+        }
 
         if (_seqNumber == 0 && pktSeq != 0)
             _seqNumber = pktSeq;

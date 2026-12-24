@@ -14,6 +14,8 @@ internal sealed class GfxSoftwareCodecProvider : IGfxSoftwareCodecProvider
     private readonly ProgressiveDecoder _progressive = new();
     private readonly RemoteFxDecoder _rfx = new();
 
+    public void OnQualityConfirmed() => _clear.OnQualityConfirmed();
+
     public void ResetCodecs(bool resetClearCodec)
     {
         if (resetClearCodec)

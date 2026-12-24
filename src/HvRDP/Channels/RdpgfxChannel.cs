@@ -503,7 +503,8 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
 
             // A peer can confirm before its restarted encoder has exited the old profile.
             bool avc = AllowsAvc(matched.Value, flags);
-            _rollover.Confirm(_capsConfirmed && _timer is not null && _confirmedVersion == version &&
+            bool switching = _capsConfirmed && _timer is not null;
+            _rollover.Confirm(switching && _confirmedVersion == version &&
                 _allowedCodecs[RdpgfxCodecIds.Avc444V2] && !avc);
             Array.Fill(_allowedCodecs, true);
             _allowedCodecs[RdpgfxCodecIds.Avc420] = false;
@@ -523,7 +524,7 @@ internal sealed class RdpgfxChannel : IDynamicChannelListener
             _capsConfirmed = true;
             _hasFrame = false;
             Volatile.Write(ref _timer, _next.HasValue ? new QualityTimer(Environment.TickCount64 + 5000) : null);
-            _owner._pipeline.SetConfirmedCaps(version, flags);
+            _owner._pipeline.SetConfirmedCaps(version, flags, switching);
             _owner._onCapsUpdated(version, true);
         }
 
