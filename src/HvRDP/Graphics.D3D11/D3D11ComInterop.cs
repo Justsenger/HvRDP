@@ -595,6 +595,12 @@ internal static unsafe class D3D11ComInterop
         return hr;
     }
 
+    public static uint Device_GetCreationFlags(void* dev) =>
+        ((delegate* unmanaged[Stdcall]<void*, uint>)Vtbl(dev)[38])(dev);
+
+    public static int Device_GetDeviceRemovedReason(void* dev) =>
+        ((delegate* unmanaged[Stdcall]<void*, int>)Vtbl(dev)[39])(dev);
+
     public static int Device_CreateTexture2D(void* dev, in D3D11_TEXTURE2D_DESC desc, out void* texture)
     {
         D3D11_TEXTURE2D_DESC d = desc;

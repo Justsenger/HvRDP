@@ -81,6 +81,7 @@ internal interface IGfxSoftwareCodecProvider : IDisposable
     void OnQualityConfirmed();
     void CreateSurfaceContext(ushort surfaceId, int width, int height);
     void DeleteSurfaceContext(ushort surfaceId);
+    void DeleteEncodingContext(ushort surfaceId, uint contextId);
     bool ClearCodecNeedsExistingPixels(ReadOnlySpan<byte> data, int cmdWidth, int cmdHeight, HvRdpRect clampedDest);
 
     bool TryDecodeClearCodec(
@@ -116,7 +117,7 @@ internal interface IGfxSoftwareCodecProvider : IDisposable
         int surfaceHeight,
         int destX,
         int destY,
-        Region16 invalidRegion);
+        Region16 invalidRegion, uint contextId = 0);
 
     bool TryDecodeRemoteFx(
         ReadOnlySpan<byte> data,
@@ -161,6 +162,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
 
         public DxgiVideoMftDecoder? MainDecoder;
         public DxgiVideoMftDecoder? AuxDecoder;
+        public bool? SharedV1Stream;
         public DxgiVideoMftDecoder? HevcDecoder;
 
         public Nv12GpuTexture MainNv12;
@@ -307,7 +309,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
     private bool _mfStarted;
     private bool _canDxgiMft;
     private long _adapterLuid;
-    private readonly bool _isHardwareD3D11;
+    private volatile bool _isHardwareD3D11;
 
     private void* _vsQuad;
     private void* _psSolidFill;
@@ -318,7 +320,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
     private void* _psAvc444ToBgra;
     private void* _rsNone;
     private void* _paramsCb;
-    private void* _chromaV1Cb;
+    private void* _samplingCb;
 
     private void* _stagingTex;
     private int _stagingW;
@@ -383,6 +385,38 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         _pool = new SharedTexturePool(_adapterLuid);
     }
 
+    private int _deviceLosses;
+    internal int DeviceStatus
+    {
+        get { lock (_lock) return _disposed || _dev == null ? S_OK : Device_GetDeviceRemovedReason(_dev); }
+    }
+
+    internal static bool IsDeviceLoss(int hr) => (uint)hr is 0x887A0005u or 0x887A0006u or 0x887A0007u or 0x887A0020u;
+
+    // Only the receive worker may replace the device, after all loops have stopped.
+    internal bool RecoverDevice(int status)
+    {
+        lock (_lock)
+        {
+            if (_disposed || !_isHardwareD3D11 || !IsDeviceLoss(status)) return false;
+            _isHardwareD3D11 = false;
+            DropAllSurfacesAndCache();
+            _pool.ResetDevice(0);
+            ReleaseD3D11Objects();
+            if (++_deviceLosses == 1 && TryInitD3D11())
+            {
+                _pool.ResetDevice(_adapterLuid);
+                _isHardwareD3D11 = true;
+            }
+            else
+            {
+                ReleaseD3D11Objects();
+                _pool.RequestCpuFallback();
+            }
+            return true;
+        }
+    }
+
     public bool IsHardwareD3D11 => _isHardwareD3D11;
     public long AdapterLuid => _adapterLuid;
 
@@ -439,6 +473,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
 
         var sub = new GpuFrameSubscription(this, onGpuFrameAvailable);
         bool notifyImmediate = false;
+        (int W, int H)? gpuReadyDims = null;
         Action[]? dummyCbs = null;
         bool wakeCpu = false;
 
@@ -454,23 +489,17 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
             _pool.OpenSubscriber(onGpuFrameAvailable);
             if (_hasMappedSurface)
             {
-                PublishOutputLocked((ulong)Environment.TickCount64, out dummyCbs, out wakeCpu, out var gpuReadyDims);
-                if (gpuReadyDims.HasValue)
-                    _onGpuOutputDimensionsReady?.Invoke(gpuReadyDims.Value.W, gpuReadyDims.Value.H);
+                PublishOutputLocked((ulong)Environment.TickCount64, out dummyCbs, out wakeCpu, out gpuReadyDims);
                 notifyImmediate = _pool.IsReadyForTake;
             }
         }
 
-        if (wakeCpu)
-            _signalDispatcher();
-
-        if (notifyImmediate)
+        if (gpuReadyDims is { } size) _onGpuOutputDimensionsReady?.Invoke(size.W, size.H);
+        if (wakeCpu) _signalDispatcher();
+        if (dummyCbs is not null) InvokeCallbacksSafely(dummyCbs);
+        else if (notifyImmediate)
         {
             try { onGpuFrameAvailable(); } catch { }
-        }
-        else if (dummyCbs is not null)
-        {
-            InvokeCallbacksSafely(dummyCbs);
         }
 
         reader = sub;
@@ -537,6 +566,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
     {
         lock (_lock)
         {
+            _pool.DiscardPendingFrame();
             FreeAllSurfacesLocked();
             EvictAllCacheLocked();
             _softwareCodecs?.ResetCodecs(resetClearCodec: true);
@@ -663,6 +693,11 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
             _surfaces.Add(s);
             return true;
         }
+    }
+
+    internal void DeleteEncodingContext(ushort surfaceId, uint contextId)
+    {
+        lock (_lock) _softwareCodecs?.DeleteEncodingContext(surfaceId, contextId);
     }
 
     public void DeleteSurface(ushort surfaceId)
@@ -838,7 +873,13 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                     _ = Device_CreateTexture2D(_dev, in td, out dst.TexMoveScratch);
                 }
 
-                bool useScratch = anyOverlap && dst.TexMoveScratch != null;
+                if (anyOverlap && dst.TexMoveScratch == null)
+                {
+                    if (!EnsureCpuMirrorLocked(src, clampedSrc, syncExisting: true))
+                        throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, "Unable to stage overlapping surface copy.");
+                    goto CpuCopy;
+                }
+                bool useScratch = anyOverlap;
                 if (useScratch)
                 {
                     D3D11_BOX fullBox = new() { Left = (uint)sl, Top = (uint)st, Front = 0, Right = (uint)sr, Bottom = (uint)sb, Back = 1 };
@@ -870,8 +911,10 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                     dst.MarkGpuAhead(drect);
                     dst.RecordDirty(drect);
                 }
+                return;
             }
-            else if (src.CpuMirror is not null && dst.CpuMirror is not null)
+        CpuCopy:
+            if (src.CpuMirror is not null && dst.CpuMirror is not null)
             {
                 int scratchStride = copyW * 4;
                 byte[] scratch = new byte[scratchStride * copyH];
@@ -898,7 +941,9 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                             .CopyTo(dst.CpuMirror.AsSpan((dy + y) * dst.CpuStride + dx * 4, rowBytes));
                     }
 
-                    dst.RecordDirty(new HvRdpRect(dx, dy, dx + cw, dy + ch));
+                    var written = new HvRdpRect(dx, dy, dx + cw, dy + ch);
+                    UploadCpuRectLocked(dst, written);
+                    dst.RecordDirty(written);
                 }
             }
         }
@@ -1148,6 +1193,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                 int mh = Math.Min(s.Height, (int)s.MainNv12.Height);
 
                 DrawShaderBegin(_psAvc420, 1, &rtv, 2, srvs, (uint)s.Width, (uint)s.Height);
+                BindSampling((uint)s.Width, (uint)s.Height, 0, 0);
                 for (int i = 0; i < regionRects.Length; i++)
                 {
                     if (!CheckedRect.TryClamp(regionRects[i].Left, regionRects[i].Top, regionRects[i].Right, regionRects[i].Bottom, mw, mh, out HvRdpRect cr))
@@ -1189,6 +1235,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                 int mh = Math.Min(s.Height, (int)s.HevcNv12.Height);
 
                 DrawShaderBegin(_psAvc420, 1, &rtv, 2, srvs, (uint)s.Width, (uint)s.Height);
+                BindSampling((uint)s.Width, (uint)s.Height, 0, 0);
                 for (int i = 0; i < regionRects.Length; i++)
                 {
                     if (!CheckedRect.TryClamp(regionRects[i].Left, regionRects[i].Top, regionRects[i].Right, regionRects[i].Bottom, mw, mh, out HvRdpRect cr))
@@ -1224,6 +1271,15 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         }
         return false;
     }
+
+    internal static bool SharedAuxiliary(ref bool? shared, bool isV2, bool hasMain, ReadOnlySpan<byte> stream)
+    {
+        if (isV2) return false;
+        return shared ??= hasMain && ContinuesPrimarySequence(stream);
+    }
+
+    internal static uint AuxiliaryWidth(uint surfaceWidth, uint textureWidth) =>
+        Math.Min((surfaceWidth + 15u) & ~15u, textureWidth);
 
     public void WireToSurfaceAvc444(
         ushort surfaceId,
@@ -1263,9 +1319,8 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
             if (lc is 0 or 2 && !auxStream.IsEmpty)
             {
                 // 只共享解码历史。两份 NV12 输出保持独立，避免同一更新内互相覆盖。
-                var decoder = !isV2 && s.MainDecoder is not null && s.AuxDecoder is null
-                    && ContinuesPrimarySequence(auxStream)
-                    ? s.MainDecoder
+                var decoder = SharedAuxiliary(ref s.SharedV1Stream, isV2, s.MainDecoder != null, auxStream)
+                    ? s.MainDecoder!
                     : (s.AuxDecoder ??= new DxgiVideoMftDecoder());
                 decAux = decoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.AuxNv12, (uint)s.Width, (uint)s.Height, auxStream);
                 decoder.CheckDecodeResult(decAux);
@@ -1282,6 +1337,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                 int mh = Math.Min(s.Height, (int)s.MainNv12.Height);
 
                 DrawShaderBegin(_psAvc444Luma, 3, rtvs, 2, srvs, (uint)s.Width, (uint)s.Height);
+                BindSampling((uint)s.Width, (uint)s.Height, 0, 0);
                 for (int i = 0; i < rects0.Length; i++)
                 {
                     if (CheckedRect.TryClamp(rects0[i].Left, rects0[i].Top, rects0[i].Right, rects0[i].Bottom, mw, mh, out HvRdpRect cr))
@@ -1292,21 +1348,33 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
 
             if (haveAux && !auxRects.IsEmpty)
             {
+                // Inverse averaging reads the other three samples of a 2x2 cell.
+                // If a cell straddles a dirty edge, finish the main image before
+                // replacing its chroma. Only paint the exact auxiliary rectangles.
+                if (haveMain)
+                {
+                    foreach (var r in auxRects)
+                    {
+                        if (((r.Left | r.Top | r.Right | r.Bottom) & 1) == 0) continue;
+                        DrawAvc444Bgra(s, rects0, []);
+                        haveMain = false;
+                        break;
+                    }
+                }
                 void** rtvs2 = stackalloc void*[2] { s.RtvU444, s.RtvV444 };
                 void** srvs2 = stackalloc void*[2] { s.AuxNv12.SrvY, s.AuxNv12.SrvUV };
                 int aw = Math.Min(s.Width, (int)s.AuxNv12.Width);
                 int ah = Math.Min(s.Height, (int)s.AuxNv12.Height);
-                uint alignedW = (uint)s.Width + (((uint)s.Width % 32u != 0u) ? (32u - ((uint)s.Width % 32u)) : 0u);
-                if (alignedW > s.AuxNv12.Width)
-                    alignedW = s.AuxNv12.Width;
+                uint alignedW = AuxiliaryWidth((uint)s.Width, s.AuxNv12.Width);
 
                 if (isV2)
                 {
                     DrawShaderBegin(_psAvc444ChromaV2, 2, rtvs2, 2, srvs2, (uint)s.Width, (uint)s.Height);
+                    BindSampling((uint)s.Width, (uint)s.Height, alignedW, 0);
                     for (int i = 0; i < auxRects.Length; i++)
                     {
                         if (CheckedRect.TryClamp(auxRects[i].Left, auxRects[i].Top, auxRects[i].Right, auxRects[i].Bottom, aw, ah, out HvRdpRect cr))
-                            DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, alignedW, 0);
+                            DrawShaderQuad(ChromaFootprint(cr, aw, ah), (uint)s.Width, (uint)s.Height, alignedW, 0);
                     }
                     DrawShaderEnd();
                 }
@@ -1318,67 +1386,49 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                         if (!CheckedRect.TryClamp(auxRects[i].Left, auxRects[i].Top, auxRects[i].Right, auxRects[i].Bottom, aw, ah, out HvRdpRect cr))
                             continue;
 
-                        DrawChromaV1Rect(2, rtvs2, srvs2, cr, (uint)s.Width, (uint)s.Height, alignedW, 0);
+                        cr = ChromaFootprint(cr, aw, ah);
+                        DrawChromaV1Rect(2, rtvs2, srvs2, cr, (uint)s.Width, (uint)s.Height, alignedW, 0, s.AuxNv12.Height);
                         if (cr.Bottom > (s.Height & ~15))
-                            DrawChromaV1Rect(1, &rtvU, srvs2, cr, (uint)s.Width, (uint)s.Height, alignedW, 1);
+                            DrawChromaV1Rect(1, &rtvU, srvs2, cr, (uint)s.Width, (uint)s.Height, alignedW, 1, s.AuxNv12.Height);
                     }
                 }
             }
 
             if (haveMain || haveAux)
-            {
-                void** yuvSrvs = stackalloc void*[3] { s.SrvY444, s.SrvU444, s.SrvV444 };
-                void* rtvBgra = s.RtvBgra;
-                DrawShaderBegin(_psAvc444ToBgra, 1, &rtvBgra, 3, yuvSrvs, (uint)s.Width, (uint)s.Height);
-
-                if (haveMain)
-                {
-                    for (int i = 0; i < rects0.Length; i++)
-                    {
-                        if (CheckedRect.TryClamp(rects0[i].Left, rects0[i].Top, rects0[i].Right, rects0[i].Bottom, s.Width, s.Height, out HvRdpRect cr))
-                        {
-                            DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
-                            s.MarkGpuAhead(cr);
-                            s.RecordDirty(cr);
-                        }
-                    }
-                }
-
-                if (haveAux)
-                {
-                    uint compareBudget = 256u;
-                    for (int i = 0; i < auxRects.Length; i++)
-                    {
-                        if (!CheckedRect.TryClamp(auxRects[i].Left, auxRects[i].Top, auxRects[i].Right, auxRects[i].Bottom, s.Width, s.Height, out HvRdpRect cr))
-                            continue;
-
-                        bool covered = false;
-                        if (haveMain && compareBudget > 0)
-                        {
-                            for (int j = 0; j < rects0.Length; j++)
-                            {
-                                if (compareBudget-- == 0)
-                                    break;
-                                if (rects0[j].Contains(cr))
-                                {
-                                    covered = true;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (!covered)
-                        {
-                            DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
-                            s.MarkGpuAhead(cr);
-                            s.RecordDirty(cr);
-                        }
-                    }
-                }
-
-                DrawShaderEnd();
-            }
+                DrawAvc444Bgra(s, haveMain ? rects0 : [], haveAux ? auxRects : []);
         }
+    }
+
+    private static HvRdpRect ChromaFootprint(HvRdpRect r, int width, int height) =>
+        new(r.Left, r.Top, Math.Min(width, (r.Right + 1) & ~1), Math.Min(height, (r.Bottom + 1) & ~1));
+
+    private void DrawAvc444Bgra(GfxSurface s, ReadOnlySpan<HvRdpRect> main, ReadOnlySpan<HvRdpRect> auxiliary)
+    {
+        void** yuvSrvs = stackalloc void*[3] { s.SrvY444, s.SrvU444, s.SrvV444 };
+        void* rtvBgra = s.RtvBgra;
+        DrawShaderBegin(_psAvc444ToBgra, 1, &rtvBgra, 3, yuvSrvs, (uint)s.Width, (uint)s.Height);
+        BindSampling((uint)s.Width, (uint)s.Height, 0, 0);
+        int compareBudget = 256;
+        for (int i = 0; i < main.Length + auxiliary.Length; i++)
+        {
+            var rect = i < main.Length ? main[i] : auxiliary[i - main.Length];
+            if (!CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, s.Width, s.Height, out var cr))
+                continue;
+            bool covered = false;
+            if (i >= main.Length)
+            {
+                for (int j = 0; j < main.Length && compareBudget > 0; j++)
+                {
+                    compareBudget--;
+                    if (main[j].Contains(cr)) { covered = true; break; }
+                }
+            }
+            if (covered) continue;
+            DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
+            s.MarkGpuAhead(cr);
+            s.RecordDirty(cr);
+        }
+        DrawShaderEnd();
     }
 
     // Windows can switch WIRE_TO_SURFACE_1 from AVC444v2 to NSCodec after a resize
@@ -1389,7 +1439,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         {
             if (_disposed || FindSurfaceLocked(id) is not { } s ||
                 !CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, s.Width, s.Height, out var clipped) ||
-                !EnsureCpuMirrorLocked(s, clipped, syncExisting: false) || s.CpuMirror is null)
+                !EnsureCpuMirrorLocked(s, clipped, format == GfxSurfacePixelFormat.Argb8888) || s.CpuMirror is null)
                 return;
 
             // GFX NSCodec rows are top-down, unlike classic SurfaceBits.
@@ -1408,7 +1458,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         ushort codecId,
         GfxSurfacePixelFormat format,
         HvRdpRect destRect,
-        ReadOnlySpan<byte> data)
+        ReadOnlySpan<byte> data, uint contextId = 0)
     {
         _activeHevc = false;
         if (codecId == RdpgfxCodecIds.NsCodec)
@@ -1453,11 +1503,12 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                     if (!CheckedRect.TryClamp(destRect.Left, destRect.Top, destRect.Right, destRect.Bottom, s.Width, s.Height, out HvRdpRect cr))
                         return;
 
-                    bool syncExisting = _softwareCodecs.ClearCodecNeedsExistingPixels(data, destRect.Width, destRect.Height, cr);
+                    bool syncExisting = format == GfxSurfacePixelFormat.Argb8888 ||
+                        _softwareCodecs.ClearCodecNeedsExistingPixels(data, destRect.Width, destRect.Height, cr);
                     if (!EnsureCpuMirrorLocked(s, cr, syncExisting) || s.CpuMirror is null)
                         return;
 
-                    if (_softwareCodecs.TryDecodeClearCodec(data, destRect.Width, destRect.Height, s.CpuMirror, s.CpuStride, s.PixelFormat, cr.Left, cr.Top, s.Width, s.Height))
+                    if (_softwareCodecs.TryDecodeClearCodec(data, destRect.Width, destRect.Height, s.CpuMirror, s.CpuStride, format, cr.Left, cr.Top, s.Width, s.Height))
                     {
                         UploadCpuRectLocked(s, cr);
                         s.RecordDirty(cr);
@@ -1487,12 +1538,12 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                         data,
                         s.CpuMirror,
                         s.CpuStride,
-                        s.PixelFormat,
+                        format,
                         s.Width,
                         s.Height,
                         destRect.Left,
                         destRect.Top,
-                        invalid))
+                            invalid, contextId))
                     {
                         UploadRegion16Locked(s, invalid);
                     }
@@ -1508,11 +1559,11 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                     if (!CheckedRect.TryClamp(destRect.Left, destRect.Top, destRect.Right, destRect.Bottom, s.Width, s.Height, out HvRdpRect cr))
                         return;
 
-                    bool syncExisting = destRect.Width < cr.Width || destRect.Height < cr.Height;
+                    bool syncExisting = format == GfxSurfacePixelFormat.Argb8888;
                     if (!EnsureCpuMirrorLocked(s, cr, syncExisting) || s.CpuMirror is null)
                         return;
 
-                    if (_softwareCodecs.TryDecodePlanar(data, destRect.Width, destRect.Height, s.CpuMirror, s.CpuStride, s.PixelFormat, cr))
+                    if (_softwareCodecs.TryDecodePlanar(data, destRect.Width, destRect.Height, s.CpuMirror, s.CpuStride, format, cr))
                     {
                         UploadCpuRectLocked(s, cr);
                         s.RecordDirty(cr);
@@ -1533,7 +1584,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
                         return;
 
                     var invalid = new Region16();
-                    if (_softwareCodecs.TryDecodeRemoteFx(data, s.CpuMirror, s.CpuStride, s.PixelFormat, s.Width, s.Height, destRect.Left, destRect.Top, invalid))
+                    if (_softwareCodecs.TryDecodeRemoteFx(data, s.CpuMirror, s.CpuStride, format, s.Width, s.Height, destRect.Left, destRect.Top, invalid))
                         UploadRegion16Locked(s, invalid);
                     else
                         s.MarkGpuAhead(cr);
@@ -1689,16 +1740,17 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
             _pool.GetDeliveryMode(outW, outH, out bool useGpu, out bool needsResize);
             if (useGpu)
             {
-                if (needsResize && !_pool.Resize(_dev, outW, outH))
-                    return;
-
-                void* texture = GetMappedTextureLocked(s, outW, outH);
-                if (texture != null && _pool.TryPublish(_ctx, texture, outW, outH, 0, 0, outW, outH, out gpuCallbacks))
+                void* texture = (!needsResize || _pool.Resize(_dev, outW, outH))
+                    ? GetMappedTextureLocked(s, outW, outH) : null;
+                if (texture != null && _pool.TryPublish(_ctx, texture, outW, outH, 0, 0, outW, outH, nowMs, out gpuCallbacks))
                 {
                     ClearMappedDirtyLocked(s);
                     gpuDimsReady = (outW, outH);
+                    return;
                 }
-                return;
+                // A CPU publication supersedes any unconsumed handle.
+                _pool.DiscardPendingFrame();
+                s.FrameDirtyFull = true;
             }
         }
 
@@ -1727,33 +1779,16 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
 
         if (EnsureCpuMirrorLocked(s, bounds, syncExisting: false) && s.CpuMirror is not null)
         {
+            // Read the union once when it also covers all GPU-only pixels, including gaps.
+            bool cover = s.GpuAheadValid && bounds.Contains(s.GpuAheadBox);
             bool readbackOk = true;
-            for (int i = 0; i < rcCount; i++)
-            {
-                if (!ReadbackRectToCpuLocked(s, rects[i]))
-                {
-                    readbackOk = false;
-                    break;
-                }
-            }
+            if (cover) readbackOk = ReadbackRectToCpuLocked(s, bounds);
+            else for (int i = 0; i < rcCount && readbackOk; i++)
+                readbackOk = ReadbackRectToCpuLocked(s, rects[i]);
 
             if (readbackOk)
             {
-                bool coveredGpuAhead = !s.GpuAheadValid;
-                if (!coveredGpuAhead)
-                {
-                    for (int i = 0; i < rcCount; i++)
-                    {
-                        if (rects[i].Contains(s.GpuAheadBox))
-                        {
-                            coveredGpuAhead = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (coveredGpuAhead)
-                    s.GpuAheadValid = false;
+                if (cover) s.GpuAheadValid = false;
 
                 s.FrameDirtyCount = 0;
                 s.FrameDirtyFull = false;
@@ -2120,6 +2155,21 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         Context_IASetPrimitiveTopology(_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     }
 
+    internal static GfxParamsCB SamplingParameters(uint width, uint height, uint extraZ, uint pass,
+        uint auxiliaryHeight = 0) => new()
+    {
+        DstRight = width, DstBottom = auxiliaryHeight == 0 ? height : auxiliaryHeight,
+        SurfW = width, SurfH = height, ExtraZ = extraZ, ExtraW = pass
+    };
+
+    private void BindSampling(uint width, uint height, uint extraZ, uint pass, uint auxiliaryHeight = 0)
+    {
+        var sampling = SamplingParameters(width, height, extraZ, pass, auxiliaryHeight);
+        void* buffer = _samplingCb;
+        Context_UpdateSubresource(_ctx, buffer, 0, null, &sampling, 0, 0);
+        Context_PSSetConstantBuffers(_ctx, 0, 1, &buffer);
+    }
+
     private void DrawShaderQuad(HvRdpRect rect, uint surfW, uint surfH, uint extraZ, uint extraW)
     {
         if (rect.IsEmpty)
@@ -2156,31 +2206,27 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         DrawShaderEnd();
     }
 
-    private void DrawChromaV1Rect(uint numRtv, void** rtvs, void** srvs, HvRdpRect rect, uint surfW, uint surfH, uint alignedWidth, uint pass)
+    private void DrawChromaV1Rect(uint numRtv, void** rtvs, void** srvs, HvRdpRect rect, uint surfW, uint surfH, uint alignedWidth, uint pass, uint auxiliaryHeight)
     {
         if (rect.IsEmpty)
             return;
         DrawShaderBegin(_psAvc444ChromaV1, numRtv, rtvs, 2, srvs, surfW, surfH);
         // 顶点着色器只绘制本次更新区域。像素着色器以整张表面为原点读取
         // 16 行一组的色度数据，局部矩形不能改变组内的行号。
-        GfxParamsCB sampling = new()
-        {
-            DstRight = surfW, DstBottom = surfH,
-            SurfW = surfW, SurfH = surfH, ExtraZ = alignedWidth, ExtraW = pass
-        };
-        void* buffer = _chromaV1Cb;
-        Context_UpdateSubresource(_ctx, buffer, 0, null, &sampling, 0, 0);
-        Context_PSSetConstantBuffers(_ctx, 0, 1, &buffer);
+        BindSampling(surfW, surfH, alignedWidth, pass, auxiliaryHeight);
         DrawShaderQuad(rect, surfW, surfH, alignedWidth, pass);
         DrawShaderEnd();
     }
+
+    internal static bool SupportsVideo(bool isWarp, uint creationFlags, bool videoDevice) =>
+        !isWarp && videoDevice && (creationFlags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT) != 0;
 
     private bool TryInitD3D11()
     {
         if (!EnsureLoaded())
             return false;
 
-        Span<uint> levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
+        Span<uint> levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         int hr = E_FAIL;
 
         void* preferred = PickDisplayHardwareAdapter();
@@ -2196,8 +2242,6 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
             hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, out _dev, out _, out _ctx);
         if (Failed(hr))
             hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out _dev, out _, out _ctx);
-        if (Failed(hr))
-            hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out _dev, out _, out _ctx);
 
         if (Failed(hr) || _dev == null || _ctx == null)
             return false;
@@ -2243,12 +2287,15 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
             BindFlags = D3D11_BIND_CONSTANT_BUFFER,
         };
         hr |= Device_CreateBuffer(_dev, in cbd, out _paramsCb);
-        hr |= Device_CreateBuffer(_dev, in cbd, out _chromaV1Cb);
+        hr |= Device_CreateBuffer(_dev, in cbd, out _samplingCb);
 
         if (Failed(hr))
             return false;
 
-        if (IsMediaFoundationLoaded && Succeeded(MFStartup()))
+        bool videoDevice = Succeeded(QueryInterface(_dev, IID_ID3D11VideoDevice, out void* video)) && video != null;
+        SafeRelease(ref video);
+        if (SupportsVideo(isWarp: false, Device_GetCreationFlags(_dev), videoDevice) &&
+            IsMediaFoundationLoaded && Succeeded(MFStartup()))
         {
             _mfStarted = true;
             if (Succeeded(MFCreateDXGIDeviceManager(out _resetToken, out _dxgiMgr)) && _dxgiMgr != null &&
@@ -2351,10 +2398,13 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
 
     private void ReleaseD3D11Objects()
     {
+        _canDxgiMft = false;
+        _adapterLuid = 0;
+        _stagingW = _stagingH = 0;
         SafeRelease(ref _stagingTex);
         SafeRelease(ref _probeTex);
         SafeRelease(ref _paramsCb);
-        SafeRelease(ref _chromaV1Cb);
+        SafeRelease(ref _samplingCb);
         SafeRelease(ref _rsNone);
         SafeRelease(ref _psAvc444ToBgra);
         SafeRelease(ref _psAvc444ChromaV2);

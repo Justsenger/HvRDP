@@ -426,7 +426,9 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
     }
 
     [TestMethod]
-    public void Avc444V1SubrectSamplesTheSameBandsAsFullSurfaceWithoutWritingNeighbours()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Avc444SubrectSamplesTheSameBandsAsFullSurfaceWithoutWritingNeighbours(bool isV2)
     {
         // 64×64 单张基线 IDR，16 个 I_PCM 宏块。每组 16 行的两半承载不同色度。
         List<byte> auxiliary =
@@ -456,9 +458,9 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
             pipeline.MapSurfaceToOutput(0,0,0,200);
             pipeline.StartFrame(1,1);
             if (region is { } r)
-                pipeline.WireToSurfaceAvc444(0,false,0,[full],H264Idr1,[r],CollectionsMarshal.AsSpan(auxiliary));
+                pipeline.WireToSurfaceAvc444(0,isV2,0,[full],H264Idr1,[r],CollectionsMarshal.AsSpan(auxiliary));
             else
-                pipeline.WireToSurfaceAvc444(0,false,1,[full],H264Idr1,[],[]);
+                pipeline.WireToSurfaceAvc444(0,isV2,1,[full],H264Idr1,[],[]);
             _ = pipeline.EndFrame(1,210);
             Assert.IsTrue(pipeline.SyncGpuToCpuIfNeeded(215));
             using HvRdpFrame? frame = compositor.CaptureLatestFrame();
@@ -469,7 +471,7 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
         var main = Capture(null);
         var both = Capture(full);
         Assert.IsFalse(main.AsSpan().SequenceEqual(both));
-        foreach (var rect in new HvRdpRect[] { new(8,4,55,52), new(2,6,61,54), new(4,14,59,48) })
+        foreach (var rect in new HvRdpRect[] { new(8,4,55,52), new(2,6,61,54), new(4,14,59,48), new(3,5,60,54) })
         {
             var partial = Capture(rect);
             for (int y = 0; y < 64; y++)

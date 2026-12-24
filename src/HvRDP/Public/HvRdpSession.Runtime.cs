@@ -73,7 +73,7 @@ public sealed partial class HvRdpSession
 
     // Display control is also used by peers that never open a graphics channel.
     // Let a GPU subscriber or the first graphics channel request create the device.
-    private sealed class GraphicsListener(HvRdpSession session) : IDynamicChannelListener
+    private sealed class GraphicsListener(HvRdpSession session) : ISingleInstanceChannel
     {
         public string ChannelName => RdpgfxChannel.DvcChannelName;
 
@@ -290,6 +290,13 @@ public sealed partial class HvRdpSession
         return sub;
     }
 
+    private static int DeviceFailureStatus(Exception error, GfxSurfacePipeline gfx)
+    {
+        if (error.InnerException is DxgiVideoMftDecoder.VideoDecodeFailure { Status: int hr }
+            && GfxSurfacePipeline.IsDeviceLoss(hr)) return hr;
+        return GfxSurfacePipeline.IsDeviceLoss(error.HResult) ? error.HResult : gfx.DeviceStatus;
+    }
+
     private async Task RunSessionAsync(CancellationToken cancellationToken, Func<(Stream Read, Stream Write)>? testStreams)
     {
         HvRdpDisconnectInfo disconnectInfo;
@@ -302,9 +309,20 @@ public sealed partial class HvRdpSession
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 bool graphicsDisconnect;
+                int deviceFailure = 0;
                 try
                 {
                     graphicsDisconnect = await RunConnectionAsync(cancellationToken, testStreams).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested && Volatile.Read(ref _disposed) == 0 &&
+                    _gfxPipeline is { IsHardwareD3D11: true } gfx &&
+                    GfxSurfacePipeline.IsDeviceLoss(deviceFailure = DeviceFailureStatus(ex, gfx)))
+                {
+                    await (_graphicsReceiver ??= new GraphicsReceiveThread());
+                    if (!gfx.RecoverDevice(deviceFailure)) throw;
+                    Interlocked.Exchange(ref _rehandshake, 0);
+                    TryPrepareFallback(qualityChange: true);
+                    continue;
                 }
                 catch (HvRdpProtocolException ex) when (ex.InnerException is DxgiVideoMftDecoder.VideoDecodeFailure failure)
                 {
@@ -1016,7 +1034,7 @@ public sealed partial class HvRdpSession
                         graphicsFailure = slowPdu.ErrorInfoCode == 0x0000112Fu;
                         // Some peers fail while recreating surfaces before CAPS_CONFIRM.
                         // Capture the pending change before channel teardown clears its deadline.
-                        if (graphicsFailure && _graphicsChannel is { QualityDeadline: not 0 })
+                        if (graphicsFailure && _graphicsChannel is { IsSwitching: true })
                         {
                             _inChannelQualityFallback = true;
                             Volatile.Write(ref _rehandshake, 1);
@@ -1169,6 +1187,12 @@ public sealed partial class HvRdpSession
         while (!cancellationToken.IsCancellationRequested)
         {
             int waitMs = ComputeDispatcherWaitTimeoutMs((ulong)Environment.TickCount64);
+            if (CurrentGraphics is { IsHardwareD3D11: true } device)
+            {
+                if (GfxSurfacePipeline.IsDeviceLoss(device.DeviceStatus))
+                    throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, "D3D11 device lost.");
+                if (waitMs < 0 || waitMs > 1000) waitMs = 1000;
+            }
             _ = await _dispatcherSignal.WaitAsync(waitMs, cancellationToken).ConfigureAwait(false);
             _ = ComputeDispatcherWaitTimeoutMs((ulong)Environment.TickCount64);
             DrainPendingCallbacksOutsideLocks();

@@ -46,7 +46,9 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
 
     private readonly object _poolLock = new();
     private readonly PoolSlot[] _slots = new PoolSlot[HvRdpLimits.GpuTexturePoolSlots];
-    private readonly long _adapterLuid;
+    private long _adapterLuid;
+    private bool _replace;
+    private ulong? _blockedSince;
     private readonly List<Action> _callbacks = new(2);
 
     private int _poolWidth;
@@ -86,7 +88,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         lock (_poolLock)
         {
             useGpu = !_disposed && _openCount > 0 && !_cpuForced;
-            needsResize = _poolWidth != outWidth || _poolHeight != outHeight;
+            needsResize = _replace || _poolWidth != outWidth || _poolHeight != outHeight;
         }
     }
 
@@ -234,6 +236,8 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         {
             Array.Copy(_slots, retired, HvRdpLimits.GpuTexturePoolSlots);
             Array.Copy(replacement, _slots, HvRdpLimits.GpuTexturePoolSlots);
+            _replace = false;
+            _blockedSince = null;
             _poolWidth = width;
             _poolHeight = height;
             _latestSlot = -1;
@@ -259,10 +263,11 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         int originY,
         int outWidth,
         int outHeight,
+        ulong nowMs,
         out Action[]? callbacksToInvoke)
     {
         callbacksToInvoke = null;
-        int chosen = AcquireSlot();
+        int chosen = AcquireSlot(nowMs);
         if (chosen < 0)
             return false;
 
@@ -299,10 +304,14 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         ulong rk = ++_nextMutexKey;
         ulong retk = ++_nextMutexKey;
         if (KeyedMutex_ReleaseSync(dstMutex, rk) != S_OK)
+        {
+            lock (_poolLock) InvalidateLocked();
             return false;
+        }
 
         lock (_poolLock)
         {
+            _blockedSince = null;
             ref PoolSlot dst = ref _slots[chosen];
             dst.ReadKey = rk;
             dst.ReturnKey = retk;
@@ -320,42 +329,59 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         return true;
     }
 
-    private int AcquireSlot()
-    {
-        int waitSlot = -1;
-        ulong returnKey = 0;
-        void* waitMutex = null;
+    internal static bool Abandoned(int status) => status == 0x80;
 
+    private void InvalidateLocked()
+    {
+        _replace = true;
+        _latestSlot = -1;
+        _gpuReadyForTake = false;
+    }
+
+    internal void ResetDevice(long adapter)
+    {
         lock (_poolLock)
         {
-            for (uint step = 0; step < HvRdpLimits.GpuTexturePoolSlots; step++)
+            InvalidateLocked();
+            ReleaseSlotArray(_slots);
+            Array.Clear(_slots);
+            _poolWidth = _poolHeight = 0;
+            _adapterLuid = adapter;
+            _epoch++;
+        }
+    }
+
+    private int AcquireSlot(ulong now)
+    {
+        lock (_poolLock)
+        {
+            if (_replace || _disposed) return -1;
+            for (uint step = 0; step < _slots.Length; step++)
             {
-                uint idx = (_lastPublishedSlot + 1u + step) % HvRdpLimits.GpuTexturePoolSlots;
+                int idx = (int)((_lastPublishedSlot + 1u + step) % _slots.Length);
                 ref PoolSlot slot = ref _slots[idx];
-                if (slot.KeyedMutex == null)
-                    continue;
-
+                if (slot.KeyedMutex == null) continue;
                 ulong key = slot.HandedOut ? slot.ReturnKey : slot.ExpectedAcquireKey;
-                if (KeyedMutex_AcquireSync(slot.KeyedMutex, key, 0) == S_OK)
+                int hr = KeyedMutex_AcquireSync(slot.KeyedMutex, key, 0);
+                if (hr == S_OK)
                 {
-                    if ((int)idx == _latestSlot)
-                        _gpuReadyForTake = false;
-                    return (int)idx;
+                    if (idx == _latestSlot) _gpuReadyForTake = false;
+                    return idx;
                 }
-
-                if (slot.HandedOut && waitSlot < 0)
+                if (Abandoned(hr) || Failed(hr))
                 {
-                    waitSlot = (int)idx;
-                    returnKey = slot.ReturnKey;
-                    waitMutex = slot.KeyedMutex;
+                    if (Abandoned(hr)) _ = KeyedMutex_ReleaseSync(slot.KeyedMutex, slot.ReturnKey);
+                    InvalidateLocked();
+                    return -1;
                 }
             }
+
+            // A renderer can discard a handle without ever opening its read key.
+            // Retire that generation instead of reclaiming a live consumer's texture.
+            if (_blockedSince is null || now < _blockedSince.Value) _blockedSince = now;
+            if (now - _blockedSince.Value >= 100) InvalidateLocked();
+            return -1;
         }
-
-        if (waitSlot >= 0 && waitMutex != null && KeyedMutex_AcquireSync(waitMutex, returnKey, 2) == S_OK)
-            return waitSlot;
-
-        return -1;
     }
 
     private static void ReleaseSlotArray(PoolSlot[] slots)

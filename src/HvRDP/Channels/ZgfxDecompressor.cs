@@ -91,6 +91,13 @@ internal sealed class ZgfxDecompressor
 
         if (descriptor == DescriptorSingle)
         {
+            if (s.Length > 0 && (s[0] & PacketCompressed) == 0)
+            {
+                if (s.Length - 1 > HvRdpLimits.MaxZgfxOutputBytes) return false;
+                output = s[1..];
+                HistoryRingWrite(output);
+                return true;
+            }
             if (!TryDecompressSegment(s, out int segBytes))
                 return false;
 

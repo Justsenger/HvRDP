@@ -54,14 +54,20 @@ public sealed class ClearCodecResetTests
             Assert.AreEqual((byte)218, previous[0]);
         }
         CollectionAssert.AreEqual(previous, Decode(provider, Band(1, 1, 0, shortHit), 1));
-        Assert.IsFalse(Accepts(0), "Only the first ClearCodec packet may signal a restart");
+        if (!restart)
+        {
+            // The immediately preceding column hit came from the previous encoder.
+            Assert.IsTrue(Accepts(0));
+            Assert.IsTrue(Accepts(1));
+        }
+        Assert.IsFalse(Accepts(0), "Only one sequence restart per confirmation");
         Assert.IsTrue(Accepts(2));
         channel.OnClose();
     }
 
     // Six-pixel columns with synthetic colors. Reproduce the slot numbers seen
     // immediately after a graphics reset on the two cursor paths.
-    private static byte[] Band(byte sequence, int columns, int repeat = -1, bool shortHit = false)
+    internal static byte[] Band(byte sequence, int columns, int repeat = -1, bool shortHit = false)
     {
         int literalCount = repeat < 0 ? columns : columns - 1;
         int length = 11 + literalCount * 20 + (repeat < 0 ? 0 : shortHit ? 3 : 2);

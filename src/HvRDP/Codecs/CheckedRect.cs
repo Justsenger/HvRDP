@@ -257,7 +257,8 @@ public sealed class Region16
             if (bandStartIdx >= bandCount && bandCount > 0)
             {
                 int prevBandStart = bandStartIdx - bandCount;
-                bool canMergeVertically = output[prevBandStart].Bottom == bandTop;
+                bool canMergeVertically = output[prevBandStart].Bottom == bandTop &&
+                    (prevBandStart == 0 || output[prevBandStart - 1].Top != output[prevBandStart].Top);
                 if (canMergeVertically)
                 {
                     int prevBandTop = output[prevBandStart].Top;

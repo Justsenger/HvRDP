@@ -17,7 +17,7 @@ public sealed class CodecGoldenParityTests
     [TestMethod]
     public void HvcapGoldenSuite_AllFiveSoftwareCodecs_Achieve100PercentSha256ZeroByteErrorParity()
     {
-        // Build deterministic wire packets & exact FreeRDP reference BGRA32 expected frames for all 5 codec families
+        // Build deterministic wire packets & independently calculated BGRA32 frames for all 5 codec families
         byte[] rlePacket = BuildDeterministicRle16Packet(out byte[] expectedRleBgra);
         byte[] planarPacket = BuildDeterministicPlanarYCoCgRlePacket(out byte[] expectedPlanarBgra);
         byte[] nscPacket = BuildDeterministicNsCodec420RlePacket(out byte[] expectedNscBgra);
@@ -132,7 +132,7 @@ public sealed class CodecGoldenParityTests
                 uint b5 = c & 0x1Fu;
                 int off = (y * 16 + x) * 4;
                 expectedBgra[off + 0] = (byte)Math.Min(255u, (b5 << 3) + (b5 >> 2));
-                expectedBgra[off + 1] = (byte)Math.Min(255u, (g6 << 2) + (g6 >> 3));
+                expectedBgra[off + 1] = (byte)(g6 * 4 + g6 / 16);
                 expectedBgra[off + 2] = (byte)Math.Min(255u, (r5 << 3) + (r5 >> 2));
                 expectedBgra[off + 3] = 0xFF;
             }
@@ -182,9 +182,10 @@ public sealed class CodecGoldenParityTests
                 short cg = (short)(sbyte)(cgSub[sIdx] << 2);
                 short t = (short)(yVal - cg);
                 int off = (y * w + x) * 4;
-                expectedBgra[off + 0] = ClampByte(t + co);
+                // This packet includes the alpha plane, so positive Co adds red.
+                expectedBgra[off + 0] = ClampByte(t - co);
                 expectedBgra[off + 1] = ClampByte(yVal + cg);
-                expectedBgra[off + 2] = ClampByte(t - co);
+                expectedBgra[off + 2] = ClampByte(t + co);
                 expectedBgra[off + 3] = aPlane[y * w + x];
             }
         }

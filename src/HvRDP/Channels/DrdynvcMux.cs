@@ -10,7 +10,7 @@ internal interface IDynamicChannelListener
     IDynamicChannelInstance? AcceptChannel(uint dynamicChannelId, Action<ReadOnlySpan<byte>> sendCallback);
 }
 
-internal interface ISingleInstanceChannel : IDynamicChannelListener, IDynamicChannelInstance { }
+internal interface ISingleInstanceChannel : IDynamicChannelListener { }
 
 internal interface IDynamicChannelInstance
 {
@@ -247,7 +247,7 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
         if (_listeners.TryGetValue(channelName, out var shared) && shared is ISingleInstanceChannel)
         {
             foreach (var old in _channels.Values)
-                if (ReferenceEquals(old.Instance, shared))
+                if (string.Equals(old.Name, shared.ChannelName, StringComparison.OrdinalIgnoreCase))
                     RetireChannel(old.Id);
         }
 

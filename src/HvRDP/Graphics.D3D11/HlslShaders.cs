@@ -1,7 +1,7 @@
 namespace HvRDP.Graphics.D3D11;
 
 /// <summary>
-/// Precompiled Direct3D 11 SM 4.0 DXBC shaders for full-range BT.709 NV12/AVC420/HEVC420,
+/// Precompiled Direct3D 11 SM 5.0 DXBC shaders for full-range BT.709 NV12/AVC420/HEVC420,
 /// AVC444 v1/v2 dual-stream chroma reconstruction, and GPU solid fills (zero runtime D3DCompiler dependency).
 /// </summary>
 internal static partial class HlslShaders

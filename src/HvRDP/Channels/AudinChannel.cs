@@ -8,7 +8,7 @@ namespace HvRDP.Channels;
 /// <c>64</c>-packet / <c>1 MiB</c> outbound capture queue, and maintains a generation + in-flight drain barrier on close
 /// that prevents use-after-close races across threads while avoiding self-deadlock on re-entrant close.
 /// </summary>
-internal sealed class AudinChannel : ISingleInstanceChannel, IHvRdpAudioInputEndpoint
+internal sealed class AudinChannel : ISingleInstanceChannel, IDynamicChannelInstance, IHvRdpAudioInputEndpoint
 {
     public const string DvcChannelName = "AUDIO_INPUT";
 

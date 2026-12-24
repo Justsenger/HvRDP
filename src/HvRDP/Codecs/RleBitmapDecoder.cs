@@ -197,43 +197,12 @@ internal sealed class RleBitmapDecoder
                     return false;
                 srcPos += advance;
 
-                if (firstLine)
+                if ((insertFgPel && runLength == 0) || !EnsurePixelCapacity(dstPos, dst.Length, runLength, pixelSize))
+                    return false;
+                for (int i = 0; i < runLength; i++)
                 {
-                    if (insertFgPel)
-                    {
-                        if (runLength <= 0 || !EnsurePixelCapacity(dstPos, dst.Length, 1, pixelSize))
-                            return false;
-                        WritePixel(dst, ref dstPos, pixelSize, fgPel);
-                        runLength--;
-                    }
-
-                    if (!EnsurePixelCapacity(dstPos, dst.Length, runLength, pixelSize))
-                        return false;
-
-                    for (int i = 0; i < runLength; i++)
-                        WritePixel(dst, ref dstPos, pixelSize, 0u);
-                }
-                else
-                {
-                    if (insertFgPel)
-                    {
-                        if (runLength <= 0 || dstPos < rowDelta || !EnsurePixelCapacity(dstPos, dst.Length, 1, pixelSize))
-                            return false;
-                        uint above = ReadPixelAt(dst, dstPos - rowDelta, pixelSize);
-                        WritePixel(dst, ref dstPos, pixelSize, above ^ fgPel);
-                        runLength--;
-                    }
-
-                    if (dstPos < rowDelta && runLength > 0)
-                        return false;
-                    if (!EnsurePixelCapacity(dstPos, dst.Length, runLength, pixelSize))
-                        return false;
-
-                    for (int i = 0; i < runLength; i++)
-                    {
-                        uint above = ReadPixelAt(dst, dstPos - rowDelta, pixelSize);
-                        WritePixel(dst, ref dstPos, pixelSize, above);
-                    }
+                    uint above = dstPos < rowDelta ? 0u : ReadPixelAt(dst, dstPos - rowDelta, pixelSize);
+                    WritePixel(dst, ref dstPos, pixelSize, insertFgPel && i == 0 ? above ^ fgPel : above);
                 }
 
                 insertFgPel = true;
@@ -263,20 +232,10 @@ internal sealed class RleBitmapDecoder
                     if (!EnsurePixelCapacity(dstPos, dst.Length, runLength, pixelSize))
                         return false;
 
-                    if (firstLine)
+                    for (int i = 0; i < runLength; i++)
                     {
-                        for (int i = 0; i < runLength; i++)
-                            WritePixel(dst, ref dstPos, pixelSize, fgPel);
-                    }
-                    else
-                    {
-                        if (dstPos < rowDelta && runLength > 0)
-                            return false;
-                        for (int i = 0; i < runLength; i++)
-                        {
-                            uint above = ReadPixelAt(dst, dstPos - rowDelta, pixelSize);
-                            WritePixel(dst, ref dstPos, pixelSize, above ^ fgPel);
-                        }
+                        uint above = dstPos < rowDelta ? 0u : ReadPixelAt(dst, dstPos - rowDelta, pixelSize);
+                        WritePixel(dst, ref dstPos, pixelSize, above ^ fgPel);
                     }
                     break;
                 }
@@ -345,7 +304,7 @@ internal sealed class RleBitmapDecoder
                     while (runLength > 8)
                     {
                         byte bitmask = src[srcPos++];
-                        if (!WriteFgBgImageChunk(dst, ref dstPos, rowDelta, pixelSize, bitmask, fgPel, cBits: 8, firstLine))
+                        if (!WriteFgBgImageChunk(dst, ref dstPos, rowDelta, pixelSize, bitmask, fgPel, cBits: 8))
                             return false;
                         runLength -= 8;
                     }
@@ -355,7 +314,7 @@ internal sealed class RleBitmapDecoder
                         if (srcPos >= src.Length)
                             return false;
                         byte bitmask = src[srcPos++];
-                        if (!WriteFgBgImageChunk(dst, ref dstPos, rowDelta, pixelSize, bitmask, fgPel, runLength, firstLine))
+                        if (!WriteFgBgImageChunk(dst, ref dstPos, rowDelta, pixelSize, bitmask, fgPel, runLength))
                             return false;
                     }
                     break;
@@ -384,7 +343,7 @@ internal sealed class RleBitmapDecoder
                 case SpecialFgBg1:
                 {
                     srcPos++;
-                    if (!WriteFgBgImageChunk(dst, ref dstPos, rowDelta, pixelSize, MaskSpecialFgBg1, fgPel, cBits: 8, firstLine))
+                    if (!WriteFgBgImageChunk(dst, ref dstPos, rowDelta, pixelSize, MaskSpecialFgBg1, fgPel, cBits: 8))
                         return false;
                     break;
                 }
@@ -392,7 +351,7 @@ internal sealed class RleBitmapDecoder
                 case SpecialFgBg2:
                 {
                     srcPos++;
-                    if (!WriteFgBgImageChunk(dst, ref dstPos, rowDelta, pixelSize, MaskSpecialFgBg2, fgPel, cBits: 8, firstLine))
+                    if (!WriteFgBgImageChunk(dst, ref dstPos, rowDelta, pixelSize, MaskSpecialFgBg2, fgPel, cBits: 8))
                         return false;
                     break;
                 }
@@ -431,35 +390,18 @@ internal sealed class RleBitmapDecoder
         int pixelSize,
         byte bitmask,
         uint fgPel,
-        int cBits,
-        bool firstLine)
+        int cBits)
     {
         if (cBits <= 0 || cBits > 8 || !EnsurePixelCapacity(dstPos, dst.Length, cBits, pixelSize))
             return false;
 
         byte mask = 0x01;
-        if (firstLine)
+        for (int i = 0; i < cBits; i++)
         {
-            for (int i = 0; i < cBits; i++)
-            {
-                uint pel = (bitmask & mask) != 0 ? fgPel : 0u;
-                WritePixel(dst, ref dstPos, pixelSize, pel);
-                mask <<= 1;
-            }
+            uint above = dstPos < rowDelta ? 0u : ReadPixelAt(dst, dstPos - rowDelta, pixelSize);
+            WritePixel(dst, ref dstPos, pixelSize, (bitmask & mask) != 0 ? above ^ fgPel : above);
+            mask <<= 1;
         }
-        else
-        {
-            if (dstPos < rowDelta)
-                return false;
-            for (int i = 0; i < cBits; i++)
-            {
-                uint above = ReadPixelAt(dst, dstPos - rowDelta, pixelSize);
-                uint pel = (bitmask & mask) != 0 ? (above ^ fgPel) : above;
-                WritePixel(dst, ref dstPos, pixelSize, pel);
-                mask <<= 1;
-            }
-        }
-
         return true;
     }
 
@@ -699,7 +641,7 @@ internal sealed class RleBitmapDecoder
                         uint b5 = c & 0x1Fu;
 
                         uint r8 = (r5 << 3) + (r5 >> 2);
-                        uint g8 = (g6 << 2) + (g6 >> 3);
+                        uint g8 = (g6 << 2) | (g6 >> 4);
                         uint b8 = (b5 << 3) + (b5 >> 2);
 
                         dRow[x * 4 + 0] = (byte)(b8 > 255u ? 255u : b8);

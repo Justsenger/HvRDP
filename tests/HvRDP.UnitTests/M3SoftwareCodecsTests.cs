@@ -45,7 +45,7 @@ public sealed class M3SoftwareCodecsTests
         AssertPixel(dst, 16, 2, 1, 0x44, 0x55, 0x66, 0xFF);
         AssertPixel(dst, 16, 3, 1, 0x77, 0x88, 0x99, 0xFF);
 
-        // 2) 16-bpp RGB565 exact FreeRDP color.c bit expansion:
+        // 2) 16-bpp RGB565 bit replication:
         //    r5=19, g6=41, b5=7 -> packed = (19 << 11) | (41 << 5) | 7 = 0x9D27
         ushort rgb565 = (19 << 11) | (41 << 5) | 7;
         byte[] rle16 = [(byte)((0x03 << 5) | 1), (byte)(rgb565 & 0xFF), (byte)(rgb565 >> 8)];
@@ -53,7 +53,7 @@ public sealed class M3SoftwareCodecsTests
         Assert.IsTrue(decoder.TryDecompressToBgra32(rle16, 1, 1, 16, dst16, 4, 0, 0, 1, 1));
         AssertPixel(dst16, 4, 0, 0,
             b: (byte)((7 << 3) + (7 >> 2)),
-            g: (byte)((41 << 2) + (41 >> 3)),
+            g: (byte)((41 << 2) | (41 >> 4)),
             r: (byte)((19 << 3) + (19 >> 2)),
             a: 0xFF);
 

@@ -249,7 +249,7 @@ internal sealed class PlanarDecoder
 
         // Pack [Cg, Co, Y, A] into temp matching planar_decompress_planes_raw
         DecompressPlanesRaw(planeY, planeCo, planeCg, planeA, useAlpha, temp, tempStep, srcWidth, srcHeight, flipVertical);
-        ConvertYCoCgToBgra(temp, tempStep, dst, dstStride, dstX, dstY, w, h, cll, useAlpha);
+        ConvertYCoCgToBgra(temp, tempStep, dst, dstStride, dstX, dstY, w, h, cll, alpha, useAlpha);
         return true;
     }
 
@@ -526,7 +526,7 @@ internal sealed class PlanarDecoder
         int width,
         int height,
         int cll,
-        bool withAlpha)
+        bool wireAlpha, bool withAlpha)
     {
         int cllShift = cll - 1;
         int simdLeftShift = 8 + cllShift;
@@ -566,6 +566,8 @@ internal sealed class PlanarDecoder
                         8);
                     Vector128<short> vY = Vector128.Create((ReadOnlySpan<short>)yBuf);
 
+                    // AYCoCg carries R-B. The destination may discard alpha independently.
+                    if (wireAlpha) vCo = -vCo;
                     Vector128<short> vT = vY - vCg;
                     Vector128<short> vB = Vector128.Min(Vector128.Max(vT + vCo, zero), max255);
                     Vector128<short> vG = Vector128.Min(Vector128.Max(vY + vCg, zero), max255);
@@ -592,6 +594,7 @@ internal sealed class PlanarDecoder
                 short cg = (short)(sbyte)(sRow[off + 0] << cllShift);
                 short co = (short)(sbyte)(sRow[off + 1] << cllShift);
                 short yVal = sRow[off + 2];
+                if (wireAlpha) co = (short)-co;
                 short t = (short)(yVal - cg);
 
                 dRow[off + 0] = ClampByte(t + co);

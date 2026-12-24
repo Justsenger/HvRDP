@@ -851,7 +851,18 @@ internal sealed class RemoteFxDecoder
         int destTop,
         Region16 invalidRegion)
     {
-        _ = dstHasAlpha;
+        var prior = (_decodedHeaders, _channelWidth, _channelHeight, _mode);
+        if (DecodeFrames(src, dst, dstStride, dstHasAlpha, dstWidth, dstHeight, destLeft, destTop, invalidRegion))
+            return true;
+        (_decodedHeaders, _channelWidth, _channelHeight, _mode) = prior;
+        _expectedDataBlock = WbtFrameBegin;
+        invalidRegion.Clear();
+        return false;
+    }
+
+    private bool DecodeFrames(ReadOnlySpan<byte> src, Span<byte> dst, int dstStride, bool dstHasAlpha,
+        int dstWidth, int dstHeight, int destLeft, int destTop, Region16 invalidRegion)
+    {
         invalidRegion.Clear();
         if (src.IsEmpty || dst.IsEmpty)
             return false;
@@ -864,7 +875,7 @@ internal sealed class RemoteFxDecoder
         int activeTiles = 0;
         int pos = 0;
 
-        while (src.Length - pos > 6)
+        while (src.Length - pos >= 6)
         {
             ushort blockType = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(pos, 2));
             uint blockLen = BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(pos + 2, 4));
@@ -1096,6 +1107,9 @@ internal sealed class RemoteFxDecoder
                     if (_expectedDataBlock != WbtFrameEnd)
                         return false;
                     _expectedDataBlock = WbtFrameBegin;
+                    if (!BlitFrame(dst, dstStride, dstHasAlpha, dstWidth, dstHeight, destLeft, destTop, invalidRegion, activeTiles))
+                        return false;
+                    activeTiles = 0;
                     break;
                 }
 
@@ -1104,6 +1118,12 @@ internal sealed class RemoteFxDecoder
             }
         }
 
+        return pos == src.Length && _expectedDataBlock == WbtFrameBegin;
+    }
+
+    private bool BlitFrame(Span<byte> dst, int dstStride, bool dstHasAlpha, int dstWidth, int dstHeight,
+        int destLeft, int destTop, Region16 invalidRegion, int activeTiles)
+    {
         // Clip decoded tiles against Region16(rects) and blit into dst without touching gap pixels.
         var clippingRects = new Region16();
         for (int i = 0; i < _rects.Count; i++)
@@ -1149,8 +1169,10 @@ internal sealed class RemoteFxDecoder
                 int rowBytes = w * 4;
                 for (int y = 0; y < h; y++)
                 {
-                    dt.Bgra.AsSpan((nYSrc + y) * 256 + nXSrc * 4, rowBytes)
-                      .CopyTo(dst.Slice((cur.Top + y) * dstStride + cur.Left * 4, rowBytes));
+                    var input = dt.Bgra.AsSpan((nYSrc + y) * 256 + nXSrc * 4, rowBytes);
+                    var output = dst.Slice((cur.Top + y) * dstStride + cur.Left * 4, rowBytes);
+                    if (!dstHasAlpha) input.CopyTo(output);
+                    else for (int x = 0; x < rowBytes; x += 4) input.Slice(x, 3).CopyTo(output[x..]);
                 }
 
                 invalidRegion.UnionRect(cur);
@@ -1354,6 +1376,20 @@ internal sealed class ProgressiveDecoder
         public readonly short[] SignCr = new short[4096];
 
         public readonly byte[] Bgra = new byte[64 * 64 * 4];
+
+        public void Inherit(ProgressiveTile previous)
+        {
+            Pass = previous.Pass;
+            YBitPos = previous.YBitPos;
+            CbBitPos = previous.CbBitPos;
+            CrBitPos = previous.CrBitPos;
+            previous.CurrentY.CopyTo(CurrentY, 0);
+            previous.CurrentCb.CopyTo(CurrentCb, 0);
+            previous.CurrentCr.CopyTo(CurrentCr, 0);
+            previous.SignY.CopyTo(SignY, 0);
+            previous.SignCb.CopyTo(SignCb, 0);
+            previous.SignCr.CopyTo(SignCr, 0);
+        }
     }
 
     private sealed class ProgressiveSurfaceContext
@@ -1379,9 +1415,19 @@ internal sealed class ProgressiveDecoder
             Tiles = new ProgressiveTile?[gridSize];
         }
 
+        public byte ContextFlags;
+        public readonly Dictionary<int, ProgressiveTile> Pending = [];
         public ProgressiveTile GetOrCreateTile(int zIdx)
         {
-            return Tiles[zIdx] ??= new ProgressiveTile();
+            var previous = Pending.GetValueOrDefault(zIdx) ?? Tiles[zIdx];
+            var tile = new ProgressiveTile();
+            if (previous != null)
+            {
+                tile.Inherit(previous);
+                FrameTiles.Remove(previous);
+            }
+            Pending[zIdx] = tile;
+            return tile;
         }
     }
 
@@ -1395,7 +1441,9 @@ internal sealed class ProgressiveDecoder
         public bool Mode;
     }
 
-    private readonly Dictionary<ushort, ProgressiveSurfaceContext> _surfaces = [];
+    private readonly Dictionary<(ushort Surface, uint Context), ProgressiveSurfaceContext> _surfaces = [];
+    internal int ContextCount => _surfaces.Count;
+    private readonly record struct Blit(ProgressiveTile Tile, HvRdpRect Rect, int SourceX, int SourceY);
     private readonly short[] _bufY = new short[4096];
     private readonly short[] _bufCb = new short[4096];
     private readonly short[] _bufCr = new short[4096];
@@ -1426,12 +1474,18 @@ internal sealed class ProgressiveDecoder
     {
         if (width <= 0 || height <= 0 || width > HvRdpLimits.MaxSurfaceDimension || height > HvRdpLimits.MaxSurfaceDimension)
             return;
-        _surfaces[surfaceId] = new ProgressiveSurfaceContext(surfaceId, width, height);
+        DeleteSurfaceContext(surfaceId);
     }
 
     public void DeleteSurfaceContext(ushort surfaceId)
     {
-        _ = _surfaces.Remove(surfaceId);
+        foreach (var key in _surfaces.Keys.Where(k => k.Surface == surfaceId).ToArray())
+            _surfaces.Remove(key);
+    }
+
+    public void DeleteEncodingContext(ushort surfaceId, uint contextId)
+    {
+        _surfaces.Remove((surfaceId, contextId));
     }
 
     public bool TryDecompress(
@@ -1445,7 +1499,7 @@ internal sealed class ProgressiveDecoder
         int surfaceHeight,
         int destX,
         int destY,
-        Region16 invalidRegion)
+        Region16 invalidRegion, uint contextId = 0)
     {
         invalidRegion.Clear();
         if (src.IsEmpty || dst.IsEmpty)
@@ -1453,27 +1507,53 @@ internal sealed class ProgressiveDecoder
         if (destX < 0 || destY < 0 || destX > ushort.MaxValue || destY > ushort.MaxValue)
             return false;
 
-        if (!_surfaces.TryGetValue(surfaceId, out ProgressiveSurfaceContext? surface) ||
+        var key = (surfaceId, contextId);
+        if (!_surfaces.TryGetValue(key, out ProgressiveSurfaceContext? surface) ||
             surface.Width != surfaceWidth || surface.Height != surfaceHeight)
         {
-            if (surfaceWidth <= 0 || surfaceHeight <= 0)
-                return false;
+            if (surfaceWidth <= 0 || surfaceHeight <= 0 || surfaceWidth > HvRdpLimits.MaxSurfaceDimension ||
+                surfaceHeight > HvRdpLimits.MaxSurfaceDimension ||
+                (surface is null && _surfaces.Count >= HvRdpLimits.MaxGfxSurfaces * 4)) return false;
             surface = new ProgressiveSurfaceContext(surfaceId, surfaceWidth, surfaceHeight);
-            _surfaces[surfaceId] = surface;
         }
 
-        // Each region owns its clip list. A later pass can mutate the same tile, so
-        // render each pass before decoding the next one. Stage multi-region updates
-        // until the whole stream has been accepted.
-        // A frame may split its tiles and clips across several surface updates.
-        // Keep previously decoded tiles eligible only within this surface and frame.
-        if (surface.FrameId != frameId)
-            surface.FrameTiles.Clear();
-        // Only a fully accepted stream may supply tiles to another update.
+        // Keep pre-update coefficients immutable. Each region references its own tile version.
+        if (surface.FrameId != frameId) surface.FrameTiles.Clear();
         surface.FrameId = null;
-        byte[]? staged = null;
-        Region16 damage = invalidRegion;
+        _contextFlags = surface.ContextFlags;
+        var draws = new List<Blit>();
+        try
+        {
+            if (!ParseFrame(src, surface, dst.Length, dstStride, destX, destY, draws)) return false;
+            foreach (var draw in draws)
+            {
+                var r = draw.Rect;
+                for (int y = 0; y < r.Height; y++)
+                {
+                    var input = draw.Tile.Bgra.AsSpan((draw.SourceY + y) * 256 + draw.SourceX * 4, r.Width * 4);
+                    var output = dst.Slice((r.Top + y) * dstStride + r.Left * 4, r.Width * 4);
+                    if (!dstHasAlpha) input.CopyTo(output);
+                    else for (int x = 0; x < output.Length; x += 4) input.Slice(x, 3).CopyTo(output[x..]);
+                }
+                invalidRegion.UnionRect(r);
+            }
+            foreach (var (index, tile) in surface.Pending) surface.Tiles[index] = tile;
+            surface.ContextFlags = _contextFlags;
+            surface.FrameId = frameId;
+            _surfaces[key] = surface;
+            return true;
+        }
+        finally
+        {
+            if (surface.FrameId is null) surface.FrameTiles.Clear();
+            surface.Pending.Clear();
+            _regionTiles.Clear();
+        }
+    }
 
+    private bool ParseFrame(ReadOnlySpan<byte> src, ProgressiveSurfaceContext surface, int dstLength,
+        int dstStride, int destX, int destY, List<Blit> draws)
+    {
         _state = 0;
         _regionRects.Clear();
         int pos = 0;
@@ -1546,13 +1626,7 @@ internal sealed class ProgressiveDecoder
                     if (_regionRects.Count == 0)
                         break;
                     surface.FrameTiles.UnionWith(_regionTiles);
-                    if (staged is null && src.Length - pos > 6)
-                    {
-                        staged = dst.ToArray();
-                        damage = new Region16();
-                    }
-                    if (!UpdateTiles(surface, staged is null ? dst : staged, dstStride,
-                            dstHasAlpha, destX, destY, damage))
+                    if (!UpdateTiles(surface, dstLength, dstStride, destX, destY, draws))
                         return false;
                     break;
                 }
@@ -1565,19 +1639,6 @@ internal sealed class ProgressiveDecoder
         if (pos != src.Length)
             return false;
 
-        if (staged is not null)
-        {
-            foreach (var rect in damage.Rectangles)
-            {
-                for (int y = rect.Top; y < rect.Bottom; y++)
-                {
-                    int start = y * dstStride + rect.Left * 4;
-                    staged.AsSpan(start, rect.Width * 4).CopyTo(dst[start..]);
-                }
-                invalidRegion.UnionRect(rect);
-            }
-        }
-        surface.FrameId = frameId;
         return true;
     }
 
@@ -1599,7 +1660,7 @@ internal sealed class ProgressiveDecoder
         ushort numTiles = BinaryPrimitives.ReadUInt16LittleEndian(sub[6..8]);
         uint tileDataSize = BinaryPrimitives.ReadUInt32LittleEndian(sub[8..12]);
 
-        if (tileSize != 64 || numRects < 1 || numQuant > 7)
+        if (tileSize != 64 || numRects < 1 || numQuant > _regionQuants.Length)
             return false;
 
         long rem = sub.Length - 12;
@@ -1647,6 +1708,9 @@ internal sealed class ProgressiveDecoder
                 Cb = ComponentQuant.Read(sub.Slice(off + 6, 5)),
                 Cr = ComponentQuant.Read(sub.Slice(off + 11, 5)),
             };
+            var prog = _regionProgQuants[i];
+            if (!prog.Y.AllInRange(0, 10) || !prog.Cb.AllInRange(0, 10) || !prog.Cr.AllInRange(0, 10))
+                return false;
             off += 16;
         }
 
@@ -1830,6 +1894,8 @@ internal sealed class ProgressiveDecoder
         tile.YBitPos = ComponentQuant.Add(in quantY, in prog.Y);
         tile.CbBitPos = ComponentQuant.Add(in quantCb, in prog.Cb);
         tile.CrBitPos = ComponentQuant.Add(in quantCr, in prog.Cr);
+        if (!tile.YBitPos.AllInRange(1, 16) || !tile.CbBitPos.AllInRange(1, 16) ||
+            !tile.CrBitPos.AllInRange(1, 16)) return false;
 
         ComponentQuant shiftY = tile.YBitPos;
         ComponentQuant shiftCb = tile.CbBitPos;
@@ -2062,8 +2128,8 @@ internal sealed class ProgressiveDecoder
         byte shift,
         byte numBits)
     {
-        if (numBits < 1 || shift >= 31)
-            return numBits < 1;
+        if (numBits == 0) return true;
+        if (numBits > 15 || shift >= 16) return false;
 
         long scale = 1L << shift;
         if (!state.NonLL)
@@ -2197,12 +2263,7 @@ internal sealed class ProgressiveDecoder
 
     private bool UpdateTiles(
         ProgressiveSurfaceContext surface,
-        Span<byte> dst,
-        int dstStride,
-        bool dstHasAlpha,
-        int destX,
-        int destY,
-        Region16 invalidRegion)
+        int dstLength, int dstStride, int destX, int destY, List<Blit> draws)
     {
         var clippingRects = new Region16();
         for (int i = 0; i < _regionRects.Count; i++)
@@ -2210,10 +2271,8 @@ internal sealed class ProgressiveDecoder
             var (rx, ry, rw, rh) = _regionRects[i];
             long cx = (long)destX + rx;
             long cy = (long)destY + ry;
-            long cr = cx + rw;
-            long cb = cy + rh;
-            if (cx > ushort.MaxValue || cy > ushort.MaxValue || cr > ushort.MaxValue || cb > ushort.MaxValue)
-                return false;
+            long cr = Math.Min(cx + rw, surface.Width);
+            long cb = Math.Min(cy + rh, surface.Height);
 
             if (cr > cx && cb > cy)
                 clippingRects.UnionRect(new HvRdpRect((int)cx, (int)cy, (int)cr, (int)cb));
@@ -2242,37 +2301,9 @@ internal sealed class ProgressiveDecoder
                 int w = r.Width;
                 int h = r.Height;
 
-                if (!CheckedRect.TryComputeBufferWindow(r.Left, r.Top, w, h, dstStride, dst.Length, out _, out _))
+                if (!CheckedRect.TryComputeBufferWindow(r.Left, r.Top, w, h, dstStride, dstLength, out _, out _))
                     return false;
-
-                // Match FREERDP_KEEP_DST_ALPHA in progressive.c:2478
-                if (!dstHasAlpha)
-                {
-                    int rowBytes = w * 4;
-                    for (int y = 0; y < h; y++)
-                    {
-                        Span<byte> dRow = dst.Slice((r.Top + y) * dstStride + r.Left * 4, rowBytes);
-                        tile.Bgra.AsSpan((nYSrc + y) * 256 + nXSrc * 4, rowBytes).CopyTo(dRow);
-                        for (int x = 0; x < w; x++)
-                            dRow[x * 4 + 3] = 0xFF;
-                    }
-                }
-                else
-                {
-                    for (int y = 0; y < h; y++)
-                    {
-                        ReadOnlySpan<byte> sRow = tile.Bgra.AsSpan((nYSrc + y) * 256 + nXSrc * 4, w * 4);
-                        Span<byte> dRow = dst.Slice((r.Top + y) * dstStride + r.Left * 4, w * 4);
-                        for (int x = 0; x < w; x++)
-                        {
-                            dRow[x * 4 + 0] = sRow[x * 4 + 0];
-                            dRow[x * 4 + 1] = sRow[x * 4 + 1];
-                            dRow[x * 4 + 2] = sRow[x * 4 + 2];
-                        }
-                    }
-                }
-
-                invalidRegion.UnionRect(r);
+                draws.Add(new Blit(tile, r, nXSrc, nYSrc));
             }
         }
 

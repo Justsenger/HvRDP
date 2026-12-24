@@ -33,9 +33,18 @@ internal sealed class ClearCodecDecoder
         public byte[]? Pixels; // BGRA32 (4 bytes/pixel)
     }
 
-    private readonly GlyphEntry[] _glyphCache = new GlyphEntry[GlyphCacheSize];
-    private readonly VBarEntry[] _vBarStorage = new VBarEntry[VBarCacheSize];
-    private readonly VBarEntry[] _shortVBarStorage = new VBarEntry[ShortVBarCacheSize];
+    private GlyphEntry[] _glyphCache = new GlyphEntry[GlyphCacheSize];
+    private VBarEntry[] _vBarStorage = new VBarEntry[VBarCacheSize];
+    private VBarEntry[] _shortVBarStorage = new VBarEntry[ShortVBarCacheSize];
+    private readonly Dictionary<int, VBarEntry> _undo = [];
+    private bool _started;
+
+    private void SaveBar(int index, bool small)
+    {
+        var entries = small ? _shortVBarStorage : _vBarStorage;
+        if (_undo.TryAdd(small ? ~index : index, entries[index]))
+            entries[index] = default;
+    }
     private readonly NsCodecDecoder _nsc = new();
     private byte[] _residualScratch = [];
     private uint _seqNumber;
@@ -47,7 +56,7 @@ internal sealed class ClearCodecDecoder
 
     public void Reset()
     {
-        _firstAfterQualityConfirm = false;
+        _started = _firstAfterQualityConfirm = false;
         _seqNumber = 0;
         _vBarCursor = 0;
         _shortVBarCursor = 0;
@@ -94,27 +103,48 @@ internal sealed class ClearCodecDecoder
         if (dstWidth <= 0 || dstHeight <= 0 || dstX < 0 || dstY < 0 || dstX > dstWidth || dstY > dstHeight)
             return false;
 
-        int pos = 0;
-        byte glyphFlags = src[pos++];
-        byte pktSeq = src[pos++];
+        byte sequence = src[1];
+        bool restart = _firstAfterQualityConfirm && sequence == 0;
+        if (!restart && _started && sequence != _seqNumber) return false;
 
-        // A confirmed quality change can restart the encoder without RESETGRAPHICS.
-        // Only the first packet can signal a restart. A continuing sequence keeps its caches.
-        if (_firstAfterQualityConfirm)
+        var old = (_glyphCache, _vBarStorage, _shortVBarStorage, _vBarCursor, _shortVBarCursor);
+        if (restart)
         {
-            _firstAfterQualityConfirm = false;
-            if (pktSeq == 0 && _seqNumber != 0)
-                Reset();
+            _glyphCache = new GlyphEntry[GlyphCacheSize];
+            _vBarStorage = new VBarEntry[VBarCacheSize];
+            _shortVBarStorage = new VBarEntry[ShortVBarCacheSize];
+            _vBarCursor = _shortVBarCursor = 0;
         }
+        bool committed = false;
+        try
+        {
+            if (!DecodePacket(src, width, height, dst, dstStride, dstHasAlpha, dstX, dstY, dstWidth, dstHeight))
+                return false;
+            _seqNumber = (uint)((sequence + 1) & 255);
+            _started = committed = true;
+            if (restart) _firstAfterQualityConfirm = false;
+            return true;
+        }
+        finally
+        {
+            if (!committed)
+            {
+                foreach (var (slot, entry) in _undo)
+                {
+                    if (slot < 0) _shortVBarStorage[~slot] = entry;
+                    else _vBarStorage[slot] = entry;
+                }
+                (_glyphCache, _vBarStorage, _shortVBarStorage, _vBarCursor, _shortVBarCursor) = old;
+            }
+            _undo.Clear();
+        }
+    }
 
-        if (_seqNumber == 0 && pktSeq != 0)
-            _seqNumber = pktSeq;
-
-        if (pktSeq != _seqNumber)
-            return false;
-
-        _seqNumber = (uint)((pktSeq + 1) & 0xFF);
-
+    private bool DecodePacket(ReadOnlySpan<byte> src, int width, int height, Span<byte> dst,
+        int dstStride, bool dstHasAlpha, int dstX, int dstY, int dstWidth, int dstHeight)
+    {
+        int pos = 2;
+        byte glyphFlags = src[0];
         if ((glyphFlags & FlagCacheReset) != 0)
         {
             // Match clear_reset_vbar_storage(clear, FALSE): reset cursors while keeping allocated dummy buffers if referenced.
@@ -161,11 +191,6 @@ internal sealed class ClearCodecDecoder
             }
             else
             {
-                ref GlyphEntry slot = ref _glyphCache[glyphIndex];
-                slot.Count = 0;
-                int requiredBytes = glyphPixels * 4;
-                if (slot.Pixels is null || slot.Pixels.Length < requiredBytes)
-                    slot.Pixels = new byte[requiredBytes];
                 populateGlyphIndex = glyphIndex;
             }
         }
@@ -210,7 +235,7 @@ internal sealed class ClearCodecDecoder
                 width,
                 height,
                 dst,
-                dstStride,
+                dstStride, dstHasAlpha,
                 dstX,
                 dstY,
                 dstWidth,
@@ -242,9 +267,7 @@ internal sealed class ClearCodecDecoder
 
         if (populateGlyphIndex >= 0)
         {
-            ref GlyphEntry slot = ref _glyphCache[populateGlyphIndex];
-            if (slot.Pixels is null)
-                return false;
+            var slot = new GlyphEntry { Pixels = new byte[width * height * 4] };
 
             int glyphStep = width * 4;
             int copyW = Math.Min(width, dstWidth);
@@ -274,6 +297,7 @@ internal sealed class ClearCodecDecoder
             }
 
             slot.Count = copyW * copyH;
+            _glyphCache[populateGlyphIndex] = slot;
         }
 
         return true;
@@ -363,7 +387,7 @@ internal sealed class ClearCodecDecoder
         int width,
         int height,
         Span<byte> dst,
-        int dstStride,
+        int dstStride, bool dstHasAlpha,
         int dstX,
         int dstY,
         int dstWidth,
@@ -429,6 +453,7 @@ internal sealed class ClearCodecDecoder
                         return false;
 
                     shortIndex = _shortVBarCursor;
+                    SaveBar(shortIndex, true);
                     ref VBarEntry shortEntry = ref _shortVBarStorage[shortIndex];
                     EnsureVBarCapacity(ref shortEntry, vBarShortPixelCount);
                     shortEntry.Count = vBarShortPixelCount;
@@ -452,6 +477,7 @@ internal sealed class ClearCodecDecoder
                     ref VBarEntry hitEntry = ref _vBarStorage[vBarIndex];
                     if (hitEntry.Pixels is null || hitEntry.Pixels.Length == 0)
                     {
+                        SaveBar(vBarIndex, false);
                         EnsureVBarCapacity(ref hitEntry, vBarHeight);
                         hitEntry.Count = vBarHeight;
                     }
@@ -464,6 +490,7 @@ internal sealed class ClearCodecDecoder
                 if (vBarUpdate)
                 {
                     vBarIndex = _vBarCursor;
+                    SaveBar(vBarIndex, false);
                     ref VBarEntry entry = ref _vBarStorage[vBarIndex];
                     EnsureVBarCapacity(ref entry, vBarHeight);
                     entry.Count = vBarHeight;
@@ -506,6 +533,7 @@ internal sealed class ClearCodecDecoder
                 ref VBarEntry finalEntry = ref _vBarStorage[vBarIndex];
                 if (finalEntry.Count != vBarHeight)
                 {
+                    _undo.TryAdd(vBarIndex, finalEntry);
                     EnsureVBarCapacity(ref finalEntry, vBarHeight);
                     finalEntry.Count = vBarHeight;
                 }
@@ -513,25 +541,22 @@ internal sealed class ClearCodecDecoder
                 int xDstRel = dstX + xStart;
                 int yDstRel = dstY + yStart;
 
-                if (i < width)
+                if (xStart + i < width && xDstRel + i < dstWidth && yStart < height && yDstRel < dstHeight)
                 {
-                    int count = Math.Min(finalEntry.Count, height);
+                    int count = Math.Min(finalEntry.Count, Math.Min(height - yStart, dstHeight - yDstRel));
                     int colX = xDstRel + i;
-                    if (colX >= dstWidth)
-                        return false;
 
                     ReadOnlySpan<byte> srcPixels = finalEntry.Pixels!;
                     for (int y = 0; y < count; y++)
                     {
                         int rowY = yDstRel + y;
-                        if (rowY >= dstHeight)
-                            return false;
 
                         int dstOff = rowY * dstStride + colX * 4;
                         if (dstOff < 0 || dstOff + 4 > dst.Length)
                             return false;
 
-                        srcPixels.Slice(y * 4, 4).CopyTo(dst.Slice(dstOff, 4));
+                        srcPixels.Slice(y * 4, 3).CopyTo(dst[dstOff..]);
+                        if (!dstHasAlpha) dst[dstOff + 3] = 255;
                     }
                 }
             }
@@ -571,8 +596,8 @@ internal sealed class ClearCodecDecoder
 
             int xDstRel = dstX + xStart;
             int yDstRel = dstY + yStart;
-            if ((long)xDstRel + subW > dstWidth || (long)yDstRel + subH > dstHeight)
-                return false;
+            int visibleW = Math.Min((int)subW, dstWidth - xDstRel);
+            int visibleH = Math.Min((int)subH, dstHeight - yDstRel);
             if ((long)xStart + subW > width || (long)yStart + subH > height)
                 return false;
 
@@ -586,17 +611,17 @@ internal sealed class ClearCodecDecoder
                     long expected = (long)subW * subH * 3L;
                     if (payload.Length != expected)
                         return false;
-                    if (subW > 0 && subH > 0)
+                    if (visibleW > 0 && visibleH > 0)
                     {
-                        if (!CheckedRect.TryComputeBufferWindow(xDstRel, yDstRel, subW, subH, dstStride, dst.Length, out _, out _))
+                        if (!CheckedRect.TryComputeBufferWindow(xDstRel, yDstRel, visibleW, visibleH, dstStride, dst.Length, out _, out _))
                             return false;
 
                         int srcStep = subW * 3;
-                        for (int y = 0; y < subH; y++)
+                        for (int y = 0; y < visibleH; y++)
                         {
                             ReadOnlySpan<byte> sRow = payload.Slice(y * srcStep, srcStep);
-                            Span<byte> dRow = dst.Slice((yDstRel + y) * dstStride + xDstRel * 4, subW * 4);
-                            for (int x = 0; x < subW; x++)
+                            Span<byte> dRow = dst.Slice((yDstRel + y) * dstStride + xDstRel * 4, visibleW * 4);
+                            for (int x = 0; x < visibleW; x++)
                             {
                                 dRow[x * 4 + 0] = sRow[x * 3 + 0];
                                 dRow[x * 4 + 1] = sRow[x * 3 + 1];
@@ -631,7 +656,7 @@ internal sealed class ClearCodecDecoder
 
                 case 2: // RLEX
                 {
-                    if (!DecompressSubcodecRlex(payload, subW, subH, dst, dstStride, xDstRel, yDstRel, dstWidth, dstHeight))
+                    if (!DecompressSubcodecRlex(payload, subW, subH, dst, dstStride, xDstRel, yDstRel, dstWidth, dstHeight, dstHasAlpha))
                         return false;
                     break;
                 }
@@ -653,7 +678,7 @@ internal sealed class ClearCodecDecoder
         int xDstRel,
         int yDstRel,
         int dstWidth,
-        int dstHeight)
+        int dstHeight, bool dstHasAlpha)
     {
         if (src.IsEmpty || width <= 0 || height <= 0)
             return false;
@@ -732,7 +757,9 @@ internal sealed class ClearCodecDecoder
                     int off = (yDstRel + y) * dstStride + (xDstRel + x) * 4;
                     if (off < 0 || off + 4 > dst.Length)
                         return false;
+                    byte alpha = dst[off + 3];
                     BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(off, 4), runColor);
+                    if (dstHasAlpha) dst[off + 3] = alpha;
                 }
 
                 if (++x >= width)
@@ -759,7 +786,9 @@ internal sealed class ClearCodecDecoder
                     int off = (yDstRel + y) * dstStride + (xDstRel + x) * 4;
                     if (off < 0 || off + 4 > dst.Length)
                         return false;
+                    byte alpha = dst[off + 3];
                     BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(off, 4), ccolor);
+                    if (dstHasAlpha) dst[off + 3] = alpha;
                 }
 
                 if (++x >= width)

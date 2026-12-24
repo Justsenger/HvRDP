@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using static HvRDP.Graphics.D3D11.D3D11ComInterop;
 
 namespace HvRDP;
 
@@ -26,6 +27,7 @@ internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncD
 
     private void Pump()
     {
+        bool initialized = EnsureLoaded() && CoInitializeEx(COINIT_MULTITHREADED) is S_OK or S_FALSE;
         try
         {
             foreach (var resume in _next.GetConsumingEnumerable())
@@ -35,6 +37,10 @@ internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncD
         catch (Exception error)
         {
             _done.SetException(error);
+        }
+        finally
+        {
+            if (initialized) CoUninitialize();
         }
     }
 

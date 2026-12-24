@@ -228,6 +228,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
             return -1;
 
         ReadOnlySpan<byte> stripped = StripLeadingH264Aud(annexB);
+        if (stripped.IsEmpty) return 0;
         if (!_initialized && !_failed)
         {
             if (!InitDxgiMft(dxgiManager, surfWidth, surfHeight, isHevc: false))
@@ -237,15 +238,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
         if (_mft == null || _failed)
             return -1;
 
-        ulong pts = _ptsCounter;
-        _ptsCounter += 166667;
-        if (!FeedH264Sample(stripped, pts))
-        {
-            FailAndRelease();
-            return -1;
-        }
-
-        return DrainDecodedOutput(d3dDevice, d3dContext, ref dstTex, stripped, isHevc: false);
+        return ProcessFrame(d3dDevice, d3dContext, ref dstTex, stripped, false);
     }
 
     /// <summary>
@@ -263,7 +256,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
     {
         if (annexB.IsEmpty || d3dDevice == null || d3dContext == null || dxgiManager == null)
             return -1;
-
+        if (GetLeadingHevcAudLength(annexB) == annexB.Length) return 0;
         if (!_initialized && !_failed)
         {
             if (!InitDxgiMft(dxgiManager, surfWidth, surfHeight, isHevc: true))
@@ -273,15 +266,67 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
         if (_mft == null || _failed)
             return -1;
 
-        ulong pts = _ptsCounter;
-        _ptsCounter += 166667;
-        if (!FeedHevcSample(annexB, pts))
-        {
-            FailAndRelease();
-            return -1;
-        }
+        return ProcessFrame(d3dDevice, d3dContext, ref dstTex, annexB, true);
+    }
 
-        return DrainDecodedOutput(d3dDevice, d3dContext, ref dstTex, annexB, isHevc: true);
+    private const int NotAccepting = unchecked((int)0xC00D36B5);
+    private bool _backPressure;
+
+    internal enum OutputStep { NeedInput, Copied, Retry, Failed }
+    internal interface IOutputSource { OutputStep Read(); }
+
+    // A transform may release several delayed pictures after accepting a single sample.
+    // The surface must contain the last one when we return to the compositor.
+    internal static int Drain<T>(ref T source) where T : IOutputSource, allows ref struct
+    {
+        int copied = 0;
+        for (int attempt = 0; attempt < 72; attempt++)
+        {
+            switch (source.Read())
+            {
+                case OutputStep.NeedInput: return copied == 0 ? 0 : 1;
+                case OutputStep.Copied:
+                    if (++copied > 64) return -1;
+                    break;
+                case OutputStep.Retry: break;
+                default: return -1;
+            }
+        }
+        return -1;
+    }
+
+    internal static bool CanRetry(int hr, int attempts) => hr == NotAccepting && attempts < 2;
+
+    private bool Submit(void* sample)
+    {
+        int status = Transform_ProcessInput(_mft, 0, sample, 0);
+        _backPressure = status == NotAccepting;
+        return !_backPressure && Succeeded(ObserveResult(status));
+    }
+
+    private int ProcessFrame(void* device, void* context, ref Nv12GpuTexture target,
+        ReadOnlySpan<byte> data, bool hevc)
+    {
+        int produced = 0;
+        for (int attempt = 0; ; attempt++)
+        {
+            _backPressure = false;
+            bool accepted = hevc ? FeedHevcSample(data, _ptsCounter) : FeedH264Sample(data, _ptsCounter);
+            if (accepted)
+            {
+                _ptsCounter += 166667;
+                int last = DrainDecodedOutput(device, context, ref target, data, hevc);
+                return last < 0 ? -1 : Math.Max(produced, last);
+            }
+            if (!CanRetry(_backPressure ? NotAccepting : E_FAIL, attempt))
+            {
+                FailAndRelease();
+                return -1;
+            }
+            int drained = DrainDecodedOutput(device, context, ref target, default, hevc);
+            if (drained < 0) return -1;
+            produced |= drained;
+        }
     }
 
     private bool InitDxgiMft(void* dxgiManager, uint surfW, uint surfH, bool isHevc)
@@ -289,99 +334,83 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
         if (!IsMediaFoundationLoaded || dxgiManager == null)
             return false;
 
-        int coHr = CoInitializeEx(COINIT_MULTITHREADED);
-        bool didCo = coHr is S_OK or S_FALSE;
-        void* mft = null;
+        if (isHevc) return ActivateHevcDecoderMft(this, dxgiManager, surfW, surfH) != null;
+        if (Failed(ObserveResult(CoCreateInstance(CLSID_CMSH264DecoderMFT, CLSCTX_INPROC_SERVER,
+                IID_IMFTransform, out void* mft))) || mft == null) return false;
+        return ConfigureMft(mft, dxgiManager, surfW, surfH, false);
+    }
 
-        try
+    private bool ConfigureMft(void* mft, void* dxgiManager, uint surfW, uint surfH, bool isHevc)
+    {
+        // Set CODECAPI_AVLowLatencyMode = 1 via both IMFAttributes (required for HEVCVideoExtension)
+        // and ICodecAPI BEFORE MFT_MESSAGE_SET_D3D_MANAGER.
+        if (Succeeded(Transform_GetAttributes(mft, out void* attr)) && attr != null)
         {
-            if (isHevc)
-            {
-                mft = ActivateHevcDecoderMft();
-                if (mft == null)
-                    return false;
-            }
-            else
-            {
-                if (Failed(ObserveResult(CoCreateInstance(CLSID_CMSH264DecoderMFT, CLSCTX_INPROC_SERVER, IID_IMFTransform, out mft))) || mft == null)
-                    return false;
-            }
-
-            // Set CODECAPI_AVLowLatencyMode = 1 via both IMFAttributes (required for HEVCVideoExtension)
-            // and ICodecAPI BEFORE MFT_MESSAGE_SET_D3D_MANAGER.
-            if (Succeeded(Transform_GetAttributes(mft, out void* attr)) && attr != null)
-            {
-                _ = Attributes_SetUINT32(attr, CODECAPI_AVLowLatencyMode, 1u);
-                SafeRelease(ref attr);
-            }
-
-            if (Succeeded(QueryInterface(mft, IID_ICodecAPI, out void* codecApi)) && codecApi != null)
-            {
-                _ = CodecApi_SetUint32(codecApi, CODECAPI_AVLowLatencyMode, 1u);
-                SafeRelease(ref codecApi);
-            }
-
-            if (Failed(ObserveResult(Transform_ProcessMessage(mft, MFT_MESSAGE_SET_D3D_MANAGER, (nuint)dxgiManager))))
-            {
-                SafeRelease(ref mft);
-                return false;
-            }
-
-            if (Failed(ObserveResult(MFCreateMediaType(out void* inType))) || inType == null)
-            {
-                SafeRelease(ref mft);
-                return false;
-            }
-
-            uint alignMask = isHevc ? 7u : 15u;
-            uint initW = surfW != 0 ? ((surfW + alignMask) & ~alignMask) : 64u;
-            uint initH = surfH != 0 ? ((surfH + alignMask) & ~alignMask) : 64u;
-
-            _ = Attributes_SetGUID(inType, MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            _ = Attributes_SetGUID(inType, MF_MT_SUBTYPE, isHevc ? MFVideoFormat_HEVC : MFVideoFormat_H264);
-            _ = Attributes_SetUINT32(inType, MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-            _ = Attributes_SetUINT64(inType, MF_MT_FRAME_SIZE, ((ulong)initW << 32) | initH);
-
-            int hr = Transform_SetInputType(mft, 0, inType, 0);
-            SafeRelease(ref inType);
-            if (Failed(ObserveResult(hr)))
-            {
-                SafeRelease(ref mft);
-                return false;
-            }
-
-            uint outW = initW;
-            uint outH = initH;
-            if (!SetMftNv12Output(mft, ref outW, ref outH))
-            {
-                SafeRelease(ref mft);
-                return false;
-            }
-
-            _ = Transform_GetOutputStreamInfo(mft, 0, out MFT_OUTPUT_STREAM_INFO osi);
-            _providerSuppliesSamples = (osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
-            if (!_providerSuppliesSamples)
-            {
-                if (Failed(ObserveResult(MFCreateSample(out _allocOutSample))) || _allocOutSample == null)
-                {
-                    SafeRelease(ref mft);
-                    return false;
-                }
-            }
-
-            _ = Transform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-            _ = Transform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-            _mft = mft;
-            _outWidth = outW;
-            _outHeight = outH;
-            _initialized = true;
-            return true;
+            _ = Attributes_SetUINT32(attr, CODECAPI_AVLowLatencyMode, 1u);
+            SafeRelease(ref attr);
         }
-        finally
+
+        if (Succeeded(QueryInterface(mft, IID_ICodecAPI, out void* codecApi)) && codecApi != null)
         {
-            if (didCo)
-                CoUninitialize();
+            _ = CodecApi_SetUint32(codecApi, CODECAPI_AVLowLatencyMode, 1u);
+            SafeRelease(ref codecApi);
         }
+
+        if (Failed(ObserveResult(Transform_ProcessMessage(mft, MFT_MESSAGE_SET_D3D_MANAGER, (nuint)dxgiManager))))
+        {
+            SafeRelease(ref mft);
+            return false;
+        }
+
+        if (Failed(ObserveResult(MFCreateMediaType(out void* inType))) || inType == null)
+        {
+            SafeRelease(ref mft);
+            return false;
+        }
+
+        uint alignMask = isHevc ? 7u : 15u;
+        uint initW = surfW != 0 ? ((surfW + alignMask) & ~alignMask) : 64u;
+        uint initH = surfH != 0 ? ((surfH + alignMask) & ~alignMask) : 64u;
+
+        _ = Attributes_SetGUID(inType, MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        _ = Attributes_SetGUID(inType, MF_MT_SUBTYPE, isHevc ? MFVideoFormat_HEVC : MFVideoFormat_H264);
+        _ = Attributes_SetUINT32(inType, MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        _ = Attributes_SetUINT64(inType, MF_MT_FRAME_SIZE, ((ulong)initW << 32) | initH);
+
+        int hr = Transform_SetInputType(mft, 0, inType, 0);
+        SafeRelease(ref inType);
+        if (Failed(ObserveResult(hr)))
+        {
+            SafeRelease(ref mft);
+            return false;
+        }
+
+        uint outW = initW;
+        uint outH = initH;
+        if (!SetMftNv12Output(mft, ref outW, ref outH))
+        {
+            SafeRelease(ref mft);
+            return false;
+        }
+
+        _ = Transform_GetOutputStreamInfo(mft, 0, out MFT_OUTPUT_STREAM_INFO osi);
+        _providerSuppliesSamples = (osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
+        if (!_providerSuppliesSamples)
+        {
+            if (Failed(ObserveResult(MFCreateSample(out _allocOutSample))) || _allocOutSample == null)
+            {
+                SafeRelease(ref mft);
+                return false;
+            }
+        }
+
+        _ = Transform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        _ = Transform_ProcessMessage(mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        _mft = mft;
+        _outWidth = outW;
+        _outHeight = outH;
+        _initialized = true;
+        return true;
     }
 
     private bool SetMftNv12Output(void* mft, ref uint outW, ref uint outH)
@@ -410,7 +439,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
         return false;
     }
 
-    private static void* ActivateHevcDecoderMft()
+    private static void* ActivateHevcDecoderMft(DxgiVideoMftDecoder? owner = null, void* manager = null, uint width = 0, uint height = 0)
     {
         if (!HasMftEnumEx)
             return null;
@@ -437,7 +466,17 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
         for (uint i = 0; i < count; i++)
         {
             if (mft == null && activates[i] != null)
-                _ = Activate_ActivateObject(activates[i], IID_IMFTransform, out mft);
+            {
+                int status = Activate_ActivateObject(activates[i], IID_IMFTransform, out mft);
+                if (Failed(status)) SafeRelease(ref mft);
+                else if (mft != null && owner != null && !owner.ConfigureMft(mft, manager, width, height, true))
+                {
+                    // ConfigureMft consumed and released this incompatible candidate.
+                    mft = null;
+                    SafeRelease(ref owner._allocOutSample);
+                    owner.FirstFailureHResult = null;
+                }
+            }
             ReleaseRaw(activates[i]);
         }
 
@@ -467,7 +506,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
             _ = Sample_SetSampleTime(samp, (long)pts);
             _ = Sample_SetSampleDuration(samp, 166667);
 
-            return Succeeded(ObserveResult(Transform_ProcessInput(_mft, 0, samp, 0)));
+            return Submit(samp);
         }
         finally
         {
@@ -510,7 +549,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
             _ = Sample_SetSampleTime(samp, (long)pts);
             _ = Sample_SetSampleDuration(samp, 166667);
 
-            if (Succeeded(ObserveResult(Transform_ProcessInput(_mft, 0, samp, 0))))
+            if (Submit(samp))
             {
                 _hevcAudSent = true;
                 return true;
@@ -531,99 +570,104 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
         ReadOnlySpan<byte> retryPayload,
         bool isHevc)
     {
-        bool sawStreamChange = false;
-        bool retriedInitial = false;
+        var source = new TransformOutput(this, d3dDevice, d3dContext, ref dstTex, retryPayload, isHevc);
+        int result = Drain(ref source);
+        if (result < 0) FailAndRelease();
+        return result;
+    }
 
-        for (int iter = 0; iter < 12; iter++)
+    private ref struct TransformOutput(DxgiVideoMftDecoder decoder, void* device, void* context,
+        ref Nv12GpuTexture target, ReadOnlySpan<byte> payload, bool hevc) : IOutputSource
+    {
+        private readonly ref Nv12GpuTexture _target = ref target;
+        private readonly ReadOnlySpan<byte> _payload = payload;
+        private bool _changed, _retried;
+        public OutputStep Read() => decoder.ReadOutput(device, context, ref _target, _payload, hevc,
+            ref _changed, ref _retried);
+    }
+
+    private OutputStep ReadOutput(void* d3dDevice, void* d3dContext, ref Nv12GpuTexture dstTex,
+        ReadOnlySpan<byte> retryPayload, bool isHevc, ref bool sawStreamChange, ref bool retriedInitial)
+    {
+        MFT_OUTPUT_DATA_BUFFER odb = new()
         {
-            MFT_OUTPUT_DATA_BUFFER odb = new()
-            {
-                dwStreamID = 0,
-                pSample = _providerSuppliesSamples ? null : _allocOutSample,
-                dwStatus = 0,
-                pEvents = null,
-            };
+            dwStreamID = 0,
+            pSample = _providerSuppliesSamples ? null : _allocOutSample,
+            dwStatus = 0,
+            pEvents = null,
+        };
 
-            int hr = Transform_ProcessOutput(_mft, 0, 1, &odb, out _);
-            SafeRelease(ref odb.pEvents);
+        int hr = Transform_ProcessOutput(_mft, 0, 1, &odb, out _);
+        SafeRelease(ref odb.pEvents);
+        if (_providerSuppliesSamples && (hr == MF_E_TRANSFORM_STREAM_CHANGE || hr == MF_E_TRANSFORM_NEED_MORE_INPUT))
+            SafeRelease(ref odb.pSample);
 
-            if (hr == MF_E_TRANSFORM_STREAM_CHANGE)
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE)
+        {
+            uint nw = _outWidth;
+            uint nh = _outHeight;
+            if (!SetMftNv12Output(_mft, ref nw, ref nh))
             {
-                uint nw = _outWidth;
-                uint nh = _outHeight;
-                if (!SetMftNv12Output(_mft, ref nw, ref nh))
-                {
-                    FailAndRelease();
-                    return -1;
-                }
-                _outWidth = nw;
-                _outHeight = nh;
-                sawStreamChange = true;
-                continue;
+                return OutputStep.Failed;
             }
-
-            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
-            {
-                if (_outputCount == 0 && sawStreamChange && !retriedInitial)
-                {
-                    retriedInitial = true;
-                    bool reFed = isHevc
-                        ? FeedHevcSample(retryPayload, _ptsCounter)
-                        : FeedH264Sample(retryPayload, _ptsCounter);
-                    if (reFed)
-                    {
-                        _ptsCounter += 166667;
-                        continue;
-                    }
-                    FailAndRelease();
-                    return -1;
-                }
-                return 0;
-            }
-
-            if (Failed(ObserveResult(hr)) || odb.pSample == null)
-            {
-                if (_providerSuppliesSamples)
-                    SafeRelease(ref odb.pSample);
-                FailAndRelease();
-                return -1;
-            }
-
-            void* obuf = null;
-            void* dxgiBuf = null;
-            void* decTex = null;
-            bool copied = false;
-
-            if (Succeeded(ObserveResult(Sample_GetBufferByIndex(odb.pSample, 0, out obuf))) && obuf != null &&
-                Succeeded(ObserveResult(QueryInterface(obuf, IID_IMFDXGIBuffer, out dxgiBuf))) && dxgiBuf != null &&
-                Succeeded(ObserveResult(DxgiBuffer_GetResource(dxgiBuf, IID_ID3D11Texture2D, out decTex))) && decTex != null)
-            {
-                _ = DxgiBuffer_GetSubresourceIndex(dxgiBuf, out uint subIdx);
-                Texture2D_GetDesc(decTex, out D3D11_TEXTURE2D_DESC decDesc);
-                if (decDesc.Format == DXGI_FORMAT_NV12 && dstTex.Ensure(d3dDevice, decDesc.Width, decDesc.Height))
-                {
-                    Context_CopySubresourceRegion(d3dContext, dstTex.Texture, 0, 0, 0, 0, decTex, subIdx, null);
-                    copied = true;
-                }
-            }
-
-            SafeRelease(ref decTex);
-            SafeRelease(ref dxgiBuf);
-            SafeRelease(ref obuf);
-            if (_providerSuppliesSamples)
-                SafeRelease(ref odb.pSample);
-
-            if (copied)
-            {
-                _outputCount++;
-                return 1;
-            }
-
-            FailAndRelease();
-            return -1;
+            _outWidth = nw;
+            _outHeight = nh;
+            sawStreamChange = true;
+            return OutputStep.Retry;
         }
 
-        return 0;
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
+        {
+            if (!retryPayload.IsEmpty && _outputCount == 0 && sawStreamChange && !retriedInitial)
+            {
+                retriedInitial = true;
+                bool reFed = isHevc
+                    ? FeedHevcSample(retryPayload, _ptsCounter)
+                    : FeedH264Sample(retryPayload, _ptsCounter);
+                if (reFed)
+                {
+                    _ptsCounter += 166667;
+                    return OutputStep.Retry;
+                }
+                return OutputStep.Failed;
+            }
+            return OutputStep.NeedInput;
+        }
+
+        if (Failed(ObserveResult(hr)) || odb.pSample == null)
+        {
+            if (_providerSuppliesSamples)
+                SafeRelease(ref odb.pSample);
+            return OutputStep.Failed;
+        }
+
+        void* obuf = null;
+        void* dxgiBuf = null;
+        void* decTex = null;
+        bool copied = false;
+
+        if (Succeeded(ObserveResult(Sample_GetBufferByIndex(odb.pSample, 0, out obuf))) && obuf != null &&
+            Succeeded(ObserveResult(QueryInterface(obuf, IID_IMFDXGIBuffer, out dxgiBuf))) && dxgiBuf != null &&
+            Succeeded(ObserveResult(DxgiBuffer_GetResource(dxgiBuf, IID_ID3D11Texture2D, out decTex))) && decTex != null)
+        {
+            _ = DxgiBuffer_GetSubresourceIndex(dxgiBuf, out uint subIdx);
+            Texture2D_GetDesc(decTex, out D3D11_TEXTURE2D_DESC decDesc);
+            if (decDesc.Format == DXGI_FORMAT_NV12 && dstTex.Ensure(d3dDevice, decDesc.Width, decDesc.Height))
+            {
+                Context_CopySubresourceRegion(d3dContext, dstTex.Texture, 0, 0, 0, 0, decTex, subIdx, null);
+                copied = true;
+            }
+        }
+
+        SafeRelease(ref decTex);
+        SafeRelease(ref dxgiBuf);
+        SafeRelease(ref obuf);
+        if (_providerSuppliesSamples)
+            SafeRelease(ref odb.pSample);
+
+        if (!copied) return OutputStep.Failed;
+        _outputCount++;
+        return OutputStep.Copied;
     }
 
     /// <summary>
@@ -644,6 +688,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
                     return annexB[i..];
                 }
             }
+            return [];
         }
         else if (annexB.Length >= 5 &&
                  annexB[0] == 0 && annexB[1] == 0 && annexB[2] == 1 &&
@@ -657,6 +702,7 @@ internal sealed unsafe class DxgiVideoMftDecoder : IDisposable
                     return annexB[i..];
                 }
             }
+            return [];
         }
 
         return annexB;

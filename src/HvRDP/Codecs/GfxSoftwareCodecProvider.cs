@@ -14,6 +14,8 @@ internal sealed class GfxSoftwareCodecProvider : IGfxSoftwareCodecProvider
     private readonly ProgressiveDecoder _progressive = new();
     private readonly RemoteFxDecoder _rfx = new();
 
+    internal int ProgressiveContexts => _progressive.ContextCount;
+
     public void OnQualityConfirmed() => _clear.OnQualityConfirmed();
 
     public void ResetCodecs(bool resetClearCodec)
@@ -33,6 +35,9 @@ internal sealed class GfxSoftwareCodecProvider : IGfxSoftwareCodecProvider
     {
         _progressive.DeleteSurfaceContext(surfaceId);
     }
+
+    public void DeleteEncodingContext(ushort surfaceId, uint contextId) =>
+        _progressive.DeleteEncodingContext(surfaceId, contextId);
 
     public bool ClearCodecNeedsExistingPixels(ReadOnlySpan<byte> data, int cmdWidth, int cmdHeight, HvRdpRect clampedDest)
     {
@@ -103,7 +108,7 @@ internal sealed class GfxSoftwareCodecProvider : IGfxSoftwareCodecProvider
         int surfaceHeight,
         int destX,
         int destY,
-        Region16 invalidRegion)
+        Region16 invalidRegion, uint contextId = 0)
     {
         _ = isV2;
         return _progressive.TryDecompress(
@@ -117,7 +122,7 @@ internal sealed class GfxSoftwareCodecProvider : IGfxSoftwareCodecProvider
             surfaceHeight,
             destX,
             destY,
-            invalidRegion);
+            invalidRegion, contextId);
     }
 
     public bool TryDecodeRemoteFx(
