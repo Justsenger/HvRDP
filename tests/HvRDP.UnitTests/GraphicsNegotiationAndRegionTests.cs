@@ -107,6 +107,43 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
     }
 
     [TestMethod]
+    [DataRow(8u, false, true)]
+    [DataRow(8u, true, true)]
+    [DataRow(9u, false, false)]
+    public void ProgressiveClipOnlyContextUsesCurrentSurfaceFrame(uint id, bool deleteOrigin, bool reuse)
+    {
+        // A second encoding context in the same graphics frame carries a clip
+        // but no tiles. The preceding update excluded that strip from its draw.
+        static byte[] Encode(byte gray, HvRdpRect clip) => ProgressiveDecoder.EncodeSimpleFrameForTest(
+            Enumerable.Repeat(gray, 64 * 64 * 4).ToArray(), [clip]);
+        var first = Encode(20, new(0, 0, 64, 8));
+        var region = Encode(220, new(13, 8, 53, 42));
+        byte[] clipOnly = [.. region[..65], .. region[^6..]];
+        BinaryPrimitives.WriteUInt32LittleEndian(clipOnly.AsSpan(36), 31);
+        clipOnly.AsSpan(46, 6).Clear(); // numTiles, tileDataSize
+        var decoder = new ProgressiveDecoder();
+        var dst = Enumerable.Repeat((byte)88, 64 * 64 * 4).ToArray();
+        var dirty = new Region16();
+        bool Draw(uint frame, uint context, byte[] packet) =>
+            decoder.TryDecompress(0, frame, packet, dst, 256, false, 64, 64, 0, 0, dirty, context);
+        Assert.IsTrue(Draw(8, 2, first));
+        Assert.AreNotEqual((byte)88, dst[0]);
+        if (deleteOrigin) decoder.DeleteEncodingContext(0, 2);
+        Assert.IsTrue(Draw(id, 3, clipOnly));
+        Assert.AreEqual(reuse ? dst[0] : (byte)88, dst[8 * 256 + 13 * 4]);
+        Assert.AreEqual((byte)88, dst[8 * 256 + 12 * 4]);
+        Assert.AreEqual((byte)88, dst[42 * 256 + 13 * 4]);
+        if (reuse)
+        {
+            Assert.AreEqual(13, dirty.Extents.Left);
+            Assert.AreEqual(53, dirty.Extents.Right);
+            Assert.IsTrue(Draw(id, 4, Encode(220, new(0, 0, 64, 8))));
+            Assert.IsTrue(Draw(id, 3, clipOnly));
+            Assert.AreEqual(dst[0], dst[8 * 256 + 13 * 4]);
+        }
+    }
+
+    [TestMethod]
     [DataRow(0, 32)]
     [DataRow(0, 8)]
     [DataRow(64, 80)]

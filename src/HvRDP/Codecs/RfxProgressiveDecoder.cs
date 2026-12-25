@@ -1392,6 +1392,15 @@ internal sealed class ProgressiveDecoder
         }
     }
 
+    // Different encoding contexts can split a graphics frame into a tile
+    // update and a clip-only update. Share drawable pixels by surface and
+    // frame, never the contexts' refinement state. The last tile wins.
+    private sealed class SurfaceFrame
+    {
+        public uint? Id;
+        public readonly Dictionary<(ushort X, ushort Y), ProgressiveTile> Tiles = [];
+    }
+
     private sealed class ProgressiveSurfaceContext
     {
         public ushort SurfaceId;
@@ -1404,10 +1413,9 @@ internal sealed class ProgressiveDecoder
         // the last committed version at this surface position, while refinements
         // still need the originating context's quantization and sign history.
         public readonly ProgressiveTile?[] Latest;
-        public uint? FrameId;
-        public readonly HashSet<ProgressiveTile> FrameTiles = [];
+        public readonly SurfaceFrame Frame;
 
-        public ProgressiveSurfaceContext(ushort surfaceId, int width, int height, ProgressiveTile?[]? latest)
+        public ProgressiveSurfaceContext(ushort surfaceId, int width, int height, ProgressiveTile?[]? latest, SurfaceFrame? frame)
         {
             SurfaceId = surfaceId;
             Width = width;
@@ -1418,6 +1426,7 @@ internal sealed class ProgressiveDecoder
             int gridSize = GridWidth * GridHeight;
             Tiles = new ProgressiveTile?[gridSize];
             Latest = latest ?? new ProgressiveTile?[gridSize];
+            Frame = frame ?? new SurfaceFrame();
         }
 
         public byte ContextFlags;
@@ -1428,7 +1437,6 @@ internal sealed class ProgressiveDecoder
             var previous = delta ? Pending.GetValueOrDefault(zIdx) ?? Latest[zIdx] : local;
             var tile = new ProgressiveTile();
             if (previous != null) tile.Inherit(previous);
-            if (local != null) FrameTiles.Remove(local);
             Pending[zIdx] = tile;
             return tile;
         }
@@ -1446,7 +1454,7 @@ internal sealed class ProgressiveDecoder
 
     private readonly Dictionary<(ushort Surface, uint Context), ProgressiveSurfaceContext> _surfaces = [];
     // A surface can remain visible with no live encoding contexts between frames.
-    private readonly Dictionary<ushort, (int Width, int Height, ProgressiveTile?[] Tiles)> _history = [];
+    private readonly Dictionary<ushort, (int Width, int Height, ProgressiveTile?[] Tiles, SurfaceFrame Frame)> _history = [];
     internal int ContextCount => _surfaces.Count;
     private readonly record struct Blit(ProgressiveTile Tile, HvRdpRect Rect, int SourceX, int SourceY);
     private readonly short[] _bufY = new short[4096];
@@ -1525,12 +1533,13 @@ internal sealed class ProgressiveDecoder
             if (!known && _history.Count >= HvRdpLimits.MaxGfxSurfaces) return false;
             var latest = known && history.Width == surfaceWidth && history.Height == surfaceHeight
                 ? history.Tiles : null;
-            surface = new ProgressiveSurfaceContext(surfaceId, surfaceWidth, surfaceHeight, latest);
+            surface = new ProgressiveSurfaceContext(surfaceId, surfaceWidth, surfaceHeight, latest,
+                latest is null ? null : history.Frame);
         }
 
         // Keep pre-update coefficients immutable. Each region references its own tile version.
-        if (surface.FrameId != frameId) surface.FrameTiles.Clear();
-        surface.FrameId = null;
+        if (surface.Frame.Id != frameId) surface.Frame.Tiles.Clear();
+        surface.Frame.Id = null;
         _contextFlags = surface.ContextFlags;
         var draws = new List<Blit>();
         try
@@ -1551,16 +1560,16 @@ internal sealed class ProgressiveDecoder
             foreach (var (index, tile) in surface.Pending)
                 surface.Latest[index] = surface.Tiles[index] = tile;
             surface.ContextFlags = _contextFlags;
-            surface.FrameId = frameId;
+            surface.Frame.Id = frameId;
             if (_history.TryGetValue(surfaceId, out var prior) && prior.Tiles != surface.Latest)
                 DeleteSurfaceContext(surfaceId);
-            _history[surfaceId] = (surfaceWidth, surfaceHeight, surface.Latest);
+            _history[surfaceId] = (surfaceWidth, surfaceHeight, surface.Latest, surface.Frame);
             _surfaces[key] = surface;
             return true;
         }
         finally
         {
-            if (surface.FrameId is null) surface.FrameTiles.Clear();
+            if (surface.Frame.Id is null) surface.Frame.Tiles.Clear();
             surface.Pending.Clear();
             _regionTiles.Clear();
         }
@@ -1640,7 +1649,8 @@ internal sealed class ProgressiveDecoder
                         return false;
                     if (_regionRects.Count == 0)
                         break;
-                    surface.FrameTiles.UnionWith(_regionTiles);
+                    foreach (var tile in _regionTiles)
+                        surface.Frame.Tiles[(tile.XIdx, tile.YIdx)] = tile;
                     if (!UpdateTiles(surface, dstLength, dstStride, destX, destY, draws))
                         return false;
                     break;
@@ -2294,7 +2304,7 @@ internal sealed class ProgressiveDecoder
         }
 
         var updateRegion = new Region16();
-        foreach (ProgressiveTile tile in surface.FrameTiles)
+        foreach (ProgressiveTile tile in surface.Frame.Tiles.Values)
         {
             long dl = (long)destX + tile.X;
             long dt = (long)destY + tile.Y;
