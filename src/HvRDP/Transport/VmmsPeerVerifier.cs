@@ -232,12 +232,36 @@ internal static unsafe partial class VmmsPeerVerifier
         }
 
         VerifyProcessIsSystemVmms(expectedVmmsPid);
+        VerifySnapshots(localPort, expectedVmmsPid, static () => ReadTcpTable(AfInet, TcpTableOwnerPidAll));
+        VerifyProcessIsSystemVmms(expectedVmmsPid);
+    }
 
+    internal static void VerifySnapshots(int localPort, uint expectedVmmsPid, Func<byte[]> readTable)
+    {
+        // The two loopback endpoints can become visible in different TCP table snapshots.
+        // Never combine rows across snapshots or retry a conflicting owner.
+        for (int attempt = 0; ; attempt++)
+        {
+            var (client, server) = InspectPair(readTable(), localPort, expectedVmmsPid);
+            if (client && server)
+                return;
+            if (!client || attempt == 3)
+                throw new HvRdpProtocolException(
+                    HvRdpErrorCode.VmmsVerificationFailed,
+                    $"Established loopback socket (127.0.0.1:{localPort} <-> 127.0.0.1:{HvRdpLimits.VmConnectPort}) peer verification failed (clientFound={client}, vmmsFound={server}, expectedPid={expectedVmmsPid}).");
+            if (attempt == 0)
+                Thread.Yield();
+            else
+                Thread.Sleep(1);
+        }
+    }
+
+    private static (bool Client, bool Server) InspectPair(byte[] table, int localPort, uint expectedVmmsPid)
+    {
         uint selfPid = (uint)Environment.ProcessId;
         ushort localNetPort = PortToNetworkOrder(localPort);
         ushort vmmsNetPort = PortToNetworkOrder(HvRdpLimits.VmConnectPort);
 
-        byte[] table = ReadTcpTable(AfInet, TcpTableOwnerPidAll);
         if (table.Length < sizeof(uint))
         {
             throw new HvRdpProtocolException(
@@ -253,7 +277,8 @@ internal static unsafe partial class VmmsPeerVerifier
             uint numEntries = *(uint*)pTable;
             long maxEntries = (table.Length - sizeof(uint)) / sizeof(MIB_TCPROW_OWNER_PID);
             if (numEntries > maxEntries)
-                numEntries = (uint)maxEntries;
+                throw new HvRdpProtocolException(HvRdpErrorCode.VmmsVerificationFailed,
+                    "Truncated IPv4 TCP owner table.");
 
             var rows = (MIB_TCPROW_OWNER_PID*)(pTable + sizeof(uint));
             for (uint i = 0; i < numEntries; i++)
@@ -267,22 +292,22 @@ internal static unsafe partial class VmmsPeerVerifier
                 ushort rowLocalPort = (ushort)(row.dwLocalPort & 0xFFFFu);
                 ushort rowRemotePort = (ushort)(row.dwRemotePort & 0xFFFFu);
 
-                if (rowLocalPort == localNetPort && rowRemotePort == vmmsNetPort && row.dwOwningPid == selfPid)
+                if (rowLocalPort == localNetPort && rowRemotePort == vmmsNetPort)
+                {
+                    if (row.dwOwningPid != selfPid)
+                        throw new HvRdpProtocolException(HvRdpErrorCode.VmmsVerificationFailed, "Unexpected client owner.");
                     foundClientSide = true;
-                else if (rowLocalPort == vmmsNetPort && rowRemotePort == localNetPort && row.dwOwningPid == expectedVmmsPid)
+                }
+                else if (rowLocalPort == vmmsNetPort && rowRemotePort == localNetPort)
+                {
+                    if (row.dwOwningPid != expectedVmmsPid)
+                        throw new HvRdpProtocolException(HvRdpErrorCode.VmmsVerificationFailed, "Unexpected VMMS owner.");
                     foundVmmsSide = true;
-
-                if (foundClientSide && foundVmmsSide)
-                    break;
+                }
             }
         }
 
-        if (!foundClientSide || !foundVmmsSide)
-        {
-            throw new HvRdpProtocolException(
-                HvRdpErrorCode.VmmsVerificationFailed,
-                $"Established loopback socket (127.0.0.1:{localPort} <-> 127.0.0.1:{HvRdpLimits.VmConnectPort}) peer verification failed (clientFound={foundClientSide}, vmmsFound={foundVmmsSide}, expectedPid={expectedVmmsPid}).");
-        }
+        return (foundClientSide, foundVmmsSide);
     }
 
     internal static ushort PortToNetworkOrder(int port)
