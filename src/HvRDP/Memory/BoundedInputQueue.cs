@@ -33,7 +33,6 @@ internal struct OutboundCommand
     public uint AuxA;
     public uint AuxB;
     public ushort ChannelId;
-    public Channels.RdpgfxChannel.QualityTimer? QualityTimer;
     public byte[]? Payload;
 
     public readonly bool IsPureAbsoluteMove =>

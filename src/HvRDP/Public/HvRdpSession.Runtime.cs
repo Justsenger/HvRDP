@@ -50,15 +50,14 @@ public sealed partial class HvRdpSession
     private GfxSurfacePipeline? _gfxPipeline;
     internal GfxSurfacePipeline? CurrentGraphics => Volatile.Read(ref _gfxPipeline);
     private GraphicsReceiveThread? _graphicsReceiver;
-    private volatile RdpgfxChannel? _graphicsChannel;
+    private RdpgfxChannel? _graphicsChannel;
+    private HvRdpQualityMode _connectionQuality;
     private VmConnectTransport? _activeTransport;
     private readonly object _stopEventGate = new();
     private nint _nativeStopEvent;
     private volatile bool _fallback2kLatched;
-    private volatile bool _inChannelQualityFallback;
     private readonly object _resizeGate = new();
     private HvRdpSessionOptions _connectionOptions;
-    private int _qualityTimeoutQueued;
     private int _loginCompletedPending;
     private int _classicWidth, _classicHeight;
     private int _firstVideoError;
@@ -82,7 +81,7 @@ public sealed partial class HvRdpSession
             var gfx = session.EnsureGfxPipeline();
             if (gfx is null) return null;
             var channel = session._graphicsChannel ??= new RdpgfxChannel(
-                gfx, session.QualityMode, session.OnGfxCapsUpdatedInternal);
+                gfx, session._connectionQuality, session.OnGfxCapsUpdatedInternal);
             return channel.AcceptChannel(dynamicChannelId, sendCallback);
         }
     }
@@ -451,7 +450,6 @@ public sealed partial class HvRdpSession
             _desktopHeight = _connectionOptions.Height;
             _dispChannel.PrepareReconnect(_connectionOptions.Width, _connectionOptions.Height, _connectionOptions.DesktopScale);
         }
-        _qualityTimeoutQueued = 0;
         _graphicsChannel = null;
         _gfxPipeline?.ResetConnection(qualityChange);
         if (!qualityChange) _compositor.ResetConnection();
@@ -472,6 +470,7 @@ public sealed partial class HvRdpSession
 
     private async Task<bool> RunConnectionAsync(CancellationToken cancellationToken, Func<(Stream Read, Stream Write)>? testStreams)
     {
+        lock (_qualityGate) _connectionQuality = QualityMode;
         var streams = testStreams?.Invoke();
         await using var transport = streams is { } pair
             ? new VmConnectTransport(pair.Read, pair.Write)
@@ -1046,14 +1045,6 @@ public sealed partial class HvRdpSession
 
                     case SlowPathDataPduKind.SetErrorInfo:
                         graphicsFailure = slowPdu.ErrorInfoCode == 0x0000112Fu;
-                        // Some peers fail while recreating surfaces before CAPS_CONFIRM.
-                        // Capture the pending change before channel teardown clears its deadline.
-                        if (graphicsFailure && _graphicsChannel is { IsSwitching: true })
-                        {
-                            _inChannelQualityFallback = true;
-                            Volatile.Write(ref _rehandshake, 1);
-                            return false;
-                        }
                         if (slowPdu.ErrorInfoCode != 0)
                             Volatile.Write(ref _lastServerErrorInfo, slowPdu.ErrorInfoCode);
                         break;
@@ -1150,20 +1141,14 @@ public sealed partial class HvRdpSession
                         break;
                     case OutboundCommandKind.ChangeQuality:
                     {
-                        if (cmd.QualityTimer is { } queued)
-                        {
-                            Volatile.Write(ref _qualityTimeoutQueued, 0);
-                            if (_graphicsChannel?.TryExpire(queued, Environment.TickCount64) != true)
-                                break;
-                        }
-                        HvRdpQualityMode mode;
-                        lock (_qualityGate) mode = QualityMode;
-                        if (cmd.QualityTimer is null && !_inChannelQualityFallback && _graphicsChannel?.RequestQuality(mode) == true)
-                        {
-                            SignalDispatcher();
-                            break;
-                        }
+                        // A second offer can be acknowledged without replacing the encoder.
+                        // Coalesce pending requests and negotiate once on a new connection.
+                        lock (_qualityGate)
+                            if (QualityMode == _connectionQuality) break;
                         await ReleaseAsync().ConfigureAwait(false);
+                        // A GPU-only subscriber may never have requested a CPU snapshot.
+                        // Preserve the displayed image before teardown drops the mapping.
+                        SyncGpuToCpuIfNeeded();
                         Volatile.Write(ref _rehandshake, 1);
                         return;
                     }
@@ -1216,14 +1201,6 @@ public sealed partial class HvRdpSession
             ? await GetGraphicsWorker().InvokeAsync(gfx.PollDispatcher).ConfigureAwait(false)
             : gfx?.GetResizeGateWaitTimeoutMs((ulong)Environment.TickCount64) ?? Timeout.Infinite;
         ulong nowTickMs = (ulong)Environment.TickCount64;
-        if (_graphicsChannel?.Timer is { } timer)
-        {
-            long left = timer.Deadline - (long)nowTickMs;
-            if (left <= 0 && Interlocked.CompareExchange(ref _qualityTimeoutQueued, 1, 0) == 0 &&
-                !_inputQueue.TryEnqueue(new() { Kind = OutboundCommandKind.ChangeQuality, QualityTimer = timer }))
-                Volatile.Write(ref _qualityTimeoutQueued, 0);
-            waitMs = MinTimeout(waitMs, (int)Math.Clamp(left, 50, 5000));
-        }
         waitMs = MinTimeout(waitMs, _dispChannel?.GetWaitTimeoutMs(nowTickMs) ?? Timeout.Infinite);
         waitMs = MinTimeout(waitMs, _cliprdrChannel?.CheckTimeoutsAndGetWaitMs(nowTickMs) ?? Timeout.Infinite);
         return waitMs;

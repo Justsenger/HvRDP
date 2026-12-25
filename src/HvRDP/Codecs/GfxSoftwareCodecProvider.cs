@@ -16,7 +16,6 @@ internal sealed class GfxSoftwareCodecProvider : IGfxSoftwareCodecProvider
 
     internal int ProgressiveContexts => _progressive.ContextCount;
 
-    public void OnQualityConfirmed() => _clear.OnQualityConfirmed();
 
     public void ResetCodecs(bool resetClearCodec)
     {

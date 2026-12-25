@@ -11,82 +11,6 @@ namespace HvRDP.Channels;
 /// </summary>
 internal sealed class RdpgfxChannel : ISingleInstanceChannel
 {
-    internal struct AvcRollover
-    {
-        private sealed class State
-        {
-            internal ushort Width, Height, Last, Retained;
-            internal byte Format;
-            internal bool Pending;
-        }
-
-        private Dictionary<ushort, State>? _states;
-        private bool _inFrame;
-
-        internal static bool Video(ushort id) => id is RdpgfxCodecIds.Avc420 or RdpgfxCodecIds.Avc444
-            or RdpgfxCodecIds.Avc444V2 or RdpgfxCodecIds.Hevc420;
-
-        internal void Confirm(bool replacement, bool[]? allowed = null)
-        {
-            _inFrame = false;
-            if (_states is null) return;
-            foreach (var state in _states.Values)
-            {
-                // Only a codec actually decoded on this surface may survive its withdrawal.
-                state.Retained = replacement && Video(state.Last) && allowed?[state.Last] != true
-                    ? state.Last : (ushort)0;
-                state.Last = 0;
-                state.Pending = false;
-            }
-        }
-
-        internal void BeginFrame() { EndFrame(); _inFrame = true; }
-
-        internal void EndFrame()
-        {
-            if (_inFrame && _states is not null)
-                foreach (var state in _states.Values)
-                    if (state.Pending) { state.Retained = 0; state.Pending = false; }
-            _inFrame = false;
-        }
-
-        internal readonly bool Allows(ushort id, ushort codec) =>
-            Video(codec) && _states is not null && _states.TryGetValue(id, out var state) && state.Retained == codec;
-
-        internal void Created(ushort id, ushort width, ushort height, byte format)
-        {
-            _states ??= [];
-            if (!_states.TryGetValue(id, out var s) || s.Width != width || s.Height != height || s.Format != format)
-                _states[id] = new State { Width = width, Height = height, Format = format };
-        }
-
-        internal void Deleted(ushort id) => _states?.Remove(id);
-
-        internal void Decoded(ushort id, ushort codec, HvRdpRect rect = default)
-        {
-            _states ??= [];
-            if (!_states.TryGetValue(id, out var s))
-            {
-                if (!Video(codec))
-                {
-                    foreach (var active in _states.Values)
-                    {
-                        active.Last = active.Retained = 0;
-                        active.Pending = false;
-                    }
-                    return;
-                }
-                _states[id] = s = new State();
-            }
-            bool partialCodec = codec is RdpgfxCodecIds.ClearCodec or RdpgfxCodecIds.Uncompressed or RdpgfxCodecIds.Planar;
-            if (partialCodec && !rect.IsEmpty && rect.IsWithin(s.Width, s.Height) &&
-                (rect.Width < s.Width || rect.Height < s.Height)) return;
-            s.Pending = _inFrame && s.Retained != 0 && partialCodec;
-            if (!s.Pending && s.Retained != codec) s.Retained = 0;
-            s.Last = Video(codec) ? codec : (ushort)0;
-        }
-    }
-
     public const string DvcChannelName = "Microsoft::Windows::RDS::Graphics";
 
     private const ushort CmdWireToSurface1 = 0x0001;
@@ -126,17 +50,8 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
     internal readonly record struct AdvertisedCapSet(uint Version, uint DataLength, uint Flags);
 
     private readonly GfxSurfacePipeline _pipeline;
-    private HvRdpQualityMode _qualityMode;
+    private readonly HvRdpQualityMode _qualityMode;
     private ChannelInstance? _active;
-
-    internal bool RequestQuality(HvRdpQualityMode mode)
-        => Volatile.Read(ref _active)?.RequestQuality(mode) == true;
-
-    internal sealed record QualityTimer(long Deadline);
-    internal QualityTimer? Timer => Volatile.Read(ref _active)?.Timer;
-    internal bool IsSwitching => Volatile.Read(ref _active)?.IsSwitching == true;
-    internal bool TryExpire(QualityTimer timer, long now)
-        => Volatile.Read(ref _active)?.TryExpire(timer, now) == true;
     private readonly Action<uint, bool> _onCapsUpdated;
 
     public RdpgfxChannel(
@@ -263,7 +178,6 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
 
         private List<AdvertisedCapSet> _lastAdvertised = [];
         private bool _capsConfirmed;
-        private AvcRollover _rollover;
         private uint _confirmedVersion;
         private uint _confirmedFlags;
         private ulong _frameStartTickMs;
@@ -275,45 +189,6 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
         }
 
         private readonly object _negotiation = new();
-        private bool _hasFrame;
-        private volatile bool _awaitingPaint;
-        internal bool IsSwitching => _awaitingPaint || Timer is not null;
-        private QualityTimer? _timer;
-        private HvRdpQualityMode? _next;
-        internal QualityTimer? Timer => Volatile.Read(ref _timer);
-
-        internal bool TryExpire(QualityTimer expected, long now)
-        {
-            lock (_negotiation)
-            {
-                if (_owner._active != this || !ReferenceEquals(_timer, expected) || now < expected.Deadline)
-                    return false;
-                Volatile.Write(ref _timer, null);
-                return true;
-            }
-        }
-
-        internal bool RequestQuality(HvRdpQualityMode mode)
-        {
-            lock (_negotiation)
-            {
-                if (_owner._active != this || !_capsConfirmed || _confirmedVersion < RdpgfxCapVersions.V106)
-                    return false;
-                if (_timer is not null)
-                {
-                    _next = mode;
-                    return true;
-                }
-                if (_owner._qualityMode == mode) return true;
-                if (!_hasFrame && !_awaitingPaint) return false;
-                _owner._qualityMode = mode;
-                // Retain the old codec table until the peer confirms the replacement.
-                Volatile.Write(ref _timer, new QualityTimer(Environment.TickCount64 + 5000));
-                _send(_owner.BuildCapsAdvertisePdu(out _lastAdvertised));
-                return true;
-            }
-        }
-
         public void OnOpen()
         {
             _owner._pipeline.DropAllSurfacesAndCache();
@@ -327,11 +202,7 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
             {
                 if (Interlocked.CompareExchange(ref _owner._active, null, this) == this)
                     _owner._pipeline.DropAllSurfacesAndCache();
-                _awaitingPaint = false;
-                Volatile.Write(ref _timer, null);
-                _next = null;
                 _capsConfirmed = false;
-                _rollover = default;
                 Array.Clear(_allowedCodecs);
             }
         }
@@ -370,11 +241,7 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
 
         private void AdvertiseCapabilities()
         {
-            _awaitingPaint = _hasFrame = false;
-            Volatile.Write(ref _timer, null);
-            _next = null;
             _capsConfirmed = false;
-            _rollover = default;
             Array.Clear(_allowedCodecs);
             byte[] pdu = _owner.BuildCapsAdvertisePdu(out _lastAdvertised);
             _send(pdu);
@@ -409,7 +276,6 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
                         throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Truncated RDPGFX_DELETE_SURFACE_PDU.");
                     ushort deleted = BinaryPrimitives.ReadUInt16LittleEndian(body[0..2]);
                     _owner._pipeline.DeleteSurface(deleted);
-                    _rollover.Deleted(deleted);
                     break;
 
                 case CmdStartFrame:
@@ -419,7 +285,6 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
                     _owner._pipeline.StartFrame(
                         timestamp: BinaryPrimitives.ReadUInt32LittleEndian(body[0..4]),
                         frameId: BinaryPrimitives.ReadUInt32LittleEndian(body[4..8]));
-                    _rollover.BeginFrame();
                     break;
 
                 case CmdEndFrame:
@@ -523,35 +388,20 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
 
             // A peer can confirm before its restarted encoder has exited the old profile.
             bool avc = AllowsAvc(matched.Value, flags);
-            bool switching = _capsConfirmed && _timer is not null;
 
             Array.Fill(_allowedCodecs, true);
-            _allowedCodecs[RdpgfxCodecIds.Avc420] = false;
-            _allowedCodecs[RdpgfxCodecIds.Avc444] = false;
-            _allowedCodecs[RdpgfxCodecIds.Avc444V2] = false;
-            _allowedCodecs[RdpgfxCodecIds.Hevc420] = false;
-
             _allowedCodecs[RdpgfxCodecIds.Avc420] = avc;
             _allowedCodecs[RdpgfxCodecIds.Avc444] = avc && version >= RdpgfxCapVersions.V100;
             _allowedCodecs[RdpgfxCodecIds.Avc444V2] = avc && version >= RdpgfxCapVersions.V103;
 
-            if (version >= RdpgfxCapVersions.V112 && (flags & matched.Value.Flags & RdpgfxCapsFlags.HevcEnable) != 0)
-                _allowedCodecs[RdpgfxCodecIds.Hevc420] = true;
+            _allowedCodecs[RdpgfxCodecIds.Hevc420] = version >= RdpgfxCapVersions.V112 &&
+                (flags & matched.Value.Flags & RdpgfxCapsFlags.HevcEnable) != 0;
 
-            _rollover.Confirm(switching, _allowedCodecs);
             _confirmedVersion = version;
             _confirmedFlags = flags;
             _capsConfirmed = true;
-            _hasFrame = false;
-            _awaitingPaint = switching;
-            Volatile.Write(ref _timer, null);
-            _owner._pipeline.SetConfirmedCaps(version, flags, switching);
+            _owner._pipeline.SetConfirmedCaps(version, flags);
             _owner._onCapsUpdated(version, true);
-            if (_next is { } queued)
-            {
-                _next = null;
-                RequestQuality(queued);
-            }
         }
 
         internal static bool AllowsAvc(AdvertisedCapSet local, uint confirmed) => local.Version switch
@@ -580,7 +430,6 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Invalid dimensions or monitorCount in RDPGFX_RESET_GRAPHICS_PDU.");
             }
 
-            _rollover = default;
             if (!_owner._pipeline.ResetGraphics((int)width, (int)height, (ulong)Environment.TickCount64))
                 throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, $"ResetGraphics({width}x{height}) exceeded desktop limits.");
         }
@@ -602,7 +451,6 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
 
             if (!_owner._pipeline.CreateSurface(surfaceId, width, height, (GfxSurfacePixelFormat)pf))
                 throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, $"CreateSurface(id={surfaceId}, {width}x{height}) exceeded surface/VRAM quota.");
-            _rollover.Created(surfaceId, width, height, pf);
         }
 
         private void HandleEndFrame(ReadOnlySpan<byte> body)
@@ -614,7 +462,6 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
             ulong endStart = (ulong)Environment.TickCount64;
             uint totalDecoded = _owner._pipeline.EndFrame(frameId, endStart);
             ulong endFinish = (ulong)Environment.TickCount64;
-            _rollover.EndFrame();
 
             // Send RDPGFX_FRAME_ACKNOWLEDGE_PDU (20 bytes)
             Span<byte> ack = stackalloc byte[20];
@@ -640,8 +487,6 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
                 BinaryPrimitives.WriteUInt16LittleEndian(qoe[18..20], (ushort)diffEdr);
                 _send(qoe);
             }
-            _awaitingPaint = false;
-            _hasFrame = true;
         }
 
         private void HandleWireToSurface1(ReadOnlySpan<byte> body)
@@ -662,7 +507,7 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
             if (bitmapDataLength > (uint)(body.Length - 17))
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "WireToSurface1 bitmapDataLength exceeds PDU.");
 
-            EnsureCodecAllowed(surfaceId, codecId);
+            EnsureCodecAllowed(codecId);
             ReadOnlySpan<byte> payload = body.Slice(17, (int)bitmapDataLength);
 
             switch (codecId)
@@ -720,7 +565,6 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
                 default:
                     return;
             }
-            _rollover.Decoded(surfaceId, codecId, destRect);
         }
 
         private void HandleWireToSurface2(ReadOnlySpan<byte> body)
@@ -740,10 +584,9 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
             if (bitmapDataLength > (uint)(body.Length - 13))
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "WireToSurface2 bitmapDataLength exceeds PDU.");
 
-            EnsureCodecAllowed(surfaceId, codecId);
+            EnsureCodecAllowed(codecId);
             ReadOnlySpan<byte> payload = body.Slice(13, (int)bitmapDataLength);
             _owner._pipeline.WireToSurfaceSoftwareCodec(surfaceId, codecId, (GfxSurfacePixelFormat)pf, new HvRdpRect(0, 0, 0, 0), payload, BinaryPrimitives.ReadUInt32LittleEndian(body[4..]));
-            _rollover.Decoded(surfaceId, codecId);
         }
 
         private void HandleSolidFill(ReadOnlySpan<byte> body)
@@ -904,9 +747,9 @@ internal sealed class RdpgfxChannel : ISingleInstanceChannel
                 (int)targetW, (int)targetH, (ulong)Environment.TickCount64);
         }
 
-        private void EnsureCodecAllowed(ushort surfaceId, ushort codecId)
+        private void EnsureCodecAllowed(ushort codecId)
         {
-            if (codecId >= _allowedCodecs.Length || (!_allowedCodecs[codecId] && !_rollover.Allows(surfaceId, codecId)))
+            if (codecId >= _allowedCodecs.Length || !_allowedCodecs[codecId])
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"RDPGFX codecId 0x{codecId:X4} is not allowed under negotiated caps 0x{_confirmedVersion:X8} (flags=0x{_confirmedFlags:X8}).");
         }
 

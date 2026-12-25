@@ -33,9 +33,9 @@ internal sealed class ClearCodecDecoder
         public byte[]? Pixels; // BGRA32 (4 bytes/pixel)
     }
 
-    private GlyphEntry[] _glyphCache = new GlyphEntry[GlyphCacheSize];
-    private VBarEntry[] _vBarStorage = new VBarEntry[VBarCacheSize];
-    private VBarEntry[] _shortVBarStorage = new VBarEntry[ShortVBarCacheSize];
+    private readonly GlyphEntry[] _glyphCache = new GlyphEntry[GlyphCacheSize];
+    private readonly VBarEntry[] _vBarStorage = new VBarEntry[VBarCacheSize];
+    private readonly VBarEntry[] _shortVBarStorage = new VBarEntry[ShortVBarCacheSize];
     private readonly Dictionary<int, VBarEntry> _undo = [];
     private bool _started;
 
@@ -48,15 +48,12 @@ internal sealed class ClearCodecDecoder
     private readonly NsCodecDecoder _nsc = new();
     private byte[] _residualScratch = [];
     private uint _seqNumber;
-    private bool _firstAfterQualityConfirm;
     private int _vBarCursor;
     private int _shortVBarCursor;
 
-    public void OnQualityConfirmed() => _firstAfterQualityConfirm = true;
-
     public void Reset()
     {
-        _started = _firstAfterQualityConfirm = false;
+        _started = false;
         _seqNumber = 0;
         _vBarCursor = 0;
         _shortVBarCursor = 0;
@@ -104,17 +101,9 @@ internal sealed class ClearCodecDecoder
             return false;
 
         byte sequence = src[1];
-        bool restart = _firstAfterQualityConfirm && sequence == 0;
-        if (!restart && _started && sequence != _seqNumber) return false;
+        if (_started && sequence != _seqNumber) return false;
 
-        var old = (_glyphCache, _vBarStorage, _shortVBarStorage, _vBarCursor, _shortVBarCursor);
-        if (restart)
-        {
-            _glyphCache = new GlyphEntry[GlyphCacheSize];
-            _vBarStorage = new VBarEntry[VBarCacheSize];
-            _shortVBarStorage = new VBarEntry[ShortVBarCacheSize];
-            _vBarCursor = _shortVBarCursor = 0;
-        }
+        var old = (_vBarCursor, _shortVBarCursor);
         bool committed = false;
         try
         {
@@ -122,7 +111,6 @@ internal sealed class ClearCodecDecoder
                 return false;
             _seqNumber = (uint)((sequence + 1) & 255);
             _started = committed = true;
-            if (restart) _firstAfterQualityConfirm = false;
             return true;
         }
         finally
@@ -134,7 +122,7 @@ internal sealed class ClearCodecDecoder
                     if (slot < 0) _shortVBarStorage[~slot] = entry;
                     else _vBarStorage[slot] = entry;
                 }
-                (_glyphCache, _vBarStorage, _shortVBarStorage, _vBarCursor, _shortVBarCursor) = old;
+                (_vBarCursor, _shortVBarCursor) = old;
             }
             _undo.Clear();
         }

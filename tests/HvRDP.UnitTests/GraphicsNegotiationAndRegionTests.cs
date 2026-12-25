@@ -85,39 +85,6 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
     }
 
     [TestMethod]
-    public void OnlyTheStillPendingQualitySwitchCanExpire()
-    {
-        using var compositor = new FrameCompositor();
-        using var pipeline = new GfxSurfacePipeline(compositor, () => { }, _ => { }, forceSoftwareRendering: true);
-        var gfx = new RdpgfxChannel(pipeline, HvRdpQualityMode.Balanced, _ => { });
-        var channel = gfx.AcceptChannel(1, _ => { })!;
-        channel.OnOpen();
-        void ConfirmAndPaint()
-        {
-            byte[] body = new byte[12];
-            BinaryPrimitives.WriteUInt32LittleEndian(body, RdpgfxCapVersions.V115);
-            body[4] = 4;
-            body[8] = (byte)RdpgfxCapsFlags.AvcDisabled;
-            SendGraphics(channel, 0x13, body);
-            SendGraphics(channel, 11, new byte[8]);
-            SendGraphics(channel, 12, new byte[4]);
-        }
-        ConfirmAndPaint();
-        Assert.IsTrue(gfx.RequestQuality(HvRdpQualityMode.Quality));
-        var old = gfx.Timer!;
-        ConfirmAndPaint();
-        Assert.IsFalse(gfx.TryExpire(old, old.Deadline));
-        Assert.IsTrue(gfx.RequestQuality(HvRdpQualityMode.Balanced));
-        var current = gfx.Timer!;
-        Assert.IsFalse(gfx.TryExpire(old, current.Deadline));
-        Assert.IsFalse(gfx.TryExpire(current, current.Deadline - 1));
-        Assert.IsTrue(gfx.TryExpire(current, current.Deadline));
-        Assert.IsFalse(gfx.TryExpire(current, current.Deadline));
-        channel.OnClose();
-        Assert.IsNull(gfx.Timer);
-    }
-
-    [TestMethod]
     public void DecoderNeedsInputIsDistinctFromFailureAndRecoveryIsBounded()
     {
         using var decoder = new DxgiVideoMftDecoder();

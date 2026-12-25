@@ -125,11 +125,12 @@ public sealed partial class ReviewFixesAndAutoDetectTests
         BuildMcsSendDataIndicationTpkt(User, Io, BuildServerShareDataPdu(Share, 0x2f, BitConverter.GetBytes(error)));
 
     [TestMethod]
-    public async Task QualityFailureBeforeConfirmKeepsFramesAndSkipsFurtherInChannelOffers()
+    public async Task QualityAlwaysRehandshakesOncePerChangeAndRetainsFrames()
     {
         using var first = new AsyncPipeStream();
         using var second = new AsyncPipeStream();
         using var third = new AsyncPipeStream();
+        using var fourth = new AsyncPipeStream();
         var tap = new QualityTap();
         await using var session = new HvRdpSession(new()
         {
@@ -147,7 +148,7 @@ public sealed partial class ReviewFixesAndAutoDetectTests
             opens.Writer.TryWrite(session.QualityMode);
             return (++attempts switch
             {
-                1 => first, 2 => second, 3 => third, _ => throw new InvalidOperationException()
+                1 => first, 2 => second, 3 => third, 4 => fourth, _ => throw new InvalidOperationException()
             }, Stream.Null);
         });
 
@@ -172,14 +173,16 @@ public sealed partial class ReviewFixesAndAutoDetectTests
 
         await Open(first, HvRdpQualityMode.FrameRate, 1);
         Assert.IsTrue(session.SetQualityMode(HvRdpQualityMode.Balanced));
-        var replacement = await tap.Offers.Reader.ReadAsync().AsTask().WaitAsync(Deadline);
-        first.Enqueue(ErrorInfo());
-        CollectionAssert.AreEqual(replacement, await Open(second, HvRdpQualityMode.Balanced, 2));
+        await Open(second, HvRdpQualityMode.Balanced, 2);
         Assert.IsTrue(session.SetQualityMode(HvRdpQualityMode.Quality));
         await Open(third, HvRdpQualityMode.Quality, 3);
+        Assert.IsTrue(session.SetQualityMode(HvRdpQualityMode.Quality));
+        Assert.IsTrue(session.SetQualityMode(HvRdpQualityMode.FrameRate));
+        await Open(fourth, HvRdpQualityMode.FrameRate, 4);
+        Assert.IsFalse(tap.Offers.Reader.TryPeek(out _));
         Assert.AreEqual(1, connects);
         Assert.AreEqual(0, dropped);
-        Assert.AreEqual(3, attempts);
+        Assert.AreEqual(4, attempts);
     }
 
     private sealed class DisplayTap : IHvRdpPacketTap

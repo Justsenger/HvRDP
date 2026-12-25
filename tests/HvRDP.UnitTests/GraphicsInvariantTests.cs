@@ -137,65 +137,6 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
     }
 
     [TestMethod]
-    public void VideoWithdrawalIsPerSurfaceAndSurvivesPartialSoftwareUpdates()
-    {
-        foreach (ushort codec in new ushort[] { RdpgfxCodecIds.Avc420, RdpgfxCodecIds.Avc444,
-            RdpgfxCodecIds.Avc444V2, RdpgfxCodecIds.Hevc420 })
-        {
-            RdpgfxChannel.AvcRollover state = default;
-            state.Created(0,1680,1050,0x21);
-            state.Decoded(0,codec);
-            state.Confirm(true);
-            state.Created(2,320,240,0x21);
-            state.BeginFrame();
-            state.Decoded(2,RdpgfxCodecIds.Uncompressed,new(0,0,320,240));
-            state.Decoded(0,RdpgfxCodecIds.Planar,new(2,7,90,34));
-            state.Decoded(0,RdpgfxCodecIds.Uncompressed,new(1,2,100,200));
-            state.EndFrame();
-            Assert.IsTrue(state.Allows(0,codec));
-            Assert.IsFalse(state.Allows(2,codec));
-            state.BeginFrame();
-            state.Decoded(0,RdpgfxCodecIds.Planar,new(0,0,1680,1050));
-            state.EndFrame();
-            Assert.IsFalse(state.Allows(0,codec));
-        }
-    }
-
-    [TestMethod]
-    public void ConfirmOnAnIdleDesktopCancelsDeadlineAndRetainsRecoveryUntilPaint()
-    {
-        using var compositor = new FrameCompositor();
-        using var pipeline = new GfxSurfacePipeline(compositor, () => { }, _ => { }, forceSoftwareRendering:true);
-        var gfx = new RdpgfxChannel(pipeline,HvRdpQualityMode.Balanced,_ => { });
-        Assert.IsInstanceOfType<ISingleInstanceChannel>(gfx);
-        var channel = gfx.AcceptChannel(1, _ => { })!;
-        channel.OnOpen();
-        byte[] body = new byte[12];
-        BinaryPrimitives.WriteUInt32LittleEndian(body,RdpgfxCapVersions.V115);
-        body[4] = 4;
-        body[8] = (byte)RdpgfxCapsFlags.AvcDisabled;
-        SendGraphics(channel,0x13,body);
-        SendGraphics(channel,11,new byte[8]);
-        SendGraphics(channel,12,new byte[4]);
-        Assert.IsTrue(gfx.RequestQuality(HvRdpQualityMode.Quality));
-        var old = gfx.Timer!;
-        SendGraphics(channel,0x13,body);
-        Assert.IsNull(gfx.Timer);
-        Assert.IsTrue(gfx.IsSwitching);
-        Assert.IsFalse(gfx.TryExpire(old,old.Deadline+1));
-        Assert.IsTrue(gfx.RequestQuality(HvRdpQualityMode.Balanced));
-        SendGraphics(channel,0x13,body);
-        SendGraphics(channel,11,new byte[8]);
-        SendGraphics(channel,12,new byte[4]);
-        Assert.IsFalse(gfx.IsSwitching);
-        channel.OnClose();
-        var reopened = gfx.AcceptChannel(2, _ => { })!;
-        reopened.OnOpen();
-        Assert.IsFalse(gfx.RequestQuality(HvRdpQualityMode.Quality));
-        reopened.OnClose();
-    }
-
-    [TestMethod]
     public void WireContextsAndSurfacesDoNotOutliveTheirGraphicsChannel()
     {
         using var compositor = new FrameCompositor();

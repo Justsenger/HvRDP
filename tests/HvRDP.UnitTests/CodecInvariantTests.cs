@@ -107,13 +107,13 @@ public sealed class CodecInvariantTests
     }
 
     [TestMethod]
-    public void ClearConfirmedZeroAtWrapResetsGlyphCache()
+    public void ClearReconnectResetsGlyphCacheAtWrap()
     {
         var decoder = new ClearCodecDecoder();
         byte[] pixels = new byte[4];
         bool Decode(byte[] packet) => decoder.TryDecompress(packet, 1, 1, pixels, 4, true, 0, 0, 1, 1);
         Assert.IsTrue(Decode([1,255,1,0,4,0,0,0,0,0,0,0,0,0,0,0,20,21,22,1]));
-        decoder.OnQualityConfirmed();
+        decoder.Reset();
         Assert.IsFalse(Decode([3,0,1,0]));
         Assert.IsTrue(Decode([0,0,4,0,0,0,0,0,0,0,0,0,0,0,3,4,5,1]));
         Assert.IsFalse(Decode([3,1,1,0]));

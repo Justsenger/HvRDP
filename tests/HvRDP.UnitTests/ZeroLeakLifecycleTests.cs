@@ -72,6 +72,8 @@ public sealed partial class ReviewFixesAndAutoDetectTests
     private static async Task OneLifetime()
     {
         using var pipe = new AsyncPipeStream();
+        using var replacementPipe = new AsyncPipeStream();
+        int attempts = 0;
         var tap = new QualityTap();
         await using var session = new HvRdpSession(new()
         {
@@ -83,7 +85,7 @@ public sealed partial class ReviewFixesAndAutoDetectTests
         session.Disconnected += _ => Interlocked.Increment(ref disconnects);
         var ready = Channel.CreateUnbounded<bool>();
         using var sub = session.SubscribeGpuFrames(() => ready.Writer.TryWrite(true), out var reader);
-        session.StartCore(() => (pipe, Stream.Null));
+        session.StartCore(() => (++attempts == 1 ? pipe : replacementPipe, Stream.Null));
         Handshake(pipe, 1004, 320, 240);
         pipe.Enqueue(BuildDrdynvcCreateRequestTpkt(User, 1004, 1, RdpgfxChannel.DvcChannelName));
         void Confirm() => pipe.Enqueue(BuildDrdynvcZgfxUncompressedTpkt(User, 1004, 1,
@@ -106,12 +108,16 @@ public sealed partial class ReviewFixesAndAutoDetectTests
         Assert.IsTrue(session.Input.RequestResize(400, 300));
         var first = await tap.Offers.Reader.ReadAsync().AsTask().WaitAsync(Deadline);
         Assert.IsTrue(session.SetQualityMode(HvRdpQualityMode.Quality));
+        Handshake(replacementPipe, 1004, 400, 300);
+        replacementPipe.Enqueue(BuildDrdynvcCreateRequestTpkt(User, 1004, 1, RdpgfxChannel.DvcChannelName));
         var replacement = await tap.Offers.Reader.ReadAsync().AsTask().WaitAsync(Deadline);
         if (gfx.CanDecodeH264) Assert.IsFalse(first.SequenceEqual(replacement));
         Assert.AreEqual(HvRdpQualityMode.Quality, session.QualityMode);
-        using (var held = session.CaptureFrame()) Assert.IsNotNull(held);
-        Confirm();
-        SendSolidFrame(pipe, 1004, 400, 300, 74);
+        using (var held = session.CaptureFrame()) Assert.AreEqual((byte)73, held!.Pixels[0]);
+        Assert.AreEqual(2, attempts);
+        replacementPipe.Enqueue(BuildDrdynvcZgfxUncompressedTpkt(User, 1004, 1,
+            BuildRdpgfxCapsConfirmPdu(RdpgfxCapVersions.V106, RdpgfxCapsFlags.AvcDisabled)));
+        SendSolidFrame(replacementPipe, 1004, 400, 300, 74);
         await ready.Reader.ReadAsync().AsTask().WaitAsync(Deadline);
         using (var resized = reader.TakeLatest()) Assert.AreEqual(400, resized?.Width);
         Assert.AreEqual(0, disconnects);
@@ -148,7 +154,7 @@ public sealed partial class ReviewFixesAndAutoDetectTests
     [TestMethod]
     public async Task RandomizedQualitySequenceRetainsEveryLastFrame()
     {
-        using var pipe = new AsyncPipeStream();
+        var connections = Channel.CreateUnbounded<AsyncPipeStream>();
         var tap = new QualityTap();
         await using var session = new HvRdpSession(new()
         {
@@ -159,9 +165,12 @@ public sealed partial class ReviewFixesAndAutoDetectTests
         session.FrameReceived += f => frames.Writer.TryWrite(f.Pixels[0]);
         int disconnects = 0;
         session.Disconnected += _ => disconnects++;
-        session.StartCore(() => (pipe, Stream.Null));
-        Handshake(pipe, 1004, 320, 240);
-        pipe.Enqueue(BuildDrdynvcCreateRequestTpkt(User, 1004, 1, RdpgfxChannel.DvcChannelName));
+        session.StartCore(() =>
+        {
+            var connection = new AsyncPipeStream();
+            connections.Writer.TryWrite(connection);
+            return (connection, Stream.Null);
+        });
         var random = new Random(26100);
         var modes = Enum.GetValues<HvRdpQualityMode>();
         for (byte i = 1; i <= 40; i++)
@@ -173,6 +182,10 @@ public sealed partial class ReviewFixesAndAutoDetectTests
                 Assert.IsTrue(session.SetQualityMode(next[random.Next(next.Length)]));
                 Assert.IsTrue(session.SetQualityMode(session.QualityMode));
             }
+            var pipe = await connections.Reader.ReadAsync().AsTask().WaitAsync(Deadline);
+            Assert.IsFalse(tap.Offers.Reader.TryPeek(out _));
+            Handshake(pipe, 1004, 320, 240);
+            pipe.Enqueue(BuildDrdynvcCreateRequestTpkt(User, 1004, 1, RdpgfxChannel.DvcChannelName));
             await tap.Offers.Reader.ReadAsync().AsTask().WaitAsync(Deadline);
             if (i > 1)
             {

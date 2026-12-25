@@ -10,61 +10,6 @@ namespace HvRDP.UnitTests;
 [TestClass]
 public sealed class ClearCodecResetTests
 {
-    [TestMethod]
-    [DataRow(true, false)]
-    [DataRow(true, true)]
-    [DataRow(false, false)]
-    [DataRow(false, true)]
-    public void ConfirmedSwitchAcceptsClearRestartOrContinuityOnce(bool restart, bool shortHit)
-    {
-        using var provider = new GfxSoftwareCodecProvider();
-        using var compositor = new FrameCompositor();
-        using var pipeline = new GfxSurfacePipeline(compositor, () => { }, _ => { },
-            softwareCodecs: provider, forceSoftwareRendering: true);
-        var gfx = new RdpgfxChannel(pipeline, HvRdpQualityMode.Balanced, _ => { });
-        var channel = gfx.AcceptChannel(1, _ => { })!;
-        channel.OnOpen();
-        void Send(ushort command, byte[] body)
-        {
-            byte[] packet = new byte[10 + body.Length];
-            packet[0] = 0xe0;
-            BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(2), command);
-            BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(6), body.Length + 8);
-            body.CopyTo(packet, 10);
-            channel.OnDataReceived(packet);
-        }
-        byte[] caps = new byte[12];
-        BinaryPrimitives.WriteUInt32LittleEndian(caps, RdpgfxCapVersions.V115);
-        caps[4] = 4;
-        caps[8] = (byte)RdpgfxCapsFlags.AvcDisabled;
-        Send(0x13, caps);
-        Send(11, new byte[8]);
-        Send(12, new byte[4]);
-        byte[] previous = Decode(provider, Band(0, 1), 1);
-        Assert.IsTrue(gfx.RequestQuality(HvRdpQualityMode.Quality));
-        bool Accepts(byte seq) => provider.TryDecodeClearCodec(Band(seq, 1), 1, 6, new byte[24], 4,
-            GfxSurfacePixelFormat.Xrgb8888, 0, 0, 1, 6);
-        Assert.IsFalse(Accepts(0), "An advertisement alone cannot restart the decoder");
-        Send(0x13, caps);
-        if (restart)
-        {
-            var packet = Band(0, 1);
-            packet[27] = 218;
-            previous = Decode(provider, packet, 1);
-            Assert.AreEqual((byte)218, previous[0]);
-        }
-        CollectionAssert.AreEqual(previous, Decode(provider, Band(1, 1, 0, shortHit), 1));
-        if (!restart)
-        {
-            // The immediately preceding column hit came from the previous encoder.
-            Assert.IsTrue(Accepts(0));
-            Assert.IsTrue(Accepts(1));
-        }
-        Assert.IsFalse(Accepts(0), "Only one sequence restart per confirmation");
-        Assert.IsTrue(Accepts(2));
-        channel.OnClose();
-    }
-
     // Six-pixel columns with synthetic colors. Reproduce the slot numbers seen
     // immediately after a graphics reset on the two cursor paths.
     internal static byte[] Band(byte sequence, int columns, int repeat = -1, bool shortHit = false)
