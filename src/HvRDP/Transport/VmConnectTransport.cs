@@ -102,13 +102,7 @@ internal sealed class VmConnectTransport : IAsyncDisposable
             await netStream.FlushAsync(cancellationToken).ConfigureAwait(false);
 
             var sslStream = _sslStream = new SslStream(netStream, leaveInnerStreamOpen: false);
-            var sslOptions = new SslClientAuthenticationOptions
-            {
-                TargetHost = HvRdpLimits.LoopbackHost,
-                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-                RemoteCertificateValidationCallback = ValidateVmmsServerCertificate,
-            };
+            var sslOptions = CreateVmmsTlsOptions();
 
             try
             {
@@ -145,6 +139,18 @@ internal sealed class VmConnectTransport : IAsyncDisposable
             throw;
         }
     }
+
+    // Each VMMS connection must negotiate a fresh outer TLS session. Reusing
+    // a session can fail on the first CredSSP response after reconnecting
+    // (SEC_E_INTERNAL_ERROR), even when the new TLS handshake succeeds.
+    internal SslClientAuthenticationOptions CreateVmmsTlsOptions() => new()
+    {
+        TargetHost = HvRdpLimits.LoopbackHost,
+        AllowTlsResume = false,
+        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+        CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+        RemoteCertificateValidationCallback = ValidateVmmsServerCertificate,
+    };
 
     private bool ValidateVmmsServerCertificate(
         object sender,
