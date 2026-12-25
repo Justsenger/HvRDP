@@ -300,6 +300,54 @@ public sealed unsafe partial class M2D3D11AndRdpgfxTests
     }
 
     [TestMethod]
+    public void ResetGraphics_LateMap_HoldsTwoDarkFramesUntilLitWithoutRestartingOnRemap()
+    {
+        using var compositor = new FrameCompositor();
+        using var pipeline = new GfxSurfacePipeline(compositor, () => { }, _ => { });
+        int published = 0;
+        using var sub = pipeline.SubscribeGpuFrames(() => published++, out _);
+        void Draw(uint id, byte value, ulong now)
+        {
+            pipeline.StartFrame(id, id);
+            pipeline.SolidFill(0, value, value, value, [new HvRdpRect(0, 0, 64, 64)]);
+            _ = pipeline.EndFrame(id, now);
+        }
+        void Map(ulong reset, ulong mapped)
+        {
+            Assert.IsTrue(pipeline.ResetGraphics(64, 64, reset));
+            Assert.IsTrue(pipeline.CreateSurface(0, 64, 64, GfxSurfacePixelFormat.Xrgb8888));
+            pipeline.MapSurfaceToOutput(0, 0, 0, mapped);
+        }
+
+        Map(100, 100);
+        Draw(1, 180, 101);
+        Assert.AreEqual(1, published);
+        Assert.IsTrue(pipeline.SyncGpuToCpuIfNeeded(101));
+
+        // 26100 sign-in: 1478 ms without a mapped surface, then two dark updates.
+        Map(87098, 88576);
+        Draw(23, 0, 88576);
+        Draw(24, 0, 88599);
+        Assert.AreEqual(1, published);
+        _ = pipeline.SyncGpuToCpuIfNeeded(88600);
+        using var frame = compositor.CaptureLatestFrame();
+        Assert.IsNotNull(frame);
+        Assert.AreEqual((byte)180, frame.Pixels[0]);
+        pipeline.MapSurfaceToOutput(0, 0, 0, 88602);
+        Assert.AreEqual(HvRdpLimits.ResizeGateTimeoutMs - 26, pipeline.GetResizeGateWaitTimeoutMs(88602));
+        Draw(25, 200, 88610);
+        Assert.AreEqual(2, published);
+        Assert.IsFalse(pipeline.IsResizeGateActive);
+
+        Map(90000, 92000);
+        Draw(26, 0, 92001);
+        Assert.AreEqual(2, published);
+        Assert.AreEqual(1, pipeline.GetResizeGateWaitTimeoutMs(92799));
+        Assert.AreEqual(Timeout.Infinite, pipeline.GetResizeGateWaitTimeoutMs(92800));
+        Assert.AreEqual(3, published);
+    }
+
+    [TestMethod]
     public void ResetGraphics_800msResizeGate_SuppressesBlackAndLShapeTransitionalFrames_AndFlushesOnDeadline()
     {
         using var compositor = new FrameCompositor();

@@ -38,6 +38,12 @@ internal sealed unsafe partial class GfxSurfacePipeline
                 !IsValidSurfaceSize(targetW, targetH) || x < 0 || y < 0)
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Invalid graphics surface mapping.");
 
+            // A reset may precede desktop mapping by seconds during sign-in.
+            // Only the first binding starts the visible transition. Rebinding
+            // while a dark frame is deferred must not extend its deadline.
+            if (_awaitingFullResizeFrame && !_hasMappedSurface && !_resizeDeferredPending)
+                _resizeGateStartMs = nowMs;
+
             // Each window has one binding. Desktop surfaces may occupy adjacent rectangles.
             for (int i = _mappings.Count - 1; i >= 0; i--)
             {
