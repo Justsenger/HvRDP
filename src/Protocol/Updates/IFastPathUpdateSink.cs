@@ -2,6 +2,7 @@ namespace HvRDP.Protocol;
 
 internal interface IFastPathUpdateSink
 {
+    void ResetFrame() { }
     void OnPointerHidden();
     void OnPointerDefault();
     void OnPointerPosition(int x, int y);

@@ -19,16 +19,16 @@ public sealed class ActivationAndDispatchTests
     public async Task RecheckFastInputAtActivationAndDequeue()
     {
         await using var session = Create();
-        session.OnConnectedInternal(new(true, true, true, 0));
+        session.Runtime.OnConnectedInternal(new(true, true, true, 0));
         foreach (ushort mask in new ushort[] { 1, 9, 33, 41, 0x1BD, 0x191, 9, 1 })
         {
-            session.ApplyActivation(Demand(1024, 768, mask));
+            session.Runtime.Run.Activate(Demand(1024, 768, mask));
             bool fast = (mask & 40) != 0;
             Assert.AreEqual(fast, session.Input.SynchronizeKeyboard(HvRdpKeyboardToggleState.None));
-            Assert.AreEqual(fast, session.AllowsFastInput(new() { Kind = OutboundCommandKind.ScanCode }));
+            Assert.AreEqual(fast, session.Runtime.AllowsFastInput(new() { Kind = OutboundCommandKind.ScanCode }));
             Assert.AreEqual(fast && (mask & 16) != 0, session.Input.SupportsUnicodeInput);
             Assert.AreEqual(fast && (mask & 128) != 0, session.Input.SupportsRelativePointer);
-            Assert.AreEqual(fast && (mask & 4) != 0, session.AllowsFastInput(new()
+            Assert.AreEqual(fast && (mask & 4) != 0, session.Runtime.AllowsFastInput(new()
                 { Kind = OutboundCommandKind.AbsolutePointer, Button = HvRdpPointerButton.XButton2, Down = false }));
         }
     }
@@ -39,12 +39,12 @@ public sealed class ActivationAndDispatchTests
     public async Task ClassicPaintingUsesActivatedSizeAndPaddedRows(int depth, int red)
     {
         await using var session = Create();
-        session.OnConnectedInternal(new(true, true, true, 0));
-        var bridge = new HvRdpSession.FastPathUpdateBridge(session);
+        session.Runtime.OnConnectedInternal(new(true, true, true, 0));
+        var bridge = new SessionRuntime.FastPathUpdateBridge(session.Runtime);
         byte[] data = [31, 0, 55, 55, 0, (byte)(red >> 8), 66, 66];
         foreach (int width in new[] { 1280, 640, 1366 })
         {
-            session.ApplyActivation(Demand(width, 480, 9));
+            session.Runtime.Run.Activate(Demand(width, 480, 9));
             bridge.OnLegacyBitmapUpdate([new(width - 1, 478, width, 480, 1, 2, depth, false, false, data)]);
             using var frame = session.CaptureFrame();
             Assert.IsNotNull(frame);
@@ -63,13 +63,13 @@ public sealed class ActivationAndDispatchTests
     public async Task SurfaceBatchPublishesOnceWithOrWithoutMarkersAndSurvivesSubscriberFailure()
     {
         await using var session = Create();
-        session.OnConnectedInternal(new(true, true, true, 0));
-        var bridge = new HvRdpSession.FastPathUpdateBridge(session);
+        session.Runtime.OnConnectedInternal(new(true, true, true, 0));
+        var bridge = new SessionRuntime.FastPathUpdateBridge(session.Runtime);
         var arrived = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
         session.FrameReceived += _ => throw new InvalidOperationException();
         session.FrameReceived += frame => arrived.TrySetResult(frame.Sequence);
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        Task dispatcher = session.RunDispatcherLoopAsync(stop.Token);
+        Task dispatcher = session.Runtime.RunDispatcherLoopAsync(stop.Token);
         SurfaceBitsCommand cmd = new(0, 0, 1, 1, 16, 0, 1, 1, new byte[] { 31, 0 });
         bridge.OnSurfaceBits(cmd);
         bridge.OnSurfaceBatchEnd();
@@ -125,7 +125,7 @@ public sealed class ActivationAndDispatchTests
         await using var session = Create();
         using var entered = new ManualResetEventSlim();
         using var resume = new ManualResetEventSlim();
-        session.StartCore(() =>
+        session.Runtime.StartCore(() =>
         {
             entered.Set();
             resume.Wait(TimeSpan.FromSeconds(5));
@@ -136,7 +136,7 @@ public sealed class ActivationAndDispatchTests
         var second = session.DisposeAsync().AsTask();
         Assert.AreSame(first, second);
         Assert.IsFalse(second.IsCompleted);
-        Assert.ThrowsExactly<ObjectDisposedException>(() => session.StartCore(null));
+        Assert.ThrowsExactly<ObjectDisposedException>(() => session.Runtime.StartCore(null));
         resume.Set();
         await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
     }
@@ -147,10 +147,10 @@ public sealed class ActivationAndDispatchTests
         await using var session = Create();
         var disconnected = new TaskCompletionSource<HvRdpDisconnectInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
         session.Disconnected += info => disconnected.TrySetResult(info);
-        session.StartCore(() =>
+        session.Runtime.StartCore(() =>
         {
-            session.ReportBackgroundFatalError(new(HvRdpErrorCode.FbrSharedMemoryFailed, "first"));
-            session.ReportBackgroundFatalError(new(HvRdpErrorCode.InternalError, "second"));
+            session.Runtime.ReportBackgroundFatalError(new(HvRdpErrorCode.FbrSharedMemoryFailed, "first"));
+            session.Runtime.ReportBackgroundFatalError(new(HvRdpErrorCode.InternalError, "second"));
             throw new OperationCanceledException();
         });
         var result = await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -162,7 +162,7 @@ public sealed class ActivationAndDispatchTests
     [TestMethod]
     public async Task DrainedBatchLeavesNoSignalsAndCloseWakesReader()
     {
-        using var q = new BoundedInputQueue();
+        using var q = new OutboundQueue();
         var batch = Enumerable.Repeat(new HvRdpKeyEvent(23, false, true), 128).ToArray();
         for (int i = 0; i < 16; i++)
         {

@@ -24,7 +24,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         int attempts = 0;
         session.FrameReceived += f => { if (f.Width == 2560) frame.TrySetResult(); };
         session.Disconnected += d => done.TrySetResult(d);
-        session.StartCore(() => { attempts++; return (pipe, Stream.Null); });
+        session.Runtime.StartCore(() => { attempts++; return (pipe, Stream.Null); });
         Handshake(pipe, 1004, 3840, 2160);
         OpenGraphics(pipe, 1004);
         SendSolidFrame(pipe, 1004, 2560, 1440, 55);
@@ -50,7 +50,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         });
         int attempts = 0;
         var reconnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        session.StartCore(() =>
+        session.Runtime.StartCore(() =>
         {
             if (++attempts == 1) return (first, Stream.Null);
             reconnect.TrySetResult();
@@ -138,7 +138,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         session.Connected += _ => connects++;
         session.Disconnected += _ => dropped++;
         session.FrameReceived += frame => frames.Writer.TryWrite(frame.Pixels[0]);
-        session.StartCore(() =>
+        session.Runtime.StartCore(() =>
         {
             opens.Writer.TryWrite(session.QualityMode);
             return (++attempts switch
@@ -209,9 +209,9 @@ public sealed partial class AutoDetectAndEdgeCaseTests
     [TestMethod]
     public void ReconnectDiscardsRawWritesAndPreservesOnlyTheLatestQueuedResize()
     {
-        using var queue = new BoundedInputQueue();
-        Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundItem.Operation.DisplayResize, AuxA = 3840 | (2160u << 16), AuxB = 100 }));
-        Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundItem.Operation.DisplayResize, AuxA = 5120 | (1440u << 16), AuxB = 175 }));
+        using var queue = new OutboundQueue();
+        Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundItem.Operation.DisplayResize, Width = 3840, Height = 2160, Scale = 100 }));
+        Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundItem.Operation.DisplayResize, Width = 5120, Height = 1440, Scale = 175 }));
         Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundItem.Operation.RawChannelWrite, ChannelId = 1004, Payload = [1] }));
         Assert.AreEqual((5120, 1440, 175u), queue.ResetForReconnect());
         Assert.IsFalse(queue.TryDequeue(out _));
@@ -268,7 +268,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
             return await next;
         }
 
-        session.StartCore(() => (++attempts switch
+        session.Runtime.StartCore(() => (++attempts switch
         {
             1 => first, 2 => second, _ => throw new InvalidOperationException("Third connection")
         }, Stream.Null));
@@ -335,7 +335,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         var done = new TaskCompletionSource<HvRdpDisconnectInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
         session.Connected += _ => connected++;
         session.Disconnected += d => done.TrySetResult(d);
-        session.StartCore(() => { attempts++; return (pipe, Stream.Null); });
+        session.Runtime.StartCore(() => { attempts++; return (pipe, Stream.Null); });
         Handshake(pipe, 1004, (ushort)width, (ushort)height, activate);
         pipe.Enqueue(ErrorInfo((uint)error));
         pipe.Enqueue(BuildMcsDisconnectProviderUltimatumTpkt(1));
@@ -361,7 +361,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         int attempts = 0;
         var done = new TaskCompletionSource<HvRdpDisconnectInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
         session.Disconnected += d => done.TrySetResult(d);
-        session.StartCore(() => (++attempts == 1 ? first : second, Stream.Null));
+        session.Runtime.StartCore(() => (++attempts == 1 ? first : second, Stream.Null));
         Handshake(first, 1004, 3840, 2160);
         first.Enqueue(ErrorInfo());
         await tap.ErrorSeen.Task.WaitAsync(Deadline);

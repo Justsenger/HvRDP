@@ -36,8 +36,10 @@ internal sealed partial class CliprdrChannel
         byte[]? unlockPdu = null;
         ushort chId = 0;
 
+        StaticChannelMux binding;
         lock (_gate)
         {
+            binding = _staticMux;
             if (!IsAvailableLocked || !_streamFileClipEnabled || _expiredListReplies != 0)
                 return false;
 
@@ -79,9 +81,9 @@ internal sealed partial class CliprdrChannel
         if (chId != 0)
         {
             if (unlockPdu is not null)
-                _staticMux.SendChannelPdu(chId, unlockPdu);
+                binding.SendChannelPdu(chId, unlockPdu);
             if (pduToSend is not null)
-                _staticMux.SendChannelPdu(chId, pduToSend);
+                binding.SendChannelPdu(chId, pduToSend);
         }
 
         _signalDispatcher();
@@ -104,8 +106,10 @@ internal sealed partial class CliprdrChannel
         ushort chId = 0;
         TaskCompletionSource<bool>? prevAck = null;
 
+        StaticChannelMux binding;
         lock (_gate)
         {
+            binding = _staticMux;
             if (!_localFilesActive)
                 return;
 
@@ -132,7 +136,7 @@ internal sealed partial class CliprdrChannel
 
         prevAck?.TrySetResult(false);
         if (emptyListPdu is not null && chId != 0)
-            _staticMux.SendChannelPdu(chId, emptyListPdu);
+            binding.SendChannelPdu(chId, emptyListPdu);
     }
 
     public bool PasteCurrentFiles()

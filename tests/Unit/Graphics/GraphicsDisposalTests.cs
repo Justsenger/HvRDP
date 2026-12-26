@@ -19,7 +19,7 @@ public sealed partial class GraphicsDisposalTests
             VmId = Guid.NewGuid(), EnhancedMode = true, Width = 320, Height = 240,
             ForceSoftwareRendering = software
         });
-        var pipeline = session.EnsureGfxPipeline()!;
+        var pipeline = session.Runtime.EnsureGfxPipeline()!;
         var state = await Task.Factory.StartNew(() =>
         {
             int before = IsGUIThread(0);

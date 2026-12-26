@@ -108,7 +108,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         using var writeMs = new MemoryStream();
         var transport = new VmConnectTransport(readMs, writeMs);
         var recvBuf = new HvRdpSession.TransportReadBuffer();
-        HvRdpSession.JoinMcsChannelAsync(transport, recvBuf, userChannelId: 1007, targetChannelId: 1008, CancellationToken.None).GetAwaiter().GetResult();
+        HvRDP.Transport.RdpHandshake.JoinMcsChannelAsync(transport, recvBuf, userChannelId: 1007, targetChannelId: 1008, CancellationToken.None).GetAwaiter().GetResult();
 
         byte[] writtenReq = writeMs.ToArray();
         CollectionAssert.AreEqual(McsSession.BuildChannelJoinRequestTpkt(1007, 1008), writtenReq);

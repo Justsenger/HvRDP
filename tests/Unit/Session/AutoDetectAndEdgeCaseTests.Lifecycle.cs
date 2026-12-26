@@ -70,12 +70,12 @@ public sealed partial class AutoDetectAndEdgeCaseTests
             VmId = Guid.NewGuid(), EnhancedMode = true, Width = 320, Height = 240,
             RedirectFileClipboard = true, PacketTap = tap
         });
-        var gfx = session.EnsureGfxPipeline()!;
+        var gfx = session.Runtime.EnsureGfxPipeline()!;
         int disconnects = 0;
         session.Disconnected += _ => Interlocked.Increment(ref disconnects);
         var ready = Channel.CreateUnbounded<bool>();
         using var sub = session.SubscribeGpuFrames(() => ready.Writer.TryWrite(true), out var reader);
-        session.StartCore(() => (++attempts == 1 ? pipe : replacementPipe, Stream.Null));
+        session.Runtime.StartCore(() => (++attempts == 1 ? pipe : replacementPipe, Stream.Null));
         Handshake(pipe, 1004, 320, 240);
         pipe.Enqueue(BuildDrdynvcCreateRequestTpkt(User, 1004, 1, RdpgfxChannel.DvcChannelName));
         void Confirm() => pipe.Enqueue(BuildDrdynvcZgfxUncompressedTpkt(User, 1004, 1,
@@ -155,7 +155,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         session.FrameReceived += f => frames.Writer.TryWrite(f.Pixels[0]);
         int disconnects = 0;
         session.Disconnected += _ => disconnects++;
-        session.StartCore(() =>
+        session.Runtime.StartCore(() =>
         {
             var connection = new AsyncPipeStream();
             connections.Writer.TryWrite(connection);
@@ -208,7 +208,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         session.Connected += _ => connects++;
         session.Disconnected += _ => disconnects++;
         var restarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        session.StartCore(() =>
+        session.Runtime.StartCore(() =>
         {
             if (++count == 1) return (first, Stream.Null);
             restarted.TrySetResult();

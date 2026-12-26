@@ -3,9 +3,9 @@ using HvRDP.Protocol;
 
 namespace HvRDP;
 
-public sealed partial class HvRdpSession
+internal sealed partial class SessionRuntime
 {
-    internal sealed class FastPathUpdateBridge(HvRdpSession owner) : IFastPathUpdateSink
+    internal sealed class FastPathUpdateBridge(SessionRuntime owner) : IFastPathUpdateSink
     {
         public void OnPointerHidden()
         {
@@ -49,7 +49,7 @@ public sealed partial class HvRdpSession
             }
         }
 
-        internal void ResetFrame()
+        public void ResetFrame()
         {
             _inFrame = _surfaceUpdated = false;
             owner._compositor.SetSurfaceFrameOpen(false);
@@ -62,25 +62,14 @@ public sealed partial class HvRdpSession
             if (!isBegin)
             {
                 _surfaceUpdated = false;
-                uint shareId = Volatile.Read(ref owner._activeShareId);
-                ushort userCh = owner._activeUserChannelId;
-                ushort ioCh = owner._activeIoChannelId;
-                if (shareId != 0 && userCh != 0 && ioCh != 0)
-                {
-                    byte[] ackPayload = RdpActivationAndPdu.BuildSurfaceFrameAcknowledgeMcsPayload(
-                        shareId,
-                        userCh,
-                        frameId,
-                        securityLayer: null);
-                    owner.EnqueueRawStaticChannelWrite(ioCh, ackPayload);
-                }
+                owner._run.Acknowledge(frameId);
                 owner.SignalDispatcher();
             }
         }
 
         public void OnSurfaceBits(in SurfaceBitsCommand command)
         {
-            int deskW = owner._classicWidth, deskH = owner._classicHeight;
+            int deskW = owner._run.ClassicWidth, deskH = owner._run.ClassicHeight;
             if (deskW <= 0 || deskH <= 0)
                 return;
 
@@ -177,7 +166,7 @@ public sealed partial class HvRdpSession
 
         public void OnLegacyBitmapUpdate(ReadOnlySpan<LegacyBitmapRectUpdate> rectangles)
         {
-            int deskW = owner._classicWidth, deskH = owner._classicHeight;
+            int deskW = owner._run.ClassicWidth, deskH = owner._run.ClassicHeight;
             if (deskW <= 0 || deskH <= 0)
                 return;
 
@@ -269,7 +258,7 @@ public sealed partial class HvRdpSession
             int bpp,
             ReadOnlySpan<byte> srcData)
         {
-            int deskW = owner._classicWidth, deskH = owner._classicHeight;
+            int deskW = owner._run.ClassicWidth, deskH = owner._run.ClassicHeight;
             if (paintWidth > bitmapWidth || paintHeight > bitmapHeight || deskW <= 0 || deskH <= 0)
                 return false;
 

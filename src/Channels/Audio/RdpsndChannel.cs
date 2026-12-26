@@ -75,7 +75,8 @@ internal sealed partial class RdpsndChannel : IStaticChannelHandler, IDynamicCha
     private readonly record struct PendingEvent(PendingEventKind Kind, bool Available, HvRdpAudioPacket? Packet);
 
     private readonly object _gate = new();
-    private readonly StaticChannelMux _staticMux;
+    private StaticChannelMux _staticMux;
+    internal void Bind(StaticChannelMux mux) => _staticMux = mux;
     private readonly Action _signalDispatcher;
     private readonly TransportContext _staticCtx = new(isDynamic: false);
 

@@ -23,14 +23,18 @@ internal sealed partial class CliprdrChannel
         ushort chId;
         HvRdpLocalFileReadCallback? callback = null;
         ulong capturedRevision;
+        StaticChannelMux binding;
         long generation;
         uint? lockId = body.Length == 28 ? BinaryPrimitives.ReadUInt32LittleEndian(body[24..]) : null;
+        CancellationToken token;
         FileSelection? selection = null;
 
         lock (_gate)
         {
             chId = _channelId;
+            binding = _staticMux;
             generation = _connectionGeneration;
+            token = _connectionToken;
             if (lockId is uint id) _lockedFiles.TryGetValue(id, out selection);
             var files = lockId.HasValue ? selection?.Files : _localFiles;
             callback = lockId.HasValue ? selection?.Read : _localFileCallback;
@@ -60,7 +64,7 @@ internal sealed partial class CliprdrChannel
             isSize,
             (long)pos,
             (int)cbRequested,
-            capturedRevision, generation, lockId, selection, callback);
+            capturedRevision, generation, lockId, selection, callback, binding, token);
     }
 
     private async Task ServeLocalFileContentsAsync(
@@ -70,12 +74,12 @@ internal sealed partial class CliprdrChannel
         long offset,
         int requestedCount,
         ulong expectedRevision, long generation, uint? lockId, FileSelection? selection,
-        HvRdpLocalFileReadCallback callback)
+        HvRdpLocalFileReadCallback callback, StaticChannelMux binding, CancellationToken token)
     {
         byte[]? resultBytes = null;
         try
         {
-            resultBytes = await callback(fileIndex, querySizeOnly, offset, requestedCount, CancellationToken.None).ConfigureAwait(false);
+            resultBytes = await callback(fileIndex, querySizeOnly, offset, requestedCount, token).ConfigureAwait(false);
         }
         catch
         {
@@ -102,7 +106,7 @@ internal sealed partial class CliprdrChannel
         }
 
         if (chId != 0)
-            _staticMux.SendChannelPdu(chId, pdu);
+            binding.SendChannelPdu(chId, pdu);
     }
 
     private void HandleServerFileContentsResponse(ushort msgFlags, ReadOnlySpan<byte> body)
@@ -163,6 +167,7 @@ internal sealed partial class CliprdrChannel
     {
         var tcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         uint streamId;
+        StaticChannelMux binding;
         long generation;
         ushort chId;
         cancellationToken.ThrowIfCancellationRequested();
@@ -196,6 +201,7 @@ internal sealed partial class CliprdrChannel
             if (pin)
                 _activeRemoteLock!.InFlight++;
 
+            binding = _staticMux;
             generation = _connectionGeneration;
             _pendingRemoteStreams[streamId] = new(epoch, dwFlags, lockId, requestedCount, tcs);
             chId = _channelId;
@@ -245,9 +251,9 @@ internal sealed partial class CliprdrChannel
             if (finishChId != 0)
             {
                 if (unlockPdu is not null)
-                    _staticMux.SendChannelPdu(finishChId, unlockPdu);
+                    binding.SendChannelPdu(finishChId, unlockPdu);
                 if (deferredListPdu is not null)
-                    _staticMux.SendChannelPdu(finishChId, deferredListPdu);
+                    binding.SendChannelPdu(finishChId, deferredListPdu);
             }
         }
     }

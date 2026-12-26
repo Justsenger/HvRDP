@@ -42,8 +42,10 @@ internal sealed partial class CliprdrChannel
         ushort chId = 0;
         TaskCompletionSource<bool>? supersededFileAck = null;
 
+        StaticChannelMux binding;
         lock (_gate)
         {
+            binding = _staticMux;
             if (!IsAvailableLocked)
                 return false;
 
@@ -86,9 +88,9 @@ internal sealed partial class CliprdrChannel
         if (chId != 0)
         {
             if (unlockPdu is not null)
-                _staticMux.SendChannelPdu(chId, unlockPdu);
+                binding.SendChannelPdu(chId, unlockPdu);
             if (pduToSend is not null)
-                _staticMux.SendChannelPdu(chId, pduToSend);
+                binding.SendChannelPdu(chId, pduToSend);
         }
 
         _signalDispatcher();

@@ -142,9 +142,9 @@ public sealed class FrameAndInputPrimitivesTests
     }
 
     [TestMethod]
-    public void BoundedInputQueue_ScanCodeNormalization_OobRelease_AndMoveCoalescing()
+    public void OutboundQueue_ScanCodeNormalization_OobRelease_AndMoveCoalescing()
     {
-        using var queue = new BoundedInputQueue();
+        using var queue = new OutboundQueue();
 
         // 0x36 (RShift) and 0x45 (NumLock) strip Extended=true
         Assert.IsTrue(queue.TryEnqueueScanCode(0x36, extended: true, down: true));

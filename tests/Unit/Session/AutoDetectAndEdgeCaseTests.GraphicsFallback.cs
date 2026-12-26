@@ -25,7 +25,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         session.Connected += _ => Interlocked.Increment(ref connected);
         session.Disconnected += info => done.TrySetResult(info);
         session.FrameReceived += f => frames.Writer.TryWrite((f.Width, f.Height, f.Sequence));
-        session.StartCore(() => (++attempts switch
+        session.Runtime.StartCore(() => (++attempts switch
         {
             1 => first, 2 => second, _ => throw new InvalidOperationException("Unexpected connection")
         }, Stream.Null));
@@ -106,7 +106,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         int attempts = 0;
         session.FrameReceived += _ => drawn.TrySetResult();
         session.Disconnected += info => done.TrySetResult(info);
-        session.StartCore(() => (++attempts == 1 ? first : second, Stream.Null));
+        session.Runtime.StartCore(() => (++attempts == 1 ? first : second, Stream.Null));
         Handshake(first, 1004, 1280, 800);
         OpenGraphics(first, 1004);
         SendSolidFrame(first, 1004, (ushort)frameWidth, (ushort)frameHeight, 123);

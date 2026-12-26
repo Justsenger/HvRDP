@@ -16,7 +16,7 @@ namespace HvRDP.Transport;
 /// </summary>
 internal sealed class VmConnectTransport : IAsyncDisposable
 {
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    internal ConnectionWriter Writer { get; }
     private readonly Stream? _testReadStream;
     private readonly Stream? _testWriteStream;
     private Socket? _socket;
@@ -31,9 +31,11 @@ internal sealed class VmConnectTransport : IAsyncDisposable
 
     public VmConnectTransport()
     {
+        Writer = new(() => _testWriteStream ?? (Stream?)_innerSslStream ?? _sslStream
+            ?? throw new ObjectDisposedException(nameof(VmConnectTransport)));
     }
 
-    internal VmConnectTransport(Stream testReadStream, Stream testWriteStream)
+    internal VmConnectTransport(Stream testReadStream, Stream testWriteStream) : this()
     {
         ArgumentNullException.ThrowIfNull(testReadStream);
         ArgumentNullException.ThrowIfNull(testWriteStream);
@@ -223,91 +225,24 @@ internal sealed class VmConnectTransport : IAsyncDisposable
         return active.ReadAsync(buffer, cancellationToken);
     }
 
-    public async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
-    {
-        Stream active = _testWriteStream ?? (Stream?)_innerSslStream ?? _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            await active.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
-            await active.FlushAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
-    }
+    public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+        => Writer.WriteAsync(buffer, cancellationToken);
 
-    /// <summary>
-    /// Atomically wraps <paramref name="clearPayload"/> with the optional security header / Standard RDP Security RC4 cipher
-    /// and transmits the MCS <c>SendDataRequest</c> TPKT under <see cref="_writeLock"/> so RC4 cipher state and wire order never diverge.
-    /// </summary>
-    internal async ValueTask WriteMcsSendDataAsync(
+    internal ValueTask WriteMcsSendDataAsync(
         ushort userChannelId,
         ushort targetChannelId,
         ushort secFlags,
         ReadOnlyMemory<byte> clearPayload,
         IRdpSecurityLayer? securityLayer,
         CancellationToken cancellationToken)
-    {
-        Stream active = _testWriteStream ?? (Stream?)_innerSslStream ?? _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            byte[] tpkt;
-            if (securityLayer is { IsEncrypted: true })
-            {
-                byte[] wrapped = securityLayer.WrapSlowPathPayload(secFlags, clearPayload.Span);
-                tpkt = McsSession.BuildSendDataRequestTpkt(userChannelId, targetChannelId, wrapped);
-            }
-            else if (secFlags != 0)
-            {
-                byte[] withBasicSec = new byte[4 + clearPayload.Length];
-                BinaryPrimitives.WriteUInt16LittleEndian(withBasicSec.AsSpan(0, 2), secFlags);
-                BinaryPrimitives.WriteUInt16LittleEndian(withBasicSec.AsSpan(2, 2), 0);
-                clearPayload.Span.CopyTo(withBasicSec.AsSpan(4));
-                tpkt = McsSession.BuildSendDataRequestTpkt(userChannelId, targetChannelId, withBasicSec);
-            }
-            else
-            {
-                tpkt = McsSession.BuildSendDataRequestTpkt(userChannelId, targetChannelId, clearPayload.Span);
-            }
+        => Writer.WriteMcsSendDataAsync(userChannelId, targetChannelId, secFlags, clearPayload, securityLayer, cancellationToken);
 
-            await active.WriteAsync(tpkt, cancellationToken).ConfigureAwait(false);
-            await active.FlushAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
-    }
-
-    /// <summary>
-    /// Atomically encodes and encrypts (if Standard RDP Security is active) a FastPath input command under <see cref="_writeLock"/>.
-    /// </summary>
-    internal async ValueTask WriteFastPathInputAsync(
+    internal ValueTask WriteFastPathInputAsync(
         Memory.OutboundCommand cmd,
         IRdpSecurityLayer? securityLayer,
         IHvRdpPacketTap? packetTap,
         CancellationToken cancellationToken)
-    {
-        Stream active = _testWriteStream ?? (Stream?)_innerSslStream ?? _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            byte[] fpPdu = FastPathCodec.EncodeInputCommand(in cmd, securityLayer);
-            if (fpPdu.Length > 0)
-            {
-                packetTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.FastPath, "FASTPATH_INPUT", fpPdu);
-                await active.WriteAsync(fpPdu, cancellationToken).ConfigureAwait(false);
-                await active.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
-    }
+        => Writer.WriteFastPathInputAsync(cmd, securityLayer, packetTap, cancellationToken);
 
     public void Abort()
     {
@@ -334,6 +269,6 @@ internal sealed class VmConnectTransport : IAsyncDisposable
             try { await _networkStream.DisposeAsync().ConfigureAwait(false); } catch { }
         }
         try { _socket?.Dispose(); } catch { }
-        _writeLock.Dispose();
+        Writer.Dispose();
     }
 }

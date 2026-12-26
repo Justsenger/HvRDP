@@ -7,8 +7,9 @@ namespace HvRDP.Memory;
 /// engine-level scan-code normalization, and shrink-resize button-UP protection.
 /// Key press/release and mouse button clicks are never dropped or overwritten by mouse moves.
 /// </summary>
-internal sealed class BoundedInputQueue : IDisposable
+internal sealed class OutboundQueue : IDisposable
 {
+    private const int MaxQueuedBytes = 32 * 1024 * 1024;
     private readonly object _gate = new();
     private readonly OutboundItem[] _ring = new OutboundItem[HvRdpLimits.InputQueueCapacity];
     private readonly SemaphoreSlim _signal = new(0, 1);
@@ -152,7 +153,7 @@ internal sealed class BoundedInputQueue : IDisposable
 
             if (_count >= HvRdpLimits.InputQueueCapacity)
                 return false;
-            if (payloadLen > HvRdpLimits.MaxClipboardSnapshotBytes - _queuedPayloadBytes)
+            if (payloadLen > MaxQueuedBytes - _queuedPayloadBytes)
                 return false;
 
             int idx = (_head + _count) % HvRdpLimits.InputQueueCapacity;
@@ -213,7 +214,7 @@ internal sealed class BoundedInputQueue : IDisposable
                 ref var cmd = ref _ring[(_head + i) % _ring.Length];
                 if (cmd.Kind == OutboundItem.Operation.DisplayResize)
                 {
-                    latest = ((int)(cmd.AuxA & 0xffff), (int)(cmd.AuxA >> 16), cmd.AuxB);
+                    latest = (cmd.Width, cmd.Height, cmd.Scale);
                     break;
                 }
             }

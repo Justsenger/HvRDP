@@ -39,6 +39,7 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
     private readonly Dictionary<string, IDynamicChannelListener> _listeners = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, ActiveDvc> _channels = new();
     private readonly StaticChannelMux _staticMux;
+    internal Action<ushort, uint, byte[]>? EnqueueMessage { get; init; }
     private readonly IHvRdpPacketTap? _packetTap;
     private ushort _staticChannelId;
     private ushort _negotiatedVersion = 3;
@@ -156,18 +157,34 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
             return;
         }
 
+        // The session reserves one queue item. Only the writer expands it.
+        var message = payload.ToArray();
+        ushort binding = _staticChannelId;
+        if (EnqueueMessage is { } enqueue)
+            enqueue(binding, dynamicChannelId, message);
+        else
+            foreach (var fragment in Fragment(dynamicChannelId, message))
+                _staticMux.SendChannelPdu(binding, fragment);
+    }
+
+    internal static IEnumerable<byte[]> Fragment(uint dynamicChannelId, ReadOnlyMemory<byte> payload)
+    {
+        byte[] idBuf = new byte[4];
+        byte cbId = WriteVariableUInt(idBuf, dynamicChannelId, out int idBytes);
+        int maxSingleData = StaticChannelMux.ChannelChunkLength - (1 + idBytes);
+
         // Fragmented DVC write: DATA_FIRST_PDU followed by DATA_PDU chunks
-        Span<byte> lenBuf = stackalloc byte[4];
+        byte[] lenBuf = new byte[4];
         byte cbLen = WriteVariableUInt(lenBuf, (uint)payload.Length, out int lenBytes);
         int firstHdrLen = 1 + idBytes + lenBytes;
         int firstChunk = StaticChannelMux.ChannelChunkLength - firstHdrLen;
 
         byte[] firstPkt = new byte[StaticChannelMux.ChannelChunkLength];
         firstPkt[0] = (byte)((CmdDataFirst << 4) | (cbLen << 2) | cbId);
-        idBuf[..idBytes].CopyTo(firstPkt.AsSpan(1));
-        lenBuf[..lenBytes].CopyTo(firstPkt.AsSpan(1 + idBytes));
-        payload[..firstChunk].CopyTo(firstPkt.AsSpan(firstHdrLen));
-        _staticMux.SendChannelPdu(_staticChannelId, firstPkt);
+        idBuf.AsSpan(0, idBytes).CopyTo(firstPkt.AsSpan(1));
+        lenBuf.AsSpan(0, lenBytes).CopyTo(firstPkt.AsSpan(1 + idBytes));
+        payload.Span[..firstChunk].CopyTo(firstPkt.AsSpan(firstHdrLen));
+        yield return firstPkt;
 
         int offset = firstChunk;
         while (offset < payload.Length)
@@ -175,9 +192,9 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
             int take = Math.Min(maxSingleData, payload.Length - offset);
             byte[] nextPkt = new byte[1 + idBytes + take];
             nextPkt[0] = (byte)((CmdData << 4) | cbId);
-            idBuf[..idBytes].CopyTo(nextPkt.AsSpan(1));
-            payload.Slice(offset, take).CopyTo(nextPkt.AsSpan(1 + idBytes));
-            _staticMux.SendChannelPdu(_staticChannelId, nextPkt);
+            idBuf.AsSpan(0, idBytes).CopyTo(nextPkt.AsSpan(1));
+            payload.Span.Slice(offset, take).CopyTo(nextPkt.AsSpan(1 + idBytes));
+            yield return nextPkt;
             offset += take;
         }
     }

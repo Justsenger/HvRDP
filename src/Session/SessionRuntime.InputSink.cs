@@ -2,9 +2,9 @@ using HvRDP.Memory;
 
 namespace HvRDP;
 
-public sealed partial class HvRdpSession
+internal sealed partial class SessionRuntime
 {
-    private sealed class InputSinkImpl(HvRdpSession owner) : IHvRdpInputSink
+    private sealed class InputSinkImpl(SessionRuntime owner) : IHvRdpInputSink
     {
         public bool SupportsRelativePointer =>
             Volatile.Read(ref owner._connected) != 0 &&
@@ -28,21 +28,21 @@ public sealed partial class HvRdpSession
         {
             if (!owner.CanAcceptDisplayInput)
                 return false;
-            return owner._inputQueue.TryEnqueueScanCode(scanCode, extended, down);
+            return owner._run.Outbound.TryEnqueueScanCode(scanCode, extended, down);
         }
 
         public bool SendScanCodes(ReadOnlySpan<HvRdpKeyEvent> events)
         {
             if (!owner.CanAcceptDisplayInput)
                 return false;
-            return owner._inputQueue.TryEnqueueScanCodes(events);
+            return owner._run.Outbound.TryEnqueueScanCodes(events);
         }
 
         public bool SendUnicodeKey(ushort utf16CodeUnit, bool down)
         {
             if (!owner._options.EnhancedMode || utf16CodeUnit == 0 || !SupportsUnicodeInput || !owner.CanAcceptDisplayInput)
                 return false;
-            return owner._inputQueue.TryEnqueue(new OutboundCommand
+            return owner._run.Outbound.TryEnqueue(new OutboundCommand
             {
                 Kind = OutboundCommandKind.UnicodeKey,
                 Code = utf16CodeUnit,
@@ -54,7 +54,7 @@ public sealed partial class HvRdpSession
         {
             if (!owner.CanAcceptDisplayInput)
                 return false;
-            return owner._inputQueue.TryEnqueue(new OutboundCommand
+            return owner._run.Outbound.TryEnqueue(new OutboundCommand
             {
                 Kind = OutboundCommandKind.PauseKey,
             });
@@ -64,7 +64,7 @@ public sealed partial class HvRdpSession
         {
             if (!owner.FastInputAvailable || ((uint)toggles & ~0xFu) != 0 || Volatile.Read(ref owner._connected) == 0 || Volatile.Read(ref owner._disposed) != 0)
                 return false;
-            return owner._inputQueue.TryEnqueue(new OutboundCommand
+            return owner._run.Outbound.TryEnqueue(new OutboundCommand
             {
                 Kind = OutboundCommandKind.KeyboardSync,
                 Toggles = (uint)toggles,
@@ -77,14 +77,14 @@ public sealed partial class HvRdpSession
                 return false;
             if (!owner.PointerSupported(button, horizontalWheel)) return false;
             if (down) Volatile.Write(ref owner._pointerActivity, 1);
-            return owner._inputQueue.TryEnqueueAbsolutePointer(
+            return owner._run.Outbound.TryEnqueueAbsolutePointer(
                 x,
                 y,
                 button,
                 down,
                 wheel,
-                Volatile.Read(ref owner._desktopWidth),
-                Volatile.Read(ref owner._desktopHeight), horizontalWheel);
+                Volatile.Read(ref owner._desktop.Width),
+                Volatile.Read(ref owner._desktop.Height), horizontalWheel);
         }
 
         public bool SendRelativePointer(short dx, short dy, HvRdpPointerButton button = HvRdpPointerButton.None, bool down = false, short wheel = 0, short horizontalWheel = 0)
@@ -93,14 +93,14 @@ public sealed partial class HvRdpSession
                 return false;
             if (!owner.PointerSupported(button, horizontalWheel)) return false;
             if (down) Volatile.Write(ref owner._pointerActivity, 1);
-            return owner._inputQueue.TryEnqueueRelativePointer(
+            return owner._run.Outbound.TryEnqueueRelativePointer(
                 dx,
                 dy,
                 button,
                 down,
                 wheel,
-                Volatile.Read(ref owner._desktopWidth),
-                Volatile.Read(ref owner._desktopHeight), horizontalWheel);
+                Volatile.Read(ref owner._desktop.Width),
+                Volatile.Read(ref owner._desktop.Height), horizontalWheel);
         }
 
         public bool RequestResize(int width, int height, uint desktopScale = 100)
@@ -120,17 +120,18 @@ public sealed partial class HvRdpSession
             if (evenWidth < HvRdpLimits.MinDesktopDimension)
                 evenWidth = HvRdpLimits.MinDesktopDimension;
 
-            lock (owner._resizeGate)
+            lock (owner._desktop.Gate)
             {
                 // CAPS may arrive before the outbound loop resumes after a reconnect.
-                if (owner._fallback2kLatched && owner._dispChannel!.TryUpdateReconnectTarget(evenWidth, height, desktopScale))
+                if (owner._desktop.BudgetLimited && owner._dispChannel!.TryUpdateReconnectTarget(evenWidth, height, desktopScale))
                     return true;
 
-                return owner._inputQueue.TryEnqueue(new OutboundItem
+                return owner._run.Outbound.TryEnqueue(new OutboundItem
                 {
                     Kind = OutboundItem.Operation.DisplayResize,
-                    AuxA = (uint)evenWidth | ((uint)height << 16),
-                    AuxB = desktopScale,
+                    Width = evenWidth,
+                    Height = height,
+                    Scale = desktopScale,
                 });
             }
         }

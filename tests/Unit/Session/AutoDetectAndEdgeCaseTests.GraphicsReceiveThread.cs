@@ -39,7 +39,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         });
         using var input = new AsyncPipeStream();
         using var output = new MemoryStream();
-        var run = session.RunSteadyStateForTestingAsync(input, output, 1007, 1003, 1008, 0x000103EAu, new ushort[] { 1004 });
+        var run = session.Runtime.RunSteadyStateForTestingAsync(input, output, 1007, 1003, 1008, 0x000103EAu, new ushort[] { 1004 });
         input.Enqueue(BuildDrdynvcCreateRequestTpkt(1007, 1004, 1, "Microsoft::Windows::RDS::DisplayControl"));
         if (requestGraphics)
             input.Enqueue(BuildDrdynvcCreateRequestTpkt(1007, 1004, 2, RdpgfxChannel.DvcChannelName));
@@ -48,7 +48,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
 
         var result = await run.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.AreEqual(HvRdpErrorCode.None, result.ErrorCode);
-        Assert.AreEqual(requestGraphics, session.CurrentGraphics is not null);
+        Assert.AreEqual(requestGraphics, session.Runtime.CurrentGraphics is not null);
     }
 
     private sealed class GraphicsThreadTap : IHvRdpPacketTap
@@ -104,12 +104,12 @@ public sealed partial class AutoDetectAndEdgeCaseTests
             VmId = Guid.NewGuid(), EnhancedMode = true, Width = 640, Height = 480,
             ForceSoftwareRendering = software, PacketTap = tap
         });
-        bool hardware = session.EnsureGfxPipeline()!.IsHardwareD3D11;
+        bool hardware = session.Runtime.EnsureGfxPipeline()!.IsHardwareD3D11;
         using var input = new AsyncPipeStream();
         using var output = new MemoryStream();
         var ready = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
         session.GfxCapsConfirmed += v => ready.TrySetResult(v);
-        var run = session.RunSteadyStateForTestingAsync(input, output, 1007, 1003, 1008, 0x000103EAu, new ushort[] { 1004 });
+        var run = session.Runtime.RunSteadyStateForTestingAsync(input, output, 1007, 1003, 1008, 0x000103EAu, new ushort[] { 1004 });
         input.Enqueue(BuildDrdynvcCreateRequestTpkt(1007, 1004, 1, RdpgfxChannel.DvcChannelName));
         input.Enqueue(BuildDrdynvcZgfxUncompressedTpkt(1007, 1004, 1, BuildRdpgfxCapsConfirmPdu(RdpgfxCapVersions.V81, RdpgfxCapsFlags.SmallCache)));
         Assert.AreEqual(RdpgfxCapVersions.V81, await ready.Task.WaitAsync(TimeSpan.FromSeconds(10)));

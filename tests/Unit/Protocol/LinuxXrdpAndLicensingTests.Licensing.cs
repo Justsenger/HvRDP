@@ -191,19 +191,12 @@ public sealed partial class LinuxXrdpAndLicensingTests
             s2c.Position = 0;
 
             using var c2s = new MemoryStream();
-            await using var transport = new VmConnectTransport(s2c, c2s);
-            DemandActiveInfo demand = await tlsSession.WaitForDemandActiveAsync(
-                transport,
-                new HvRdpSession.TransportReadBuffer(),
-                new StaticChannelMux((_, _) => { }),
-                new FastPathCodec(),
-                new NullSink(),
-                new RdpAutoDetect(),
-                userCh,
-                ioCh,
-                messageChannelId: 0,
-                securityLayer: null,
-                CancellationToken.None);
+            var run = tlsSession.Runtime.Run;
+            run.Open((s2c, c2s));
+            run.UserId = userCh;
+            run.IoId = ioCh;
+            DemandActiveInfo demand = await tlsSession.Runtime.CreateRouter().WaitForDemandActiveAsync(
+                new NullSink(), CancellationToken.None);
 
             Assert.AreEqual(shareId, demand.ShareId);
             byte[] sentTpkt = c2s.ToArray();
@@ -243,19 +236,13 @@ public sealed partial class LinuxXrdpAndLicensingTests
             s2c.Position = 0;
 
             using var c2s = new MemoryStream();
-            await using var transport = new VmConnectTransport(s2c, c2s);
-            DemandActiveInfo demand = await rdpSession.WaitForDemandActiveAsync(
-                transport,
-                new HvRdpSession.TransportReadBuffer(),
-                new StaticChannelMux((_, _) => { }),
-                new FastPathCodec(),
-                new NullSink(),
-                new RdpAutoDetect(),
-                userCh,
-                ioCh,
-                messageChannelId: 0,
-                clientSec,
-                CancellationToken.None);
+            var run = rdpSession.Runtime.Run;
+            run.Open((s2c, c2s));
+            run.UserId = userCh;
+            run.IoId = ioCh;
+            run.Security = clientSec;
+            DemandActiveInfo demand = await rdpSession.Runtime.CreateRouter().WaitForDemandActiveAsync(
+                new NullSink(), CancellationToken.None);
 
             Assert.AreEqual(shareId, demand.ShareId);
             byte[] sentTpkt = c2s.ToArray();

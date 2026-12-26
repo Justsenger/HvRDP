@@ -115,7 +115,17 @@ internal sealed partial class CliprdrChannel : IStaticChannelHandler, IHvRdpClip
         uint Epoch = 0);
 
     private readonly object _gate = new();
-    private readonly StaticChannelMux _staticMux;
+    private StaticChannelMux _staticMux;
+    private CancellationToken _connectionToken;
+
+    internal void Bind(StaticChannelMux mux, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            _staticMux = mux;
+            _connectionToken = token;
+        }
+    }
     private readonly Action _signalDispatcher;
     private readonly Func<bool> _injectPasteCtrlV;
 

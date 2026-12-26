@@ -65,23 +65,13 @@ public sealed partial class AutoDetectAndEdgeCaseTests
             inboundHandshake.Position = 0;
 
             using var outboundHandshake = new MemoryStream();
-            await using var hsTransport = new VmConnectTransport(inboundHandshake, outboundHandshake);
-            var recvBuf = new HvRdpSession.TransportReadBuffer();
-            var staticMux = new StaticChannelMux((_, _) => { });
-            var autoDetect = new RdpAutoDetect(hsSession.SetAutoDetectMetricsInternal);
-
-            DemandActiveInfo demand = await hsSession.WaitForDemandActiveAsync(
-                hsTransport,
-                recvBuf,
-                staticMux,
-                new FastPathCodec(),
-                new NullFastPathSink(),
-                autoDetect,
-                userCh,
-                ioCh,
-                msgCh,
-                securityLayer: null,
-                CancellationToken.None);
+            var run = hsSession.Runtime.Run;
+            run.Open((inboundHandshake, outboundHandshake));
+            run.UserId = userCh;
+            run.IoId = ioCh;
+            run.MessageId = msgCh;
+            DemandActiveInfo demand = await hsSession.Runtime.CreateRouter().WaitForDemandActiveAsync(
+                new NullFastPathSink(), CancellationToken.None);
 
             Assert.AreEqual(shareId, demand.ShareId);
             Assert.AreEqual(350_000u, hsSession.DetectedBandwidthKbps);
@@ -137,7 +127,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
             s2c.Position = 0;
 
             using var c2s = new MemoryStream();
-            HvRdpDisconnectInfo disc = await steadySession.RunSteadyStateForTestingAsync(
+            HvRdpDisconnectInfo disc = await steadySession.Runtime.RunSteadyStateForTestingAsync(
                 s2c,
                 c2s,
                 userCh,
@@ -231,7 +221,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
                 step3Confirm115Tcs.TrySetResult(ver);
         };
 
-        Task<HvRdpDisconnectInfo> runTask = session.RunSteadyStateForTestingAsync(
+        Task<HvRdpDisconnectInfo> runTask = session.Runtime.RunSteadyStateForTestingAsync(
             s2c,
             c2s,
             userCh,
@@ -364,7 +354,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         s2c.Position = 0;
 
         using var c2s = new MemoryStream();
-        HvRdpDisconnectInfo returnedDisc = await session.RunSteadyStateForTestingAsync(
+        HvRdpDisconnectInfo returnedDisc = await session.Runtime.RunSteadyStateForTestingAsync(
             s2c,
             c2s,
             userCh,
