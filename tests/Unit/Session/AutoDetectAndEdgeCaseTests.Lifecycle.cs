@@ -70,7 +70,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
             VmId = Guid.NewGuid(), EnhancedMode = true, Width = 320, Height = 240,
             RedirectFileClipboard = true, PacketTap = tap
         });
-        var gfx = session.Runtime.EnsureGfxPipeline()!;
+        var gfx = session.Runtime.Graphics.EnsurePipeline()!;
         int disconnects = 0;
         session.Disconnected += _ => Interlocked.Increment(ref disconnects);
         var ready = Channel.CreateUnbounded<bool>();

@@ -3,7 +3,7 @@ using static HvRDP.Graphics.D3D11ComInterop;
 
 namespace HvRDP.Graphics;
 
-internal sealed unsafe partial class GfxSurfacePipeline
+internal sealed unsafe partial class SurfaceStore
 {
     private struct CacheSlot
     {
@@ -50,7 +50,7 @@ internal sealed unsafe partial class GfxSurfacePipeline
             EnsureCacheSlotCapacityLocked(cacheSlot);
 
             ref CacheSlot cs = ref _cache[cacheSlot];
-            bool needAlloc = _isHardwareD3D11
+            bool needAlloc = _backend.IsHardwareD3D11
                 ? (cs.Texture == null || cs.Width != w || cs.Height != h)
                 : (cs.CpuPixels is null || cs.Width != w || cs.Height != h);
 
@@ -58,7 +58,7 @@ internal sealed unsafe partial class GfxSurfacePipeline
             {
                 long bytes = BgraBytes(w, h);
                 long replaced = BgraBytes(cs.Width, cs.Height);
-                long cacheLimit = (_confirmedCapsFlags & RdpgfxCapsFlags.SmallCache) != 0
+                long cacheLimit = SmallCache
                     ? 16L * 1024L * 1024L
                     : 100L * 1024L * 1024L;
 
@@ -71,23 +71,9 @@ internal sealed unsafe partial class GfxSurfacePipeline
                 _cacheBytes -= replaced;
                 cs.Release();
 
-                if (_isHardwareD3D11)
+                if (_backend.IsHardwareD3D11)
                 {
-                    D3D11_TEXTURE2D_DESC td = new()
-                    {
-                        Width = (uint)w,
-                        Height = (uint)h,
-                        MipLevels = 1,
-                        ArraySize = 1,
-                        Format = DXGI_FORMAT_B8G8R8A8_UNORM,
-                        SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
-                        Usage = D3D11_USAGE_DEFAULT,
-                        BindFlags = D3D11_BIND_SHADER_RESOURCE,
-                        CPUAccessFlags = 0,
-                        MiscFlags = 0,
-                    };
-
-                    if (Failed(Device_CreateTexture2D(_dev, in td, out cs.Texture)) || cs.Texture == null)
+                    if (!_backend.TryCreateCacheTexture(w, h, out cs.Texture))
                         return false;
                 }
                 else
@@ -100,22 +86,13 @@ internal sealed unsafe partial class GfxSurfacePipeline
                 cs.Height = (ushort)h;
             }
 
-            if (_isHardwareD3D11 && cs.Texture != null)
+            if (_backend.IsHardwareD3D11 && cs.Texture != null)
             {
-                D3D11_BOX sbox = new()
-                {
-                    Left = (uint)clamped.Left,
-                    Top = (uint)clamped.Top,
-                    Front = 0,
-                    Right = (uint)(clamped.Left + w),
-                    Bottom = (uint)(clamped.Top + h),
-                    Back = 1,
-                };
-                Context_CopySubresourceRegion(_ctx, cs.Texture, 0, 0, 0, 0, s.TexBgra, 0, &sbox);
+                _backend.CopyRegion(cs.Texture, 0, 0, s.TexBgra, clamped);
                 cs.CacheKey = cacheKey;
                 cs.Occupied = true;
             }
-            else if (!_isHardwareD3D11 && cs.CpuPixels is not null && s.CpuMirror is not null)
+            else if (!_backend.IsHardwareD3D11 && cs.CpuPixels is not null && s.CpuMirror is not null)
             {
                 int rowBytes = w * 4;
                 for (int y = 0; y < h; y++)
@@ -157,15 +134,14 @@ internal sealed unsafe partial class GfxSurfacePipeline
                 if (cw <= 0 || ch <= 0)
                     continue;
 
-                if (_isHardwareD3D11 && cs.Texture != null)
+                if (_backend.IsHardwareD3D11 && cs.Texture != null)
                 {
-                    D3D11_BOX sbox = new() { Left = 0, Top = 0, Front = 0, Right = (uint)cw, Bottom = (uint)ch, Back = 1 };
-                    Context_CopySubresourceRegion(_ctx, dst.TexBgra, 0, (uint)dx, (uint)dy, 0, cs.Texture, 0, &sbox);
+                    _backend.CopyRegion(dst.TexBgra, dx, dy, cs.Texture, new(0, 0, cw, ch));
                     var drect = new HvRdpRect(dx, dy, dx + cw, dy + ch);
                     dst.MarkGpuAhead(drect);
                     dst.RecordDirty(drect);
                 }
-                else if (!_isHardwareD3D11 && cs.CpuPixels is not null && dst.CpuMirror is not null)
+                else if (!_backend.IsHardwareD3D11 && cs.CpuPixels is not null && dst.CpuMirror is not null)
                 {
                     int srcStride = cs.Width * 4;
                     int rowBytes = cw * 4;

@@ -47,7 +47,7 @@ internal static class RdpHandshake
                 {
                     throw new HvRdpProtocolException(
                         HvRdpErrorCode.SecurityLayerFailed,
-                        $"Guest RDP server rejected inner X.224 negotiation with failure code 0x{x224Res.FailureCode:X8}.");
+                        $"Virtual machine RDP server rejected inner X.224 negotiation with failure code 0x{x224Res.FailureCode:X8}.");
                 }
 
                 selectedProtocol = x224Res.SelectedProtocol;
@@ -127,7 +127,7 @@ internal static class RdpHandshake
                 demandInfo = await router.WaitForDemandActiveAsync(updates, hsToken,
                     gccResp.ServerCertificateBlob).ConfigureAwait(false);
                 Volatile.Write(ref run.ShareId, demandInfo.ShareId);
-                await SendActivationFinalizationAsync(run.Options, transport, demandInfo, userChannelId, ioChannelId, securityLayer, hsToken).ConfigureAwait(false);
+                await run.SendActivationFinalizationAsync(demandInfo, hsToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (handshakeTimeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
@@ -160,29 +160,5 @@ internal static class RdpHandshake
                 HvRdpErrorCode.ProtocolViolation,
                 $"MCS ChannelJoinConfirm failed for channel {targetChannelId}.");
         }
-    }
-
-    internal static async Task SendActivationFinalizationAsync(HvRdpSessionOptions options,
-        VmConnectTransport transport,
-        DemandActiveInfo demand,
-        ushort userChannelId,
-        ushort ioChannelId,
-        IRdpSecurityLayer? securityLayer,
-        CancellationToken cancellationToken)
-    {
-        byte[] confirm = RdpActivationAndPdu.BuildConfirmActiveMcsPayload(demand, userChannelId, options, securityLayer, wrapWithSecurityLayer: false);
-        await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, confirm, securityLayer, cancellationToken).ConfigureAwait(false);
-
-        byte[] sync = RdpActivationAndPdu.BuildSynchronizeMcsPayload(demand.ShareId, userChannelId, securityLayer: null);
-        await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, sync, securityLayer, cancellationToken).ConfigureAwait(false);
-
-        byte[] coop = RdpActivationAndPdu.BuildControlMcsPayload(demand.ShareId, userChannelId, action: 0x0004, securityLayer: null);
-        await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, coop, securityLayer, cancellationToken).ConfigureAwait(false);
-
-        byte[] reqCtrl = RdpActivationAndPdu.BuildControlMcsPayload(demand.ShareId, userChannelId, action: 0x0001, securityLayer: null);
-        await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, reqCtrl, securityLayer, cancellationToken).ConfigureAwait(false);
-
-        byte[] fontList = RdpActivationAndPdu.BuildFontListMcsPayload(demand.ShareId, userChannelId, securityLayer: null);
-        await transport.WriteMcsSendDataAsync(userChannelId, ioChannelId, 0, fontList, securityLayer, cancellationToken).ConfigureAwait(false);
     }
 }

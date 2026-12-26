@@ -1,12 +1,10 @@
 using HvRDP.Channels;
 using HvRDP.Graphics;
-using HvRDP.Memory;
-using HvRDP.Protocol;
 using HvRDP.Transport;
 
 namespace HvRDP;
 
-internal sealed partial class SessionRuntime : IAsyncDisposable
+internal sealed partial class SessionRuntime
 {
     private async Task RunSessionAsync(CancellationToken cancellationToken, Func<(Stream Read, Stream Write)>? testStreams)
     {
@@ -88,10 +86,10 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
                 graphicsFailure = await RunConnectionAsync(token, testStreams).ConfigureAwait(false);
             }
             catch (Exception ex) when (!token.IsCancellationRequested && Volatile.Read(ref _disposed) == 0 &&
-                CurrentGraphics is { IsHardwareD3D11: true } gfx)
+                Graphics.Current is { IsHardwareD3D11: true } gfx)
             {
-                await GetGraphicsWorker();
-                int status = DeviceFailureStatus(ex, gfx);
+                await Graphics.GetWorker();
+                int status = SessionGraphics.DeviceFailureStatus(ex, gfx);
                 if (!GfxSurfacePipeline.IsDeviceLoss(status) || !gfx.RecoverDevice(status)) throw;
                 return ReconnectReason.GraphicsDeviceLost;
             }
@@ -100,7 +98,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         {
             if (failure.Status is int hr) Interlocked.CompareExchange(ref _firstVideoError, hr, 0);
             if (token.IsCancellationRequested || Volatile.Read(ref _disposed) != 0 ||
-                CurrentGraphics?.DisableFailedVideoDecoders() != true) throw;
+                Graphics.Current?.DisableFailedVideoDecoders() != true) throw;
             return ReconnectReason.VideoDecoderFailed;
         }
 
@@ -122,9 +120,9 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         }
 
         await previous.DisposeAsync().ConfigureAwait(false);
-        if (CurrentGraphics is { IsHardwareD3D11: true }) await GetGraphicsWorker();
+        if (Graphics.Current is { IsHardwareD3D11: true }) await Graphics.GetWorker();
         bool keepFrame = reason != ReconnectReason.DesktopBudgetFallback;
-        CurrentGraphics?.ResetConnection(keepFrame);
+        Graphics.Current?.ResetConnection(keepFrame);
         if (!keepFrame) _compositor.ResetConnection();
         return true;
     }

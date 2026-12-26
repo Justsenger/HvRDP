@@ -40,7 +40,7 @@ public sealed class ActivationAndDispatchTests
     {
         await using var session = Create();
         session.Runtime.OnConnectedInternal(new(true, true, true, 0));
-        var bridge = new SessionRuntime.FastPathUpdateBridge(session.Runtime);
+        var bridge = session.Runtime.CreateUpdates();
         byte[] data = [31, 0, 55, 55, 0, (byte)(red >> 8), 66, 66];
         foreach (int width in new[] { 1280, 640, 1366 })
         {
@@ -64,7 +64,7 @@ public sealed class ActivationAndDispatchTests
     {
         await using var session = Create();
         session.Runtime.OnConnectedInternal(new(true, true, true, 0));
-        var bridge = new SessionRuntime.FastPathUpdateBridge(session.Runtime);
+        var bridge = session.Runtime.CreateUpdates();
         var arrived = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
         session.FrameReceived += _ => throw new InvalidOperationException();
         session.FrameReceived += frame => arrived.TrySetResult(frame.Sequence);

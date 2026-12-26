@@ -1,7 +1,5 @@
 using HvRDP.Channels;
-using HvRDP.Graphics;
 using HvRDP.Memory;
-using HvRDP.Protocol;
 using HvRDP.Transport;
 
 namespace HvRDP;
@@ -20,6 +18,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
     private readonly DesktopState _desktop;
     private volatile ConnectionRun _run;
     internal ConnectionRun Run => _run;
+    internal SessionGraphics Graphics { get; }
 
     internal SessionRuntime(HvRdpSessionOptions options)
     {
@@ -31,6 +30,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         _quality = (int)options.Quality;
         _compositor = new FrameCompositor(options.NativeCursorMode);
         _inputSink = new InputSinkImpl(this);
+        Graphics = new(options, _compositor, SignalDispatcher, RecordObservedCodecMaskInternal, _desktop.Present);
         InitializeEndpoints();
     }
 
@@ -45,11 +45,11 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
 
     public IHvRdpInputSink Input => _inputSink;
 
-    public IHvRdpClipboardEndpoint? Clipboard => _clipboardEndpoint;
+    public IHvRdpClipboardEndpoint? Clipboard => _cliprdrChannel;
 
-    public IHvRdpAudioOutputEndpoint? AudioOutput => _audioOutputEndpoint;
+    public IHvRdpAudioOutputEndpoint? AudioOutput => _rdpsndChannel;
 
-    public IHvRdpAudioInputEndpoint? AudioInput => _audioInputEndpoint;
+    public IHvRdpAudioInputEndpoint? AudioInput => _audinChannel;
 
     private int _quality;
     private readonly object _qualityGate = new();
@@ -83,33 +83,26 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
 
     public uint DetectedBaseRttMs => Volatile.Read(ref _run.BaseRtt);
 
-    private IHvRdpClipboardEndpoint? _clipboardEndpoint;
-    private IHvRdpAudioOutputEndpoint? _audioOutputEndpoint;
-    private IHvRdpAudioInputEndpoint? _audioInputEndpoint;
-
     private readonly SemaphoreSlim _dispatcherSignal = new(0, int.MaxValue);
-    private readonly object _gfxInitGate = new();
     private bool _lastDispatchedLocalDesktopScale;
     private DispChannel? _dispChannel;
     private CliprdrChannel? _cliprdrChannel;
     private RdpsndChannel? _rdpsndChannel;
     private AudinChannel? _audinChannel;
-    private GfxSurfacePipeline? _gfxPipeline;
-    private GraphicsReceiveThread? _graphicsReceiver;
     private int _firstVideoError;
     private HvRdpProtocolException? _backgroundFatalException;
 
     public IDisposable SubscribeGpuFrames(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader)
     {
         ArgumentNullException.ThrowIfNull(onGpuFrameAvailable);
-        return SubscribeGpuFramesCore(onGpuFrameAvailable, out reader);
+        return Graphics.SubscribeGpuFrames(onGpuFrameAvailable, out reader);
     }
 
     public HvRdpFrame? CaptureFrame()
     {
         if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _connected) == 0)
             return null;
-        SyncGpuToCpuIfNeeded();
+        Graphics.SyncGpuToCpuIfNeeded();
         return _compositor.CaptureLatestFrame();
     }
 
@@ -138,6 +131,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         {
             if (_cleanup is not null) return new(_cleanup.Task);
             Volatile.Write(ref _disposed, 1);
+            Graphics.StopAcceptingSubscriptions();
             completion = _cleanup = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
         _ = CompleteCleanupAsync(completion);
@@ -165,7 +159,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
             try { await _released.Task.WaitAsync(TimeSpan.FromMilliseconds(150)).ConfigureAwait(false); }
             catch (TimeoutException) { }
         }
-        _stopCts.Cancel();
+        try { _stopCts.Cancel(); } catch (AggregateException) { }
         _run.Outbound.Close();
         SignalSessionStopCore();
 
@@ -183,10 +177,11 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
 
         try
         {
-            await DisposeRuntimeResourcesCoreAsync().ConfigureAwait(false);
+            await Graphics.DisposeAsync().ConfigureAwait(false);
         }
         finally
         {
+            _dispatcherSignal.Dispose();
             _compositor.Dispose();
             await _run.DisposeAsync().ConfigureAwait(false);
             _stopCts.Dispose();
@@ -212,16 +207,6 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
             {
             }
         }
-    }
-
-    internal void AttachEndpointsInternal(
-        IHvRdpClipboardEndpoint? clipboard,
-        IHvRdpAudioOutputEndpoint? audioOutput,
-        IHvRdpAudioInputEndpoint? audioInput)
-    {
-        _clipboardEndpoint = clipboard;
-        _audioOutputEndpoint = audioOutput;
-        _audioInputEndpoint = audioInput;
     }
 
     internal void OnConnectedInternal(HvRdpConnectedInfo info)

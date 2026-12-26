@@ -7,6 +7,6 @@ public interface IHvRdpGpuFrameReader
 {
     /// <summary>Acquires the most recent GPU frame, or <see langword="null"/> if no newer GPU frame is ready.</summary>
     HvRdpGpuFrame? TakeLatest();
-    /// <summary>Requests CPU frame readback and returns the sequence threshold from which CPU delivery resumes.</summary>
+    /// <summary>Requests CPU frame readback and returns the new GPU texture pool epoch, or zero for an inactive reader.</summary>
     ulong RequestCpu();
 }

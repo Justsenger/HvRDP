@@ -203,7 +203,7 @@ internal sealed class InboundRouter(ConnectionRun run, Func<ushort, GraphicsRece
                         Volatile.Write(ref run.ShareId, currentShareId);
                         run.SetInputFlags(0);
                         updateBridge.ResetFrame();
-                        await RdpHandshake.SendActivationFinalizationAsync(run.Options, run.Transport, slowPdu.DemandActive, run.UserId, run.IoId, run.Security, token).ConfigureAwait(false);
+                        await run.SendActivationFinalizationAsync(slowPdu.DemandActive, token).ConfigureAwait(false);
                         run.Activate(slowPdu.DemandActive);
                         break;
 

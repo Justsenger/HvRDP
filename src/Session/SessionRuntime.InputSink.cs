@@ -20,7 +20,7 @@ internal sealed partial class SessionRuntime
             set
             {
                 owner._compositor.NativeCursorMode = value;
-                owner.NotifyCursorStateChangedCore();
+                owner.SignalDispatcher();
             }
         }
 

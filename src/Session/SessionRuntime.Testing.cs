@@ -1,12 +1,9 @@
 using HvRDP.Channels;
-using HvRDP.Graphics;
-using HvRDP.Memory;
 using HvRDP.Protocol;
-using HvRDP.Transport;
 
 namespace HvRDP;
 
-internal sealed partial class SessionRuntime : IAsyncDisposable
+internal sealed partial class SessionRuntime
 {
     /// <summary>
     /// Internal test seam executing the real steady-state 3-loop runtime (<c>Inbound</c> + <c>Outbound</c> + <c>Dispatcher</c>)
@@ -69,7 +66,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         {
             Volatile.Write(ref _connected, 0);
             Volatile.Write(ref _desktop.Ready, 0);
-            if (CurrentGraphics is { IsHardwareD3D11: true }) await GetGraphicsWorker();
+            if (Graphics.Current is { IsHardwareD3D11: true }) await Graphics.GetWorker();
             run.CloseChannels();
             try { DrainPendingCallbacksOutsideLocks(); } catch { }
             await run.DisposeAsync().ConfigureAwait(false);

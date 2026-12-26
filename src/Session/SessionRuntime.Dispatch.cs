@@ -1,12 +1,9 @@
 using HvRDP.Channels;
 using HvRDP.Graphics;
-using HvRDP.Memory;
-using HvRDP.Protocol;
-using HvRDP.Transport;
 
 namespace HvRDP;
 
-internal sealed partial class SessionRuntime : IAsyncDisposable
+internal sealed partial class SessionRuntime
 {
     internal async Task RunDispatcherLoopAsync(CancellationToken cancellationToken)
     {
@@ -28,12 +25,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
 
     private async ValueTask<int> DispatcherDelayAsync()
     {
-        // Use one snapshot. A newly published pipeline must not accidentally be
-        // polled on this thread between the hardware check and the resize gate.
-        var gfx = CurrentGraphics;
-        int waitMs = gfx is { IsHardwareD3D11: true }
-            ? await GetGraphicsWorker().InvokeAsync(gfx.PollDispatcher).ConfigureAwait(false)
-            : gfx?.GetResizeGateWaitTimeoutMs((ulong)Environment.TickCount64) ?? Timeout.Infinite;
+        int waitMs = await Graphics.PollAsync().ConfigureAwait(false);
         ulong nowTickMs = (ulong)Environment.TickCount64;
         waitMs = MinTimeout(waitMs, _dispChannel?.GetWaitTimeoutMs(nowTickMs) ?? Timeout.Infinite);
         waitMs = MinTimeout(waitMs, _cliprdrChannel?.CheckTimeoutsAndGetWaitMs(nowTickMs) ?? Timeout.Infinite);

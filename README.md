@@ -77,11 +77,13 @@ HvRDP.slnx
 src/
   HvRDP.csproj
   Contracts/      Public API types in the HvRDP namespace
-  Session/        Session lifecycle, dispatch and input
-  Connection/     Transport, security and encoding
-  Protocol/       Framing, negotiation, activation, licensing and updates
-  Channels/       Virtual channels
-  Graphics/       Frame storage, codecs, D3D11, video and interop
+  Session/        Public session, persistent endpoints, input and recovery decisions
+  Connection/     One connection, handshake, inbound routing and serialized writes
+  Protocol/       Framing, negotiation, activation, licensing, input and updates
+  Channels/       Static and dynamic channels, display, audio and clipboard
+  Codecs/         CPU bitmap, ClearCodec, NSCodec and RemoteFX decoders
+  Graphics/       Classic updates, surface state, D3D11 video and frame publication
+  Frames/         Shared CPU compositor, frame leases and geometry
 tests/
   HvRDP.Tests.csproj
   Unit/           Offline unit, protocol replay, codec parity and boundary tests

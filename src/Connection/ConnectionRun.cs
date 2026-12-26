@@ -39,6 +39,13 @@ internal sealed class ConnectionRun : IAsyncDisposable
         Dynamic.RegisterListener(_frameBuffer);
     }
 
+    internal void Cancel()
+    {
+        // A local file reader may register its own callback. It must not prevent
+        // joining the reader, writer and dispatcher or releasing their resources.
+        try { Lifetime.Cancel(); } catch (AggregateException) { }
+    }
+
     internal void Abort()
     {
         try { _stop?.Set(); } catch (ObjectDisposedException) { }
@@ -128,11 +135,29 @@ internal sealed class ConnectionRun : IAsyncDisposable
             Writer.WriteMcsSendDataAsync(UserId, item.ChannelId, 0, payload, Security, token);
     }
 
+    internal async Task SendActivationFinalizationAsync(DemandActiveInfo demand, CancellationToken cancellationToken)
+    {
+        byte[] confirm = RdpActivationAndPdu.BuildConfirmActiveMcsPayload(demand, UserId, Options, Security, wrapWithSecurityLayer: false);
+        await Writer.WriteMcsSendDataAsync(UserId, IoId, 0, confirm, Security, cancellationToken).ConfigureAwait(false);
+
+        byte[] sync = RdpActivationAndPdu.BuildSynchronizeMcsPayload(demand.ShareId, UserId, securityLayer: null);
+        await Writer.WriteMcsSendDataAsync(UserId, IoId, 0, sync, Security, cancellationToken).ConfigureAwait(false);
+
+        byte[] coop = RdpActivationAndPdu.BuildControlMcsPayload(demand.ShareId, UserId, action: 0x0004, securityLayer: null);
+        await Writer.WriteMcsSendDataAsync(UserId, IoId, 0, coop, Security, cancellationToken).ConfigureAwait(false);
+
+        byte[] reqCtrl = RdpActivationAndPdu.BuildControlMcsPayload(demand.ShareId, UserId, action: 0x0001, securityLayer: null);
+        await Writer.WriteMcsSendDataAsync(UserId, IoId, 0, reqCtrl, Security, cancellationToken).ConfigureAwait(false);
+
+        byte[] fontList = RdpActivationAndPdu.BuildFontListMcsPayload(demand.ShareId, UserId, securityLayer: null);
+        await Writer.WriteMcsSendDataAsync(UserId, IoId, 0, fontList, Security, cancellationToken).ConfigureAwait(false);
+    }
+
     internal void CloseChannels()
     {
         if (_closed) return;
         _closed = true;
-        if (!Lifetime.IsCancellationRequested) Lifetime.Cancel();
+        if (!Lifetime.IsCancellationRequested) Cancel();
         Abort();
         Channels.DisconnectAll();
         _frameBuffer?.Dispose();

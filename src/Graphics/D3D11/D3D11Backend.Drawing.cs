@@ -3,9 +3,9 @@ using static HvRDP.Graphics.D3D11ComInterop;
 
 namespace HvRDP.Graphics;
 
-internal sealed unsafe partial class GfxSurfacePipeline
+internal sealed unsafe partial class D3D11Backend
 {
-    private void UploadRegion16Locked(GfxSurface s, Region16 region)
+    internal void UploadRegion16Locked(GfxSurface s, Region16 region)
     {
         ReadOnlySpan<HvRdpRect> rects = region.Rectangles;
         if (rects.IsEmpty)

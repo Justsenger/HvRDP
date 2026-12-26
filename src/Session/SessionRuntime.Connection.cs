@@ -1,14 +1,22 @@
-using HvRDP.Channels;
 using HvRDP.Graphics;
 using HvRDP.Memory;
-using HvRDP.Protocol;
 using HvRDP.Transport;
 
 namespace HvRDP;
 
-internal sealed partial class SessionRuntime : IAsyncDisposable
+internal sealed partial class SessionRuntime
 {
-    internal InboundRouter CreateRouter() => new(_run, GraphicsReceiver, SignalDispatcher);
+    internal FastPathUpdateBridge CreateUpdates()
+    {
+        var run = _run;
+        return new(_compositor, SignalDispatcher, () => (run.ClassicWidth, run.ClassicHeight), run.Acknowledge);
+    }
+
+    internal InboundRouter CreateRouter()
+    {
+        var run = _run;
+        return new(run, id => Graphics.ReceiverFor(id, run.Dynamic.StaticChannelId), SignalDispatcher);
+    }
 
     private async Task<bool> RunConnectionAsync(CancellationToken token, Func<(Stream Read, Stream Write)>? testStreams)
     {
@@ -20,7 +28,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         {
             BindChannels(run);
             var router = CreateRouter();
-            var info = await RdpHandshake.ActivateAsync(run, router, new FastPathUpdateBridge(this),
+            var info = await RdpHandshake.ActivateAsync(run, router, CreateUpdates(),
                 streams is null, token).ConfigureAwait(false);
             OnConnectedInternal(info);
             return await RunActiveConnectionAsync(run, router).ConfigureAwait(false);
@@ -28,7 +36,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         finally
         {
             // Channel close releases surface decoders on the same worker that consumed the last PDU.
-            if (CurrentGraphics is { IsHardwareD3D11: true }) await GetGraphicsWorker();
+            if (Graphics.Current is { IsHardwareD3D11: true }) await Graphics.GetWorker();
             run.CloseChannels();
         }
     }
@@ -36,12 +44,12 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
     private async Task<bool> RunActiveConnectionAsync(ConnectionRun run, InboundRouter router)
     {
         SignalDispatcher();
-        var inboundTask = router.ReceiveAsync(new FastPathUpdateBridge(this));
+        var inboundTask = router.ReceiveAsync(CreateUpdates());
         var outboundTask = RunOutboundLoopAsync(run);
         var dispatcherTask = RunDispatcherLoopAsync(run.Lifetime.Token);
 
         Task completed = await Task.WhenAny(inboundTask, outboundTask, dispatcherTask).ConfigureAwait(false);
-        run.Lifetime.Cancel();
+        run.Cancel();
         SignalSessionStopCore();
 
         try
@@ -115,7 +123,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
                         await ReleaseAsync().ConfigureAwait(false);
                         // A GPU-only subscriber may never have requested a CPU snapshot.
                         // Preserve the displayed image before teardown drops the mapping.
-                        SyncGpuToCpuIfNeeded();
+                        Graphics.SyncGpuToCpuIfNeeded();
                         run.QualityChanged = true;
                         return;
                     }
