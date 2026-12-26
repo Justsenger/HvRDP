@@ -35,7 +35,7 @@ internal sealed unsafe partial class GfxSurfacePipeline
             }
 
             long seq = _pool.CurrentSequence;
-            if (!_hasMappedSurface || _syncedCpuSeq == seq)
+            if (!HasMappedSurface || _syncedCpuSeq == seq)
                 goto exit;
 
             GfxSurface? s = GetActiveMappingLocked();
@@ -73,7 +73,7 @@ internal sealed unsafe partial class GfxSurfacePipeline
         wakeCpu = false;
         gpuDimsReady = null;
 
-        if (!_hasMappedSurface)
+        if (!HasMappedSurface)
             return;
 
         GfxSurface? s = GetActiveMappingLocked();

@@ -5,7 +5,7 @@ using System.Text;
 namespace HvRDP.Tests;
 
 /// <summary>
-/// Zero-reflection binary container (<c>.hvcap</c>) for golden PDU stream recordings and SHA-256 frame digests.
+/// Zero-reflection binary container (<c>.hvcap</c>) for deterministic PDU stream recordings and SHA-256 frame digests.
 /// </summary>
 internal static class HvRdpCaptureFormat
 {

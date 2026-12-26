@@ -84,9 +84,7 @@ src/
   Graphics/       Frame storage, codecs, D3D11, video and interop
 tests/
   HvRDP.Tests.csproj
-  Unit/           Offline tests
-  Golden/         Reproducible packet and pixel comparisons
-  Fuzz/           Input mutation tests
+  Unit/           Offline unit, protocol replay, codec parity and boundary tests
   Integration/    Opt-in live virtual machine tests
   Support/        Shared fixtures and process setup
 artifacts/        Generated build, test, publish and package outputs

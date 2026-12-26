@@ -5,7 +5,7 @@ namespace HvRDP.Tests;
 public sealed partial class LiveEnvironmentSmokeTests
 {
     [TestMethod]
-    public async Task LiveVm_EnhancedSessionM4_DynamicResizeOddWidthDpiAndClipboardEndpoint()
+    public async Task LiveVm_EnhancedSession_DynamicResizeDpiAndClipboardRoundTrip()
     {
         string? rawVmId = Environment.GetEnvironmentVariable("HVRDP_LIVE_VM_ID");
         if (string.IsNullOrWhiteSpace(rawVmId) || !Guid.TryParse(rawVmId, out Guid vmId))
@@ -75,7 +75,7 @@ public sealed partial class LiveEnvironmentSmokeTests
                         await Task.Delay(600);
                         continue;
                     }
-                    Assert.Fail($"M4 session disconnected before Connected: {earlyDisc} | Trace={tap.DumpSummary()}");
+                    Assert.Fail($"Enhanced session disconnected before Connected: {earlyDisc} | Trace={tap.DumpSummary()}");
                 }
 
                 HvRdpConnectedInfo conn = await connectedTcs.Task;
@@ -92,7 +92,7 @@ public sealed partial class LiveEnvironmentSmokeTests
                         await Task.Delay(600);
                         continue;
                     }
-                    Assert.Fail($"M4 session disconnected before first GPU frame: {midDisc} | Trace={tap.DumpSummary()}");
+                    Assert.Fail($"Enhanced session disconnected before first GPU frame: {midDisc} | Trace={tap.DumpSummary()}");
                 }
 
                 // Verify odd width 1365x768 @ 150% settled to exact even 1364x768 painted GPU texture
@@ -128,7 +128,7 @@ public sealed partial class LiveEnvironmentSmokeTests
                 Assert.AreEqual(768, initialH);
                 Assert.IsGreaterThan(4096L, nonBlack);
                 await WaitForDetectedBandwidthAsync(session, disconnectedTcs.Task, timeoutCts.Token);
-                Assert.IsGreaterThan(10_000u, session.DetectedBandwidthKbps, $"Expected RDP8 NetworkAutoDetect bandwidth > 10 Mbps in M4 session, got {session.DetectedBandwidthKbps} Kbps.");
+                Assert.IsGreaterThan(10_000u, session.DetectedBandwidthKbps, $"Expected RDP8 NetworkAutoDetect bandwidth > 10 Mbps in Enhanced session, got {session.DetectedBandwidthKbps} Kbps.");
 
                 // Issue dynamic resize to 1280x720 @ 125%:
                 // - If virtual machine is logged into desktop (disp DVC open), virtual machine resizes dynamically to 1280x720.
@@ -159,7 +159,7 @@ public sealed partial class LiveEnvironmentSmokeTests
 
                 if (session.Clipboard.IsAvailable || clipAvailableTcs.Task.IsCompleted)
                 {
-                    Assert.IsTrue(session.Clipboard.SetClipboard(new HvRdpClipboardSnapshot(Text: "HvRDP-M4-Live-Clipboard")));
+                    Assert.IsTrue(session.Clipboard.SetClipboard(new HvRdpClipboardSnapshot(Text: "HvRDP-Live-Clipboard")));
                 }
 
                 // Exercise Unicode + RelativePointer (capability-gated across Win10/Win11) over live Enhanced Session

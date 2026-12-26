@@ -38,7 +38,7 @@ internal sealed unsafe partial class GfxSurfacePipeline
             // A reset may precede desktop mapping by seconds during sign-in.
             // Only the first binding starts the visible transition. Rebinding
             // while a dark frame is deferred must not extend its deadline.
-            if (_awaitingFullResizeFrame && !_hasMappedSurface && !_resizeDeferredPending)
+            if (_awaitingFullResizeFrame && !HasMappedSurface && !_resizeDeferredPending)
                 _resizeGateStartMs = nowMs;
 
             // Each window has one binding. Desktop surfaces may occupy adjacent rectangles.

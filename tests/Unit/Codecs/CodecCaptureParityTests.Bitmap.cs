@@ -3,7 +3,7 @@ using System.Buffers.Binary;
 
 namespace HvRDP.Tests;
 
-public sealed partial class CodecGoldenParityTests
+public sealed partial class CodecCaptureParityTests
 {
     private static byte[] BuildDeterministicRle16Packet(out byte[] expectedBgra)
     {

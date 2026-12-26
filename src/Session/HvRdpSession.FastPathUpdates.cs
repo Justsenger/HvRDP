@@ -23,7 +23,7 @@ public sealed partial class HvRdpSession
 
         public void OnPointerDefault()
         {
-            // Handled via OnPointerShape(DefaultSystemArrow) right after OnPointerDefault in FastPathCodec.
+            // Handled via OnPointerShape(s_defaultSystemArrow) right after OnPointerDefault in FastPathCodec.
         }
 
         public void OnPointerPosition(int x, int y)

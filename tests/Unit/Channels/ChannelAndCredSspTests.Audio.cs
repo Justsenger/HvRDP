@@ -105,7 +105,7 @@ public sealed partial class ChannelAndCredSspTests
     }
 
     [TestMethod]
-    public void RdpsndAndAudinChannels_PortedAudioSelftest_UpconversionCrossThreadBarrierAndReentrantClose()
+    public void RdpsndAndAudinChannels_FormatConversionCrossThreadBarrierAndReentrantClose()
     {
         var outbound = new List<byte[]>();
         var mux = CreateCapturingStaticMux("rdpsnd", outbound, out ushort sndChId);
@@ -342,7 +342,7 @@ public sealed partial class ChannelAndCredSspTests
     }
 
     [TestMethod]
-    public void AudioWrapGolden()
+    public void AudioTimestampWraparoundAndConfirmation()
     {
         var packets = new List<byte[]>();
         var mux = CreateCapturingStaticMux("rdpsnd", packets, out ushort id);

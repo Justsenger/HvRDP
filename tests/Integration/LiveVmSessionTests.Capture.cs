@@ -6,7 +6,7 @@ namespace HvRDP.Tests;
 public sealed partial class LiveVmSessionTests
 {
     [TestMethod]
-    public async Task Track07_ConcurrentCaptureFrameStormAndGpuCpuReopenMonotonicity()
+    public async Task ConcurrentFrameCapture_PreservesSequenceMonotonicityAcrossGpuCpuTransitions()
     {
         if (!TryGetLiveVmId(out Guid vmId))
             return;
@@ -57,7 +57,7 @@ public sealed partial class LiveVmSessionTests
                         await Task.Delay(600);
                         continue;
                     }
-                    Assert.Fail($"Track07 disconnected before Connected: {d}");
+                    Assert.Fail($"Capture session disconnected before Connected: {d}");
                 }
 
                 if (await Task.WhenAny(firstGpuTcs.Task, discTcs.Task).WaitAsync(cts.Token) == discTcs.Task)
@@ -71,7 +71,7 @@ public sealed partial class LiveVmSessionTests
                         await Task.Delay(600);
                         continue;
                     }
-                    Assert.Fail($"Track07 disconnected before first GPU frame: {d}");
+                    Assert.Fail($"Capture session disconnected before first GPU frame: {d}");
                 }
 
                 // Wait for painted desktop GPU frame

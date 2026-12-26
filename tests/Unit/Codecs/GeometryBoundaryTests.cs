@@ -3,13 +3,13 @@ using HvRDP.Codecs;
 namespace HvRDP.Tests;
 
 [TestClass]
-public sealed class GeometryFuzzTests
+public sealed class GeometryBoundaryTests
 {
     [TestMethod]
-    public void CheckedRect_Fuzz100kRandomInputsNeverOverflows()
+    public void CheckedRect_RandomInputsNeverOverflow()
     {
         var rng = new Random(0x5A17_2026);
-        Span<byte> dummy = stackalloc byte[256];
+        Span<byte> scratch = stackalloc byte[256];
         for (int i = 0; i < 100_000; i++)
         {
             int x = rng.Next(int.MinValue, int.MaxValue);
@@ -23,9 +23,9 @@ public sealed class GeometryFuzzTests
             {
                 Assert.IsTrue(r.IsWithin(sw, sh));
             }
-            if (CheckedRect.TryGetRowSpan(dummy, 64, x & 31, y & 7, (w & 15) + 1, out var span))
+            if (CheckedRect.TryGetRowSpan(scratch, 64, x & 31, y & 7, (w & 15) + 1, out var span))
             {
-                Assert.IsTrue(span.Length <= dummy.Length);
+                Assert.IsTrue(span.Length <= scratch.Length);
             }
         }
     }

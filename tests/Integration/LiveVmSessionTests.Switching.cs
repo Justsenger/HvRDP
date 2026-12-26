@@ -6,7 +6,7 @@ namespace HvRDP.Tests;
 public sealed partial class LiveVmSessionTests
 {
     [TestMethod]
-    public async Task Track03_BasicFbrAndEnhancedSessionSeamlessSwitching()
+    public async Task SessionModeSwitching_TransitionsBetweenBasicAndEnhancedModes()
     {
         if (!TryGetLiveVmId(out Guid vmId))
             return;

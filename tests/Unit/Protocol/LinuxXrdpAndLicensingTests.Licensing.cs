@@ -13,7 +13,7 @@ namespace HvRDP.Tests;
 public sealed partial class LinuxXrdpAndLicensingTests
 {
     [TestMethod]
-    public void MsRdpeleClientLicensing_Full4WayHandshake_ProprietaryRsa1_X509_FallbackCert_AndErrorAlertTransitions()
+    public void RdpClientLicensing_CompletesFourWayHandshakeAcrossCertificateTypesAndAlerts()
     {
         using RSA rsa = RSA.Create(1024);
         RSAParameters priv = rsa.ExportParameters(includePrivateParameters: true);

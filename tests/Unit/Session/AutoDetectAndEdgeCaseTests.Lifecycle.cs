@@ -21,7 +21,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
     }
 
     [TestMethod, DoNotParallelize]
-    public async Task ZeroLeakLifecycle()
+    public async Task RepeatedSessionLifecycle_ReleasesHandlesAndChannels()
     {
         using var process = Process.GetCurrentProcess();
         var handles = new List<int>();
@@ -132,9 +132,9 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         gfx.EndFrame(3, 220);
         Assert.AreNotEqual(0u, session.ObservedGfxCodecMask & RdpgfxObservedCodecBits.NsCodec);
         var channels = new ChannelAndCredSspTests();
-        await channels.ClipboardGolden();
-        channels.AudioWrapGolden();
-        channels.RdpsndAndAudinChannels_PortedAudioSelftest_UpconversionCrossThreadBarrierAndReentrantClose();
+        await channels.ClipboardFileLockLifecycleAndConcurrency();
+        channels.AudioTimestampWraparoundAndConfirmation();
+        channels.RdpsndAndAudinChannels_FormatConversionCrossThreadBarrierAndReentrantClose();
         sub.Dispose();
         await session.DisposeAsync();
         Assert.AreEqual(1, disconnects);

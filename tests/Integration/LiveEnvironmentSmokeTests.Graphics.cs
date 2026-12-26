@@ -6,7 +6,7 @@ namespace HvRDP.Tests;
 public sealed partial class LiveEnvironmentSmokeTests
 {
     [TestMethod]
-    public async Task LiveVm_EnhancedSessionFrameRate_D3D11ZeroCopyGpuAndCaptureFrame()
+    public async Task LiveVm_EnhancedSessionFrameRate_PublishesSharedGpuTextureAndCpuCapture()
     {
         string? rawVmId = Environment.GetEnvironmentVariable("HVRDP_LIVE_VM_ID");
         if (string.IsNullOrWhiteSpace(rawVmId) || !Guid.TryParse(rawVmId, out Guid vmId))
@@ -138,7 +138,7 @@ public sealed partial class LiveEnvironmentSmokeTests
     }
 
     [TestMethod]
-    public async Task LiveVm_EnhancedSessionQualityMode_SoftwareCodecsClearCodecAndProgressiveZeroCopyGpu()
+    public async Task LiveVm_EnhancedSessionQuality_DecodesSoftwareCodecsAndPublishesGpuTexture()
     {
         string? rawVmId = Environment.GetEnvironmentVariable("HVRDP_LIVE_VM_ID");
         if (string.IsNullOrWhiteSpace(rawVmId) || !Guid.TryParse(rawVmId, out Guid vmId))
@@ -253,7 +253,7 @@ public sealed partial class LiveEnvironmentSmokeTests
                 Assert.IsGreaterThan(10_000u, session.DetectedBandwidthKbps, $"Expected RDP8 NetworkAutoDetect bandwidth > 10 Mbps in Quality mode, got {session.DetectedBandwidthKbps} Kbps.");
                 Assert.AreNotEqual(0u, mask & softwareMask, $"Expected software rdpgfx codecs in Quality mode, got mask=0x{mask:X2}.");
                 Assert.AreEqual(0u, mask & avcHevcMask, $"Expected zero AVC/HEVC frames when AVC_DISABLED is negotiated in Quality mode, got mask=0x{mask:X2}.");
-                Assert.IsGreaterThan(4096L, nonBlackGpuPixels, $"Expected painted GPU pixels from M3 software codecs (ver=0x{session.NegotiatedGfxVersion:X8}, mask=0x{mask:X2}).");
+                Assert.IsGreaterThan(4096L, nonBlackGpuPixels, $"Expected painted GPU pixels from software codecs (ver=0x{session.NegotiatedGfxVersion:X8}, mask=0x{mask:X2}).");
 
                 using (HvRdpFrame? snap = session.CaptureFrame())
                 {

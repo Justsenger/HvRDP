@@ -58,7 +58,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
     private int _outputWidth;
     private int _outputHeight;
     private readonly List<GfxSurface> _mappings = [];
-    private bool _hasMappedSurface => _mappings.Count != 0;
+    private bool HasMappedSurface => _mappings.Count != 0;
     private bool _inFrame;
     private uint _activeFrameId;
     private uint _totalFramesDecoded;
@@ -203,7 +203,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         var sub = new GpuFrameSubscription(this, onGpuFrameAvailable);
         bool notifyImmediate = false;
         (int W, int H)? gpuReadyDims = null;
-        Action[]? dummyCbs = null;
+        Action[]? pendingCallbacks = null;
         bool wakeCpu = false;
 
         lock (_lock)
@@ -216,16 +216,16 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
             }
 
             _pool.OpenSubscriber(onGpuFrameAvailable);
-            if (_hasMappedSurface)
+            if (HasMappedSurface)
             {
-                PublishOutputLocked((ulong)Environment.TickCount64, out dummyCbs, out wakeCpu, out gpuReadyDims);
+                PublishOutputLocked((ulong)Environment.TickCount64, out pendingCallbacks, out wakeCpu, out gpuReadyDims);
                 notifyImmediate = _pool.IsReadyForTake;
             }
         }
 
         if (gpuReadyDims is { } size) _onGpuOutputDimensionsReady?.Invoke(size.W, size.H);
         if (wakeCpu) _signalDispatcher();
-        if (dummyCbs is not null) InvokeCallbacksSafely(dummyCbs);
+        if (pendingCallbacks is not null) InvokeCallbacksSafely(pendingCallbacks);
         else if (notifyImmediate)
         {
             try { onGpuFrameAvailable(); } catch { }
@@ -240,7 +240,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         lock (_lock)
         {
             bool closedAll = _pool.CloseSubscriber(callback);
-            if (closedAll && _hasMappedSurface)
+            if (closedAll && HasMappedSurface)
             {
                 GfxSurface? s = GetActiveMappingLocked();
                 if (s is not null)
@@ -261,7 +261,7 @@ internal sealed unsafe partial class GfxSurfacePipeline : IDisposable
         lock (_lock)
         {
             (newEpoch, long seq) = _pool.RequestCpuFallback();
-            if (!_disposed && _hasMappedSurface && !_awaitingFullResizeFrame)
+            if (!_disposed && HasMappedSurface && !_awaitingFullResizeFrame)
             {
                 GfxSurface? s = GetActiveMappingLocked();
                 if (s is { HasContent: true } && SubmitMappedFrameLocked(s))

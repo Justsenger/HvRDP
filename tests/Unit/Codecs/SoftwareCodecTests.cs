@@ -10,7 +10,7 @@ namespace HvRDP.Tests;
 public sealed class SoftwareCodecTests
 {
     [TestMethod]
-    public void RleBitmapDecoder_15_16_24Bpp_And_FollowOnBgRunFgPel_MatchFreeRdpExact()
+    public void RleBitmapDecoder_Decodes15Bit16Bit24BitAndRunTransitions()
     {
         var decoder = new RleBitmapDecoder();
 
@@ -69,7 +69,7 @@ public sealed class SoftwareCodecTests
     }
 
     [TestMethod]
-    public void PlanarDecoder_RgbRleDelta_And_YCoCgSubsampledSimd_MatchFreeRdpExact()
+    public void PlanarDecoder_DecodesRgbRleDeltaAndSubsampledYCoCg()
     {
         var planar = new PlanarDecoder();
 
@@ -124,7 +124,7 @@ public sealed class SoftwareCodecTests
     }
 
     [TestMethod]
-    public void NsCodecDecoder_SubsampledRleAndSimdCoCgR_MatchFreeRdpExact()
+    public void NsCodecDecoder_DecodesSubsampledRleAndChromaPlanes()
     {
         var nsc = new NsCodecDecoder();
 

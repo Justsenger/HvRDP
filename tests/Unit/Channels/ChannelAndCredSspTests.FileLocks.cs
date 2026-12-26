@@ -57,7 +57,7 @@ public sealed partial class ChannelAndCredSspTests
     }
 
     [TestMethod]
-    public async Task ClipboardGolden()
+    public async Task ClipboardFileLockLifecycleAndConcurrency()
     {
         var packets = new List<byte[]>();
         var mux = CreateCapturingStaticMux("cliprdr", packets, out ushort id);

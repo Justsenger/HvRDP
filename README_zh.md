@@ -84,9 +84,7 @@ src/
   Graphics/       帧存储、编解码器、D3D11、视频与原生互操作
 tests/
   HvRDP.Tests.csproj
-  Unit/           离线单元测试
-  Golden/         报文与像素基准比对
-  Fuzz/           输入变异测试
+  Unit/           离线单元测试、协议回放、编解码比对与边界健壮性测试
   Integration/    按需运行的虚拟机集成测试
   Support/        共享测试辅助设施与进程初始化
 artifacts/        构建、测试、发布与打包产物

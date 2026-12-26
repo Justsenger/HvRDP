@@ -4,7 +4,7 @@ using HvRDP.Protocol;
 namespace HvRDP.Tests;
 
 [TestClass]
-public sealed class ExtendedInputFuzzTests
+public sealed class ExtendedInputBoundaryTests
 {
     [TestMethod]
     public void AxesButtonsAndSignedWheelDomains()

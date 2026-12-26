@@ -108,7 +108,7 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
     }
 
     [TestMethod]
-    public void D3D11Compositor_ZeroCopySharedNtHandle_CaptureFrame_RequestCpu_AndCloseDirtyFullBaseline()
+    public void D3D11Compositor_SharedNtHandleCaptureFrameAndCpuFallback()
     {
         using var compositor = new FrameCompositor();
         using var pipeline = new GfxSurfacePipeline(compositor, () => { }, _ => { });

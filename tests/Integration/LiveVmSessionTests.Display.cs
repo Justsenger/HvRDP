@@ -10,7 +10,7 @@ namespace HvRDP.Tests;
 public sealed partial class LiveVmSessionTests
 {
     [TestMethod]
-    public async Task Track01_ThreeQualityModesFrameRateBalancedAndQualityZeroArtifacts()
+    public async Task EnhancedQualityModes_SwitchAcrossFrameRateBalancedAndQuality()
     {
         if (!TryGetLiveVmId(out Guid vmId))
             return;
@@ -136,7 +136,7 @@ public sealed partial class LiveVmSessionTests
     }
 
     [TestMethod]
-    public async Task Track02_FiveResolutionsOddWidthAndDpiSwitchZeroBlackFrames()
+    public async Task DynamicDisplayResize_HandlesMultipleResolutionsOddWidthAndDpi()
     {
         // 1. Deterministic 800ms post-resize gate check across 100% -> 150% -> 200% -> 100% DPI-only ResetGraphics transitions:
         // transitional unmapped/partial black frames inside the 800ms gate MUST NOT be published!

@@ -4,7 +4,7 @@ using HvRDP.Codecs;
 
 namespace HvRDP.Tests;
 
-public sealed partial class CodecGoldenParityTests
+public sealed partial class CodecCaptureParityTests
 {
     private static (byte[] FirstPkt, byte[] UpgradePkt) BuildDeterministicProgressiveExtrapolatedUpgradePackets(
         out byte[] expectedPass1Bgra,

@@ -236,7 +236,7 @@ internal sealed partial class CliprdrChannel
             _queuedRemoteRequests.Clear();
             ResetStagedSnapshotLocked();
 
-            foreach (var format in Formats)
+            foreach (var format in s_formats)
             {
                 foreach (var (id, name) in formats)
                 {
@@ -349,7 +349,7 @@ internal sealed partial class CliprdrChannel
         }
         else
         {
-            foreach (var format in Formats)
+            foreach (var format in s_formats)
                 if (_localData.ContainsKey(format.Id))
                     entries[count++] = (format.Id, format.Name);
         }

@@ -23,7 +23,7 @@ internal sealed class ZgfxDecompressor
         byte TokenType,
         uint ValueBase);
 
-    private static readonly ZgfxToken[] TokenTable =
+    private static readonly ZgfxToken[] s_tokenTable =
     [
         new(1, 0,   8,  0, 0),
         new(5, 17,  5,  1, 0),
@@ -191,9 +191,9 @@ internal sealed class ZgfxDecompressor
             uint inPrefix = 0;
             bool matchedToken = false;
 
-            for (int opIndex = 0; opIndex < TokenTable.Length; opIndex++)
+            for (int opIndex = 0; opIndex < s_tokenTable.Length; opIndex++)
             {
-                ZgfxToken tok = TokenTable[opIndex];
+                ZgfxToken tok = s_tokenTable[opIndex];
                 while (haveBits < tok.PrefixLength)
                 {
                     if (!bitReader.TryGetBits(1, out uint bit))

@@ -153,7 +153,7 @@ internal sealed partial class FastPathCodec
 
             case UpdatePtrDefault:
                 sink.OnPointerDefault();
-                sink.OnPointerShape(DefaultSystemArrow);
+                sink.OnPointerShape(s_defaultSystemArrow);
                 break;
 
             case UpdatePtrPosition:

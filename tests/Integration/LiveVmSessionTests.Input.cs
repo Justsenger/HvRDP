@@ -6,7 +6,7 @@ namespace HvRDP.Tests;
 public sealed partial class LiveVmSessionTests
 {
     [TestMethod]
-    public async Task Track04_FullKeyboardAndPointerMatrix()
+    public async Task InputRedirection_DeliversKeyboardScanCodesUnicodeAndPointerEvents()
     {
         // 1. Exact wire verification for RShift (0x36), NumLock (0x45), Pause, Extended Nav, CJK, Emoji surrogate pairs,
         // and out-of-bounds button-UP clamp after window shrink!
@@ -88,7 +88,7 @@ public sealed partial class LiveVmSessionTests
                     await Task.Delay(600);
                     continue;
                 }
-                Assert.Fail($"Track04 disconnected before Connected: {d}");
+                Assert.Fail($"Input session disconnected before Connected: {d}");
             }
 
             if (await Task.WhenAny(gpuReadyTcs.Task, discTcs.Task).WaitAsync(cts.Token) == discTcs.Task)
@@ -100,7 +100,7 @@ public sealed partial class LiveVmSessionTests
                     await Task.Delay(600);
                     continue;
                 }
-                Assert.Fail($"Track04 disconnected before GPU ready: {d}");
+                Assert.Fail($"Input session disconnected before GPU ready: {d}");
             }
 
             HvRdpConnectedInfo conn = await connectedTcs.Task;
@@ -161,7 +161,7 @@ public sealed partial class LiveVmSessionTests
     }
 
     [TestMethod]
-    public async Task Track05_SoftwareAndNativeCursorLiveToggleZeroGhosting()
+    public async Task CursorRendering_TogglesBetweenSoftwareCompositedAndNativeUpdates()
     {
         // 1. Pixel-exact compositor proof: toggling Software -> Native -> Software -> Native leaves 0 ghosting pixels
         // and treats fully-transparent 32x32 cursor shapes as hidden!

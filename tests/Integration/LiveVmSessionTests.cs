@@ -24,7 +24,7 @@ public sealed partial class LiveVmSessionTests
     }
 
     [TestMethod]
-    public async Task Track00_AbiValidationAnd100RoundRapidConnectAbortReconnectZeroLeakStress()
+    public async Task SessionReconnectStress_ReleasesHandlesAndMemoryAcrossRepeatedRounds()
     {
         // 1. Offline ABI & options contract boundaries
         _ = Assert.ThrowsExactly<ArgumentException>(() => new HvRdpSession(new HvRdpSessionOptions { VmId = Guid.Empty }));

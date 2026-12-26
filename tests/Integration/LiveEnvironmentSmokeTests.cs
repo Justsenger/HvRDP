@@ -21,7 +21,7 @@ public sealed partial class LiveEnvironmentSmokeTests
     }
 
     [TestMethod]
-    public async Task LiveVm_BasicSessionFbr_RendersNonBlackFramesInputsAndZeroLeaks()
+    public async Task LiveVm_BasicSession_RendersFramesAndProcessesInput()
     {
         string? rawVmId = Environment.GetEnvironmentVariable("HVRDP_LIVE_VM_ID");
         if (string.IsNullOrWhiteSpace(rawVmId) || !Guid.TryParse(rawVmId, out Guid vmId))

@@ -9,16 +9,15 @@ using HvRDP.Security;
 namespace HvRDP.Tests;
 
 /// <summary>
-/// Adversarial Fuzzing Suite: executes <c>1,000,000+</c> structured and random mutations across
-/// framing, <c>drdynvc</c>, <c>ZGFX</c>, <c>rdpgfx</c>, <c>RLE</c>, <c>Planar</c>, <c>NSCodec</c>,
-/// <c>ClearCodec</c>, <c>RLGR1/RLGR3</c>, <c>RemoteFX</c>, and <c>RFX Progressive</c>.
+/// Malformed input robustness tests across protocol framing, <c>drdynvc</c>, <c>ZGFX</c>, <c>rdpgfx</c>,
+/// <c>RLE</c>, <c>Planar</c>, <c>NSCodec</c>, <c>ClearCodec</c>, <c>RLGR1/RLGR3</c>, <c>RemoteFX</c>, and <c>RFX Progressive</c>.
 /// Asserts 0 unhandled non-protocol exceptions, 0 OOM, and <c>&lt; 50ms</c> per mutated packet.
 /// </summary>
 [TestClass]
-public sealed class ProtocolAndCodecFuzzTests
+public sealed class MalformedPacketRobustnessTests
 {
     [TestMethod]
-    public void Fuzz1MillionIterations_AcrossProtocolFramingAndAllFiveSoftwareCodecs_ZeroUnhandledExceptionsAndUnder50Ms()
+    public void ProtocolFramingAndSoftwareCodecs_RejectMalformedInputsWithinTimeBudget()
     {
         var rng = new Random(unchecked((int)0xC0DEC_F02));
 
@@ -148,7 +147,7 @@ public sealed class ProtocolAndCodecFuzzTests
             Assert.IsLessThan(
                 maxAllowedTicks,
                 elapsedTicks,
-                $"Fuzz iteration {iter} (target {iter % 11}) exceeded time budget: {elapsedTicks * 1000.0 / freq:F2}ms");
+                $"Iteration {iter} (target {iter % 11}) exceeded time budget: {elapsedTicks * 1000.0 / freq:F2}ms");
         }
     }
 
@@ -186,7 +185,7 @@ public sealed class ProtocolAndCodecFuzzTests
     }
 
     [TestMethod]
-    public void Fuzz250kIterations_M4ChannelsAndStandardRdpSecurity_ZeroUnhandledExceptionsAndUnder50Ms()
+    public void VirtualChannelsAndStandardSecurity_RejectMalformedInputsWithinTimeBudget()
     {
         var rng = new Random(unchecked((int)0x4D34_F022));
         var staticMux = new StaticChannelMux((_, _) => { });

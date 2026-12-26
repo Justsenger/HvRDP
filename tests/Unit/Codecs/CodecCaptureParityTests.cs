@@ -5,15 +5,15 @@ using HvRDP.Codecs;
 namespace HvRDP.Tests;
 
 /// <summary>
-/// Golden SHA-256 zero-byte-error parity suite across all 5 software codecs (<c>RLE</c>, <c>Planar</c>,
+/// Deterministic frame digest parity suite across all 5 software codecs (<c>RLE</c>, <c>Planar</c>,
 /// <c>NSCodec</c>, <c>ClearCodec</c>, and <c>RemoteFX / RFX Progressive</c> including <c>TILE_FIRST</c> + <c>TILE_UPGRADE</c>
 /// and reduce-extrapolate IDWT), serialized and replayed through <see cref="HvRdpCaptureFormat"/> (<c>.hvcap</c>).
 /// </summary>
 [TestClass]
-public sealed partial class CodecGoldenParityTests
+public sealed partial class CodecCaptureParityTests
 {
     [TestMethod]
-    public void HvcapGoldenSuite_AllFiveSoftwareCodecs_Achieve100PercentSha256ZeroByteErrorParity()
+    public void SoftwareCodecs_CapturedVectorsMatchExpectedFrameDigests()
     {
         // Build deterministic wire packets & independently calculated BGRA32 frames for all 5 codec families
         byte[] rlePacket = BuildDeterministicRle16Packet(out byte[] expectedRleBgra);
@@ -26,7 +26,7 @@ public sealed partial class CodecGoldenParityTests
         byte[] rfxPacket = BuildDeterministicClassicRfxRlgr3Packet(out byte[] expectedRfxBgra);
 
         var doc = new HvRdpCaptureFormat.CaptureDocument(
-            Description: "M3 All-5-Codecs Golden SHA-256 Zero-Byte-Error Vector Suite",
+            Description: "Software codec deterministic frame digest vectors",
             InitialWidth: 64,
             InitialHeight: 64,
             EnhancedMode: true,

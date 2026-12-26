@@ -5,13 +5,13 @@ using HvRDP.Protocol;
 namespace HvRDP.Tests;
 
 [TestClass]
-public sealed class GoldenBaselineTests
+public sealed class LicensingReplayTests
 {
     /// <summary>
     /// Exact 322-byte <c>SLOWPATH_IO</c> licensing packet captured from live <c>Ubuntu 24.04.5 + xrdp 0.9.24</c>
     /// (<c>linux-tls.hvcap</c> packet #10: <c>secFlags = 0x0080</c>, <c>flagsHi = 0x013E</c>, <c>LICENSE_REQUEST 0x01</c>).
     /// </summary>
-    private static ReadOnlySpan<byte> GoldenXrdp0924SlowPathLicenseRequest =>
+    private static ReadOnlySpan<byte> CapturedXrdp0924SlowPathLicenseRequest =>
     [
         0x80, 0x00, 0x3E, 0x01, 0x01, 0x02, 0x3E, 0x01, 0x7B, 0x3C, 0x31, 0xA6, 0xAE, 0xE8, 0x74, 0xF6,
         0xB4, 0xA5, 0x03, 0x90, 0xE7, 0xC2, 0xC7, 0x39, 0xBA, 0x53, 0x1C, 0x30, 0x54, 0x6E, 0x90, 0x05,
@@ -45,9 +45,9 @@ public sealed class GoldenBaselineTests
     }
 
     [TestMethod]
-    public void GoldenLinuxXrdp0924CapturedLicenseRequest_ReplaysDeterministicallyWithBitExactSha256()
+    public void CapturedLinuxXrdpLicenseRequest_ReplaysDeterministically()
     {
-        byte[] rawIo = GoldenXrdp0924SlowPathLicenseRequest.ToArray();
+        byte[] rawIo = CapturedXrdp0924SlowPathLicenseRequest.ToArray();
         var batch = new List<ParsedSlowPathPdu>(1);
         Assert.IsTrue(RdpActivationAndPdu.TryParseSlowPathIoPayloads(
             rawIo,
@@ -67,12 +67,12 @@ public sealed class GoldenBaselineTests
             detPreMaster[i] = (byte)(0xA0 + i);
 
         var licA = new RdpClientLicensing(
-            clientMachineName: "GOLDEN-HOST",
+            clientMachineName: "CLIENT-HOST",
             clientUserName: "username",
             clientRandomOverride: detClientRandom,
             preMasterSecretOverride: detPreMaster);
         var licB = new RdpClientLicensing(
-            clientMachineName: "GOLDEN-HOST",
+            clientMachineName: "CLIENT-HOST",
             clientUserName: "username",
             clientRandomOverride: detClientRandom,
             preMasterSecretOverride: detPreMaster);
@@ -84,7 +84,7 @@ public sealed class GoldenBaselineTests
         Assert.IsNotNull(rspA);
         Assert.IsNotNull(rspB);
 
-        // 4 (preamble) + 4 (alg) + 4 (platformId) + 32 (clientRandom) + (4 + 64 + 8) (512-bit RSA1 + 8B pad) + (4 + 9) ("username\0") + (4 + 12) ("GOLDEN-HOST\0") = 149 bytes
+        // 4 (preamble) + 4 (alg) + 4 (platformId) + 32 (clientRandom) + (4 + 64 + 8) (512-bit RSA1 + 8B pad) + (4 + 9) ("username\0") + (4 + 12) ("CLIENT-HOST\0") = 149 bytes
         Assert.HasCount(149, rspA);
         Assert.AreEqual(RdpClientLicensing.MsgNewLicenseRequest, rspA[0]);
         Assert.AreEqual((ushort)72, BinaryPrimitives.ReadUInt16LittleEndian(rspA.AsSpan(46, 2))); // 64B modulus + 8B zero pad = 72B

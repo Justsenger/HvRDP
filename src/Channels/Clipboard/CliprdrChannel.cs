@@ -133,7 +133,7 @@ internal sealed partial class CliprdrChannel : IStaticChannelHandler, IHvRdpClip
 
     // Local clipboard / local streaming files ownership
     private ulong _localSelectionRevision;
-    private static readonly (uint Id, string? Name, RemoteRequestTarget Target)[] Formats =
+    private static readonly (uint Id, string? Name, RemoteRequestTarget Target)[] s_formats =
     [
         (LocalFormatPng, "PNG", RemoteRequestTarget.Png),
         (CfDibV5, null, RemoteRequestTarget.DibV5),

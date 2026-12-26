@@ -49,7 +49,7 @@ public sealed partial class ChannelAndCredSspTests
     }
 
     [TestMethod]
-    public void CliprdrChannel_PortedSelftest_ZeroInitFormatListUnWedgeQuarantineAndRecovery()
+    public void CliprdrChannel_InitialFormatListTimeoutRecoveryAndQuarantine()
     {
         var outbound = new List<byte[]>();
         var mux = CreateCapturingStaticMux("cliprdr", outbound, out ushort chId);

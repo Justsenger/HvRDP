@@ -54,7 +54,7 @@ internal sealed partial class FastPathCodec
     private bool _fragActive;
 
     // Classic 12x19 Windows arrow fallback for SYSPTR_DEFAULT when NativeCursorMode == false.
-    private static readonly DecodedPointerImage DefaultSystemArrow = BuildDefaultArrowCursor();
+    private static readonly DecodedPointerImage s_defaultSystemArrow = BuildDefaultArrowCursor();
 
     public void Reset()
     {

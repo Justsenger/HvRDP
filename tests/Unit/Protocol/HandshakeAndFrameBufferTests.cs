@@ -267,7 +267,7 @@ public sealed unsafe partial class HandshakeAndFrameBufferTests
         staticMux.Register(drdynvc);
         staticMux.BindServerChannelIds([1004]);
 
-        var listener = new DummyDvcListener("TestDvc");
+        var listener = new TestDynamicChannelListener("TestDvc");
         drdynvc.RegisterListener(listener);
 
         // Open 17 channels
@@ -299,7 +299,7 @@ public sealed unsafe partial class HandshakeAndFrameBufferTests
     }
 
     [TestMethod]
-    public void FbrBasicChannel_ObjectNameLockOrderAndDirtyRectSelfTests()
+    public void FbrBasicChannel_ValidatesMappingNamesLockOrderingAndDirtyRegions()
     {
         // 1) Object name strict GUID validation
         const string validGuid = "12345678-1234-1234-1234-123456789abc";
@@ -425,7 +425,7 @@ public sealed unsafe partial class HandshakeAndFrameBufferTests
         }
     }
 
-    private sealed class DummyDvcListener(string name) : IDynamicChannelListener, IDynamicChannelInstance
+    private sealed class TestDynamicChannelListener(string name) : IDynamicChannelListener, IDynamicChannelInstance
     {
         public string ChannelName { get; } = name;
         public IDynamicChannelInstance? AcceptChannel(uint dynamicChannelId, Action<ReadOnlySpan<byte>> sendCallback) => this;

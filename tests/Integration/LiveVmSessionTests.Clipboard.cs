@@ -8,7 +8,7 @@ namespace HvRDP.Tests;
 public sealed partial class LiveVmSessionTests
 {
     [TestMethod]
-    public async Task Track06_ClipboardZeroInitFirstPacket2MiBTextHtml15BurstAndBidirectionalStreamingFiles()
+    public async Task ClipboardRedirection_TransfersLargeTextHtmlBurstsAndStreamingFiles()
     {
         var clientWireChunks = new List<byte[]>();
         StaticChannelMux? clientMux = null;

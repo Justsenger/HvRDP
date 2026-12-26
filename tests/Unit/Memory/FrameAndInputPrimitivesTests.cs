@@ -47,7 +47,7 @@ public sealed class FrameAndInputPrimitivesTests
     }
 
     [TestMethod]
-    public void FrameLeasePool_64ByteAlignedAndOutlivesCompositorDisposalZeroLeak()
+    public void FrameLeasePool_AlignsAllocationsTo64BytesAndOutlivesCompositorDisposal()
     {
         long baselineBytes = FrameLeasePool.TotalAllocatedUnmanagedBytes;
         long baselineAllocs = FrameLeasePool.ActiveUnmanagedAllocations;
@@ -180,7 +180,7 @@ public sealed class FrameAndInputPrimitivesTests
     {
         byte[] sha = HvRdpCaptureFormat.ComputeBgraSha256([1, 2, 3, 255]);
         var doc = new HvRdpCaptureFormat.CaptureDocument(
-            "M0-Test",
+            "CaptureRoundTrip",
             1024,
             768,
             EnhancedMode: true,
@@ -192,7 +192,7 @@ public sealed class FrameAndInputPrimitivesTests
         ms.Position = 0;
 
         var parsed = HvRdpCaptureFormat.Read(ms);
-        Assert.AreEqual("M0-Test", parsed.Description);
+        Assert.AreEqual("CaptureRoundTrip", parsed.Description);
         Assert.AreEqual(1, parsed.Packets.Count);
         Assert.AreEqual("rdpgfx", parsed.Packets[0].Tag);
         CollectionAssert.AreEqual(new byte[] { 0xAA, 0xBB }, parsed.Packets[0].Payload);
