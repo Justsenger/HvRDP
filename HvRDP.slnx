@@ -1,8 +1,4 @@
 <Solution>
-  <Folder Name="/src/">
-    <Project Path="src/HvRDP/HvRDP.csproj" />
-  </Folder>
-  <Folder Name="/tests/">
-    <Project Path="tests/HvRDP.Tests/HvRDP.Tests.csproj" />
-  </Folder>
+  <Project Path="src/HvRDP.csproj" />
+  <Project Path="tests/HvRDP.Tests.csproj" />
 </Solution>

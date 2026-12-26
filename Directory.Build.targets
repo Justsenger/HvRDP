@@ -1,0 +1,25 @@
+<Project>
+  <!-- Give the test executable a default result directory independent of its working directory. -->
+  <Target Name="ConfigureTestResultsDirectory"
+          BeforeTargets="AssignTargetPaths"
+          Condition="'$(IsTestingPlatformApplication)' == 'true'
+                     And !Exists('$(MSBuildProjectDirectory)/testconfig.json')
+                     And '@(TestingPlatformCommandLineOptionDefault)' == ''">
+    <PropertyGroup>
+      <_TestConfigName>$(AssemblyName).testconfig.json</_TestConfigName>
+      <_TestConfigPath>$(IntermediateOutputPath)$(_TestConfigName)</_TestConfigPath>
+      <_TestResultsPath>$([MSBuild]::NormalizePath('$(ArtifactsPath)', 'test-results', '$(MSBuildProjectName)', '$(ArtifactsPivots)').Replace('\', '/'))</_TestResultsPath>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <WriteLinesToFile File="$(_TestConfigPath)"
+                      Lines='{"platformOptions":{"resultDirectory":"$(_TestResultsPath)"}}'
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <None Include="$(_TestConfigPath)" TargetPath="$(_TestConfigName)"
+            CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
+            Visible="false" />
+      <FileWrites Include="$(_TestConfigPath)" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -1,0 +1,273 @@
+using HvRDP.Memory;
+using static HvRDP.Graphics.D3D11ComInterop;
+
+namespace HvRDP.Tests;
+
+[TestClass, TestCategory("Integration"), DoNotParallelize]
+public sealed partial class LiveEnvironmentSmokeTests
+{
+    [TestMethod]
+    public void SessionStopBeforeConnect_CompletesCleanlyWithoutVm()
+    {
+        var options = new HvRdpSessionOptions
+        {
+            VmId = Guid.Parse("12345678-1234-1234-1234-123456789abc"),
+            EnhancedMode = false,
+            Width = 1024,
+            Height = 768,
+        };
+        var session = new HvRdpSession(options);
+        session.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
+
+    [TestMethod]
+    public async Task LiveVm_BasicSessionFbr_RendersNonBlackFramesInputsAndZeroLeaks()
+    {
+        string? rawVmId = Environment.GetEnvironmentVariable("HVRDP_LIVE_VM_ID");
+        if (string.IsNullOrWhiteSpace(rawVmId) || !Guid.TryParse(rawVmId, out Guid vmId))
+            return; // Opt-in live VM test; passes immediately in offline CI.
+
+        long baselineAllocs = FrameLeasePool.ActiveUnmanagedAllocations;
+        long baselineBytes = FrameLeasePool.TotalAllocatedUnmanagedBytes;
+
+        var tap = new DiagnosticPacketTap();
+        var connectedTcs = new TaskCompletionSource<HvRdpConnectedInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nonBlackFrameTcs = new TaskCompletionSource<(int Width, int Height, long NonBlackPixels)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnectedTcs = new TaskCompletionSource<HvRdpDisconnectInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var session = new HvRdpSession(new HvRdpSessionOptions
+        {
+            VmId = vmId,
+            EnhancedMode = false,
+            Width = 1024,
+            Height = 768,
+            ConnectTimeout = TimeSpan.FromSeconds(20),
+            PacketTap = tap,
+        });
+
+        int totalFrames = 0;
+        var firstAnyFrameTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.Connected += info => connectedTcs.TrySetResult(info);
+        session.Disconnected += info => disconnectedTcs.TrySetResult(info);
+        session.FrameReceived += frame =>
+        {
+            int n = Interlocked.Increment(ref totalFrames);
+            firstAnyFrameTcs.TrySetResult(n);
+            long nonBlack = CountNonBlackPixels(frame.Pixels);
+            if (nonBlack > 256)
+                nonBlackFrameTcs.TrySetResult((frame.Width, frame.Height, nonBlack));
+        };
+
+        try
+        {
+            session.Start();
+
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            Task firstConnectOrDisc = await Task.WhenAny(connectedTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+            if (firstConnectOrDisc == disconnectedTcs.Task)
+            {
+                HvRdpDisconnectInfo earlyDisc = await disconnectedTcs.Task;
+                Assert.Fail($"Disconnected before Connected: {earlyDisc} | Trace={tap.DumpSummary()}");
+            }
+
+            HvRdpConnectedInfo connected = await connectedTcs.Task;
+            Assert.IsFalse(connected.EnhancedMode);
+
+            // Wait for initial FBR mapping frame (or non-black frame), then nudge pointer/Shift so an idle/sleeping virtual machine display wakes & dirties FBR
+            _ = await Task.WhenAny(firstAnyFrameTcs.Task, nonBlackFrameTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+            if (!nonBlackFrameTcs.Task.IsCompleted && !disconnectedTcs.Task.IsCompleted)
+            {
+                _ = session.Input.SendPointer(200, 200);
+                _ = session.Input.SendScanCode(0x2A, extended: false, down: true);
+                _ = session.Input.SendScanCode(0x2A, extended: false, down: false);
+            }
+
+            Task frameOrDisc;
+            try
+            {
+                frameOrDisc = await Task.WhenAny(nonBlackFrameTcs.Task, disconnectedTcs.Task).WaitAsync(timeoutCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                Assert.Fail($"Timed out waiting for non-black FBR frame (totalFrames={totalFrames}). Trace={tap.DumpSummary()}");
+                return;
+            }
+
+            if (frameOrDisc == disconnectedTcs.Task)
+            {
+                HvRdpDisconnectInfo midDisc = await disconnectedTcs.Task;
+                Assert.Fail($"Session disconnected before non-black frame: {midDisc} | Trace={tap.DumpSummary()}");
+            }
+
+            var (frameW, frameH, nonBlackCount) = await nonBlackFrameTcs.Task;
+            Assert.IsGreaterThan(0, frameW);
+            Assert.IsGreaterThan(0, frameH);
+            Assert.IsGreaterThan(64L, nonBlackCount);
+
+            // Verify on-demand CaptureFrame returns a valid leased non-black snapshot
+            using (HvRdpFrame? snap = session.CaptureFrame())
+            {
+                Assert.IsNotNull(snap);
+                Assert.AreEqual(frameW, snap.Width);
+                Assert.AreEqual(frameH, snap.Height);
+                Assert.IsGreaterThan(64L, CountNonBlackPixels(snap.Pixels));
+            }
+
+            // Exercise keyboard & pointer FastPath input over live Basic Session
+            Assert.IsTrue(session.Input.SendPointer((ushort)(frameW / 2), (ushort)(frameH / 2)));
+            Assert.IsTrue(session.Input.SendScanCode(0x2A, extended: false, down: true));  // LShift down
+            Assert.IsTrue(session.Input.SendScanCode(0x2A, extended: false, down: false)); // LShift up
+            Assert.IsTrue(session.Input.SendPause());
+            await Task.Delay(150, timeoutCts.Token);
+        }
+        finally
+        {
+            await session.DisposeAsync();
+        }
+
+        HvRdpDisconnectInfo disc = await disconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(disc.CancelledByCaller || disc.ErrorCode == HvRdpErrorCode.None, $"Unexpected disconnect: {disc.ErrorCode} ({disc.Message})");
+        Assert.IsGreaterThan(0, totalFrames);
+
+        Assert.AreEqual(baselineAllocs, FrameLeasePool.ActiveUnmanagedAllocations, "Unmanaged frame pool allocation count leaked!");
+        Assert.AreEqual(baselineBytes, FrameLeasePool.TotalAllocatedUnmanagedBytes, "Unmanaged frame pool byte count leaked!");
+    }
+
+    private static unsafe long ReadSharedGpuFrameNonBlackCount(HvRdpGpuFrame gf)
+    {
+        Span<uint> levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
+        int hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out void* cdev, out _, out void* cctx);
+        if (Failed(hr))
+            hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out cdev, out _, out cctx);
+        if (Failed(hr) || cdev == null || cctx == null)
+            return 0;
+
+        void* dev1 = null;
+        void* sharedTex = null;
+        void* mutex = null;
+        void* stg = null;
+        try
+        {
+            if (Failed(QueryInterface(cdev, IID_ID3D11Device1, out dev1)) || dev1 == null ||
+                Failed(Device1_OpenSharedResource1(dev1, gf.TextureHandle.DangerousGetHandle(), IID_ID3D11Texture2D, out sharedTex)) || sharedTex == null ||
+                Failed(QueryInterface(sharedTex, IID_IDXGIKeyedMutex, out mutex)) || mutex == null)
+            {
+                return 0;
+            }
+
+            Texture2D_GetDesc(sharedTex, out D3D11_TEXTURE2D_DESC sd);
+            if (KeyedMutex_AcquireSync(mutex, gf.ReadKey, 1000) != S_OK)
+                return 0;
+
+            try
+            {
+                D3D11_TEXTURE2D_DESC stgd = sd;
+                stgd.Usage = D3D11_USAGE_STAGING;
+                stgd.BindFlags = 0;
+                stgd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                stgd.MiscFlags = 0;
+                if (Failed(Device_CreateTexture2D(cdev, in stgd, out stg)) || stg == null ||
+                    Failed(Context_Map(cctx, BuildCopiedStaging(cctx, stg, sharedTex), 0, D3D11_MAP_READ, 0, out D3D11_MAPPED_SUBRESOURCE map)))
+                {
+                    return 0;
+                }
+
+                try
+                {
+                    long nonBlack = 0;
+                    byte* basePtr = (byte*)map.pData;
+                    for (uint y = 0; y < sd.Height; y++)
+                    {
+                        byte* row = basePtr + y * map.RowPitch;
+                        for (uint x = 0; x < sd.Width; x++)
+                        {
+                            if ((row[x * 4] | row[x * 4 + 1] | row[x * 4 + 2]) != 0)
+                                nonBlack++;
+                        }
+                    }
+                    return nonBlack;
+                }
+                finally
+                {
+                    Context_Unmap(cctx, stg, 0);
+                }
+            }
+            finally
+            {
+                _ = KeyedMutex_ReleaseSync(mutex, gf.ReturnKey);
+            }
+        }
+        finally
+        {
+            SafeRelease(ref stg);
+            SafeRelease(ref mutex);
+            SafeRelease(ref sharedTex);
+            SafeRelease(ref dev1);
+            SafeRelease(ref cctx);
+            SafeRelease(ref cdev);
+        }
+
+        static void* BuildCopiedStaging(void* ctx, void* dstStg, void* srcShared)
+        {
+            Context_CopyResource(ctx, dstStg, srcShared);
+            return dstStg;
+        }
+    }
+
+    private static async Task WaitForDetectedBandwidthAsync(HvRdpSession session, Task disconnectedTask, CancellationToken cancellationToken)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (session.DetectedBandwidthKbps == 0 && !disconnectedTask.IsCompleted && sw.Elapsed < TimeSpan.FromSeconds(3))
+        {
+            await Task.Delay(50, cancellationToken);
+        }
+    }
+
+    private static bool IsTransientGuestRdpIddTeardown(HvRdpDisconnectInfo disc)
+        => !disc.CancelledByCaller && disc.NativeSubCode is 0x11u or 0x12u; // ERRINFO_CLOSE_STACK_ON_DRIVER_FAILURE / ERRINFO_WIN32K_DISCONNECT
+
+    private static long CountNonBlackPixels(ReadOnlySpan<byte> bgra)
+    {
+        long nonBlack = 0;
+        for (int i = 0; i + 3 < bgra.Length; i += 4)
+        {
+            if ((bgra[i] | bgra[i + 1] | bgra[i + 2]) != 0)
+                nonBlack++;
+        }
+        return nonBlack;
+    }
+
+    private sealed class DiagnosticPacketTap : IHvRdpPacketTap
+    {
+        private readonly List<string> _events = new();
+
+        public void OnPacket(HvRdpPacketDirection direction, HvRdpPacketLayer layer, string channelOrPduTag, ReadOnlySpan<byte> payload)
+        {
+            lock (_events)
+            {
+                if (_events.Count < 64)
+                {
+                    string prefixHex = Convert.ToHexString(payload[..Math.Min(payload.Length, 16)]);
+                    _events.Add($"{direction}:{layer}:{channelOrPduTag}[{payload.Length}]={prefixHex}");
+                }
+            }
+        }
+
+        public void OnFrameCommitted(long sequence, int width, int height, ReadOnlySpan<byte> bgraPixels)
+        {
+            lock (_events)
+            {
+                if (_events.Count < 64)
+                    _events.Add($"FRAME#{sequence}:{width}x{height}(nonBlack={CountNonBlackPixels(bgraPixels)})");
+            }
+        }
+
+        public string DumpSummary()
+        {
+            lock (_events)
+            {
+                return string.Join(" -> ", _events);
+            }
+        }
+    }
+}

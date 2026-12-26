@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-HvRDP 是面向本地 Windows Hyper-V 控制台连接的 `.NET 11` 托管 RDP 客户端与 Direct3D 11 图形库。它直接连接宿主 `vmms.exe` 在 `127.0.0.1:2179` 提供的控制台监听端口，支持基本会话共享内存帧缓冲与增强会话图形管线、动态分辨率缩放、剪贴板、文件传输及双向音频，不依赖外部原生动态库。
+HvRDP 是面向本地 Windows Hyper-V 控制台的 `.NET 11` 托管 RDP 连接与 Direct3D 11 图形库。它直接连接宿主 `vmms.exe` 在 `127.0.0.1:2179` 提供的控制台监听端口，支持基本会话共享内存帧缓冲与增强会话图形管线、动态分辨率缩放、剪贴板、文件传输及双向音频，不依赖外部原生动态库。
 
 ## 适用范围与信任边界
 
@@ -25,12 +25,16 @@ HvRDP 是面向本地 Windows Hyper-V 控制台连接的 `.NET 11` 托管 RDP �
 
 ## 快速接入
 
+此控制台示例使用第一个命令行参数指定虚拟机 ID。回调只通知 GPU 帧已就绪，订阅建立后再通过读取器获取帧。
+
 ```csharp
+using System;
+using System.Threading.Tasks;
 using HvRDP;
 
 var options = new HvRdpSessionOptions
 {
-    VmId = vmId,
+    VmId = Guid.Parse(args[0]),
     EnhancedMode = true,
     Width = 1920,
     Height = 1080,
@@ -51,13 +55,19 @@ session.FrameReceived += frame =>
     ReadOnlySpan<byte> bgra = frame.Pixels;
 };
 
-using IDisposable gpuSubscription = session.SubscribeGpuFrames(() =>
-{
-    using HvRdpGpuFrame? gpuFrame = reader.TakeLatest();
-    // 在渲染线程消费共享 NT 纹理句柄。
-}, out IHvRdpGpuFrameReader reader);
+var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+using IDisposable subscription = session.SubscribeGpuFrames(
+    () => ready.TrySetResult(), out IHvRdpGpuFrameReader reader);
 
 session.Start();
+
+// 最多等待十秒接收首次 GPU 通知。软件渲染使用 CPU 帧。
+if (await Task.WhenAny(ready.Task, Task.Delay(TimeSpan.FromSeconds(10))) == ready.Task)
+{
+    using HvRdpGpuFrame? frame = reader.TakeLatest();
+    if (frame is not null)
+        Console.WriteLine($"GPU frame {frame.Sequence} ({frame.Width} × {frame.Height})");
+}
 ```
 
 ## 目录结构
@@ -65,9 +75,21 @@ session.Start();
 ```text
 HvRDP.slnx
 src/
-  HvRDP/          核心类库（公开会话契约、协议层、虚拟通道、编解码器、D3D11 图形合成）
+  HvRDP.csproj
+  Contracts/      HvRDP 命名空间下的公开契约
+  Session/        会话生命周期、分派与输入
+  Connection/     传输、安全与基础编码
+  Protocol/       分帧、协商、激活、授权与更新
+  Channels/       虚拟通道
+  Graphics/       帧存储、编解码器、D3D11、视频与原生互操作
 tests/
-  HvRDP.Tests/    离线单元测试、编解码像素基准测试、模糊测试与可选的实机集成测试
+  HvRDP.Tests.csproj
+  Unit/           离线单元测试
+  Golden/         报文与像素基准比对
+  Fuzz/           输入变异测试
+  Integration/    按需运行的虚拟机集成测试
+  Support/        共享测试辅助设施与进程初始化
+artifacts/        构建、测试、发布与打包产物
 ```
 
 ## 构建与测试
@@ -79,17 +101,19 @@ tests/
 dotnet build HvRDP.slnx -c Release
 
 # 运行全部离线测试
-dotnet test --project tests/HvRDP.Tests/HvRDP.Tests.csproj -c Release --filter "TestCategory!=Integration"
+dotnet test --project tests/HvRDP.Tests.csproj -c Release --filter "TestCategory!=Integration"
 
 # 打包 NuGet 包
-dotnet pack src/HvRDP/HvRDP.csproj -c Release
+dotnet pack src/HvRDP.csproj -c Release
 ```
 
-如需在本机针对正在运行的 Hyper-V 虚拟机执行实机会话集成测试（需管理员权限）：
+编译、测试与 NuGet 包产物统一输出至 `artifacts/` 目录。
+
+如需在本机针对正在运行的 Hyper-V 虚拟机执行实机会话集成测试（需宿主管理员权限）：
 
 ```powershell
 $env:HVRDP_LIVE_VM_ID = "<运行中的虚拟机 GUID>"
-dotnet test --project tests/HvRDP.Tests/HvRDP.Tests.csproj -c Release --filter "TestCategory=Integration"
+dotnet test --project tests/HvRDP.Tests.csproj -c Release --filter "TestCategory=Integration"
 ```
 
 ## 开源许可

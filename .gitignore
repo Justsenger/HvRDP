@@ -1,10 +1,21 @@
-bin/
-obj/
+# Build and test output
+/artifacts/
+[Bb]in/
+[Oo]bj/
+TestResults/
+*.trx
+*.binlog
+*.coverage
+*.coveragexml
+*.nupkg
+*.snupkg
+
+# Local development
 .vs/
 .idea/
 *.user
 *.suo
-TestResults/
-artifacts/
-*.trx
-*.binlog
+*.userosscache
+*.sln.docstates
+*.dmp
+*.etl
