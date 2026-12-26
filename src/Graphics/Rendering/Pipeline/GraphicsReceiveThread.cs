@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using HvRDP.Memory;
 using static HvRDP.Graphics.D3D11ComInterop;
 
 namespace HvRDP.Graphics;
@@ -69,9 +70,13 @@ internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncD
         }
         finally
         {
-            _thread?.Join();
-            _thread = null;
-            _next.Dispose();
+            Thread? thread = Interlocked.Exchange(ref _thread, null);
+            await WorkerReaper.RunAsync(() =>
+            {
+                if (thread is not null && Thread.CurrentThread != thread)
+                    thread.Join();
+                _next.Dispose();
+            }).ConfigureAwait(false);
         }
     }
 }

@@ -23,8 +23,16 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
 
     static SessionRuntime()
     {
-        // Pre-warm System.Runtime.Numerics assembly before steady-state reconnect loops.
+        // Pre-warm lazily loaded BCL assemblies and the worker cleanup thread before steady-state reconnect loops.
         _ = System.Numerics.BigInteger.Zero;
+        _ = System.Numerics.Vector2.Zero;
+        _ = new Overlapped();
+        _ = System.Net.Dns.GetHostName();
+        _ = new System.Globalization.IdnMapping().GetAscii(HvRdpLimits.LoopbackHost);
+        _ = new System.ComponentModel.Win32Exception(0).Message;
+        var asn = new System.Formats.Asn1.AsnWriter(System.Formats.Asn1.AsnEncodingRules.DER);
+        asn.WriteCharacterString(System.Formats.Asn1.UniversalTagNumber.IA5String, "a");
+        WorkerReaper.EnsureStarted();
     }
 
     internal SessionRuntime(HvRdpSessionOptions options)
@@ -164,9 +172,12 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         {
             // CoreCLR closes System.Threading.Thread's OS Thread and wait Event handles
             // exclusively in ThreadNative's finalizer after dedicated worker threads exit.
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
+            await WorkerReaper.RunAsync(static () =>
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+            }).ConfigureAwait(false);
         }
     }
 
@@ -205,8 +216,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         {
             sweepWorkerThreads = Graphics.HadWorker ||
                 Volatile.Read(ref _hadLiveTransport) != 0 ||
-                (_run.Transport?.HasLiveIoWorkers == true) ||
-                !_options.EnhancedMode;
+                (_run.Transport?.HasLiveIoWorkers == true);
             _dispatcherSignal.Dispose();
             _compositor.Dispose();
             await _run.DisposeAsync().ConfigureAwait(false);

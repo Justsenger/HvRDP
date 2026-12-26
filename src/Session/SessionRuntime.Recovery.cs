@@ -1,5 +1,6 @@
 using HvRDP.Channels;
 using HvRDP.Graphics;
+using HvRDP.Memory;
 using HvRDP.Transport;
 
 namespace HvRDP;
@@ -124,9 +125,12 @@ internal sealed partial class SessionRuntime
         previous = null!;
         if (hadLiveWorkers)
         {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
+            await WorkerReaper.RunAsync(static () =>
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+            }).ConfigureAwait(false);
         }
         if (Graphics.Current is { IsHardwareD3D11: true }) await Graphics.GetWorker();
         bool keepFrame = reason != ReconnectReason.DesktopBudgetFallback;

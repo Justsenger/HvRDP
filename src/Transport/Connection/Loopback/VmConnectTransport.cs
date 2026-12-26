@@ -17,6 +17,7 @@ namespace HvRDP.Transport;
 /// </summary>
 internal sealed partial class VmConnectTransport : IAsyncDisposable
 {
+    private static readonly IPEndPoint LoopbackVmConnectEndPoint = new(IPAddress.Loopback, HvRdpLimits.VmConnectPort);
     internal ConnectionWriter Writer { get; }
     private readonly Stream? _testReadStream;
     private readonly Stream? _testWriteStream;
@@ -119,7 +120,7 @@ internal sealed partial class VmConnectTransport : IAsyncDisposable
 
                 var socket = _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                 socket.NoDelay = true;
-                socket.Connect(IPAddress.Loopback, HvRdpLimits.VmConnectPort);
+                socket.Connect(LoopbackVmConnectEndPoint);
                 if (socket.LocalEndPoint is not IPEndPoint localEp || !IPAddress.Loopback.Equals(localEp.Address))
                 {
                     throw new HvRdpProtocolException(
@@ -334,8 +335,23 @@ internal sealed partial class VmConnectTransport : IAsyncDisposable
 
     public void Abort()
     {
-        try { _socket?.Shutdown(SocketShutdown.Both); } catch { }
-        try { _socket?.Close(); } catch { }
+        Socket? socket = Volatile.Read(ref _socket);
+        if (socket is null)
+            return;
+
+        if (Volatile.Read(ref _usedLiveWorkers) != 0)
+        {
+            Memory.WorkerReaper.Post(() => AbortSocketCore(socket));
+            return;
+        }
+
+        AbortSocketCore(socket);
+    }
+
+    private static void AbortSocketCore(Socket socket)
+    {
+        try { socket.Shutdown(SocketShutdown.Both); } catch { }
+        try { socket.Close(); } catch { }
     }
 
     private void DisposeStreamsCore()
@@ -364,23 +380,28 @@ internal sealed partial class VmConnectTransport : IAsyncDisposable
             _writeWorker = null;
         }
 
-        readWorker?.Dispose();
-
-        if (writeWorker is not null)
+        if (readWorker is not null || writeWorker is not null)
         {
-            try
+            await Memory.WorkerReaper.RunAsync(() =>
             {
-                await writeWorker.RunAsync(() =>
+                readWorker?.Dispose();
+                if (writeWorker is not null)
                 {
-                    DisposeStreamsCore();
-                    return 0;
-                }).ConfigureAwait(false);
-            }
-            catch
-            {
-                DisposeStreamsCore();
-            }
-            writeWorker.Dispose();
+                    try
+                    {
+                        writeWorker.RunAsync(() =>
+                        {
+                            DisposeStreamsCore();
+                            return 0;
+                        }).GetAwaiter().GetResult();
+                    }
+                    catch
+                    {
+                        DisposeStreamsCore();
+                    }
+                    writeWorker.Dispose();
+                }
+            }).ConfigureAwait(false);
         }
         else
         {
