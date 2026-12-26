@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using HvRDP.Protocol;
@@ -187,7 +188,7 @@ internal sealed partial class StandardRdpSecurity : IRdpSecurityLayer
     {
         if (_encryptUseCount >= 4096)
         {
-            RotateKey(_encryptKey, _encryptUpdateKey);
+            RotateKey(_encryptKey, _encryptUpdateKey, _encryptCipher);
             _encryptCipher.Initialize(_encryptKey.AsSpan(0, _rc4KeyLength));
             _encryptUseCount = 0;
         }
@@ -201,7 +202,7 @@ internal sealed partial class StandardRdpSecurity : IRdpSecurityLayer
     {
         if (_decryptUseCount >= 4096)
         {
-            RotateKey(_decryptKey, _decryptUpdateKey);
+            RotateKey(_decryptKey, _decryptUpdateKey, _decryptCipher);
             _decryptCipher.Initialize(_decryptKey.AsSpan(0, _rc4KeyLength));
             _decryptUseCount = 0;
         }
@@ -211,29 +212,22 @@ internal sealed partial class StandardRdpSecurity : IRdpSecurityLayer
         _decryptChecksumUseCount++;
     }
 
-    private void RotateKey(byte[] currentKey, ReadOnlySpan<byte> updateKey)
+    private void RotateKey(byte[] currentKey, ReadOnlySpan<byte> updateKey, Rc4Cipher cipher)
     {
-        Span<byte> sha1Digest = stackalloc byte[20];
-        using (var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1))
-        {
-            sha1.AppendData(updateKey[.._rc4KeyLength]);
-            sha1.AppendData(Pad1);
-            sha1.AppendData(currentKey.AsSpan(0, _rc4KeyLength));
-            _ = sha1.TryGetHashAndReset(sha1Digest, out _);
-        }
+        Span<byte> input = stackalloc byte[16 + 48 + 20];
+        updateKey[.._rc4KeyLength].CopyTo(input);
+        var tail = input[_rc4KeyLength..];
+        Pad1.CopyTo(tail);
+        currentKey.AsSpan(0, _rc4KeyLength).CopyTo(tail[Pad1.Length..]);
+        Span<byte> digest = stackalloc byte[20];
+        SHA1.HashData(input[..(2 * _rc4KeyLength + Pad1.Length)], digest);
+        Pad2.CopyTo(tail);
+        digest.CopyTo(tail[Pad2.Length..]);
+        MD5.HashData(input[..(_rc4KeyLength + Pad2.Length + digest.Length)], currentKey);
 
-        using (var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5))
-        {
-            md5.AppendData(updateKey[.._rc4KeyLength]);
-            md5.AppendData(Pad2);
-            md5.AppendData(sha1Digest);
-            _ = md5.TryGetHashAndReset(currentKey, out _);
-        }
-
-        var tempRc4 = new Rc4Cipher();
-        tempRc4.Initialize(currentKey.AsSpan(0, _rc4KeyLength));
-        tempRc4.Transform(currentKey.AsSpan(0, _rc4KeyLength));
-
+        // The caller immediately reinitializes this direction with the updated key.
+        cipher.Initialize(currentKey.AsSpan(0, _rc4KeyLength));
+        cipher.Transform(currentKey.AsSpan(0, _rc4KeyLength));
         ApplyKeyStrengthSalt(currentKey);
     }
 
@@ -245,61 +239,36 @@ internal sealed partial class StandardRdpSecurity : IRdpSecurityLayer
             Salt40Or56[..1].CopyTo(key);
     }
 
-    private void ComputeMacSignature(ReadOnlySpan<byte> data, Span<byte> outMac8)
-    {
-        Span<byte> lenLe = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(lenLe, (uint)data.Length);
-
-        Span<byte> sha1Digest = stackalloc byte[20];
-        using (var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1))
-        {
-            sha1.AppendData(_macKey.AsSpan(0, _rc4KeyLength));
-            sha1.AppendData(Pad1);
-            sha1.AppendData(lenLe);
-            sha1.AppendData(data);
-            _ = sha1.TryGetHashAndReset(sha1Digest, out _);
-        }
-
-        Span<byte> md5Digest = stackalloc byte[16];
-        using (var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5))
-        {
-            md5.AppendData(_macKey.AsSpan(0, _rc4KeyLength));
-            md5.AppendData(Pad2);
-            md5.AppendData(sha1Digest);
-            _ = md5.TryGetHashAndReset(md5Digest, out _);
-        }
-
-        md5Digest[..8].CopyTo(outMac8);
-    }
-
     private void ComputeSaltedMacSignature(ReadOnlySpan<byte> data, uint encryptionCount, Span<byte> outMac8)
+        => ComputeMacSignature(data, outMac8, encryptionCount);
+
+    private void ComputeMacSignature(ReadOnlySpan<byte> data, Span<byte> outMac8, uint? count = null)
     {
-        Span<byte> lenLe = stackalloc byte[4];
-        Span<byte> countLe = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(lenLe, (uint)data.Length);
-        BinaryPrimitives.WriteUInt32LittleEndian(countLe, encryptionCount);
-
+        int prefix = _rc4KeyLength + Pad1.Length;
+        int length = checked(prefix + 4 + data.Length + (count.HasValue ? 4 : 0));
         Span<byte> sha1Digest = stackalloc byte[20];
-        using (var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1))
+        byte[]? rented = length > 256 ? ArrayPool<byte>.Shared.Rent(length) : null;
+        Span<byte> input = rented is null ? stackalloc byte[256] : rented;
+        try
         {
-            sha1.AppendData(_macKey.AsSpan(0, _rc4KeyLength));
-            sha1.AppendData(Pad1);
-            sha1.AppendData(lenLe);
-            sha1.AppendData(data);
-            sha1.AppendData(countLe);
-            _ = sha1.TryGetHashAndReset(sha1Digest, out _);
-        }
+            _macKey.AsSpan(0, _rc4KeyLength).CopyTo(input);
+            Pad1.CopyTo(input[_rc4KeyLength..]);
+            BinaryPrimitives.WriteUInt32LittleEndian(input[prefix..], (uint)data.Length);
+            data.CopyTo(input[(prefix + 4)..]);
+            if (count is uint n) BinaryPrimitives.WriteUInt32LittleEndian(input[(length - 4)..], n);
+            SHA1.HashData(input[..length], sha1Digest);
 
-        Span<byte> md5Digest = stackalloc byte[16];
-        using (var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5))
+            Pad2.CopyTo(input[_rc4KeyLength..]);
+            int offset = _rc4KeyLength + Pad2.Length;
+            sha1Digest.CopyTo(input[offset..]);
+            Span<byte> md5Digest = stackalloc byte[16];
+            MD5.HashData(input[..(offset + sha1Digest.Length)], md5Digest);
+            md5Digest[..8].CopyTo(outMac8);
+        }
+        finally
         {
-            md5.AppendData(_macKey.AsSpan(0, _rc4KeyLength));
-            md5.AppendData(Pad2);
-            md5.AppendData(sha1Digest);
-            _ = md5.TryGetHashAndReset(md5Digest, out _);
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented, clearArray: true);
         }
-
-        md5Digest[..8].CopyTo(outMac8);
     }
 
     private static void SaltedHash(

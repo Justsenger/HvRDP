@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using HvRDP.Protocol;
 
 namespace HvRDP.Transport;
@@ -7,6 +8,8 @@ namespace HvRDP.Transport;
 internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable
 {
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    // Spans are filled only under the gate. Memory remains owned until WriteAsync completes.
+    private readonly byte[] _packet = new byte[0x3FFF + 15];
 
     internal async ValueTask WriteClientInfoAsync(ushort user, ushort io, HvRdpSessionOptions options,
         IRdpSecurityLayer? security, CancellationToken token)
@@ -42,6 +45,7 @@ internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable
     /// Atomically wraps <paramref name="clearPayload"/> with the optional security header / Standard RDP Security RC4 cipher
     /// and transmits the MCS <c>SendDataRequest</c> TPKT under <see cref="_writeLock"/> so RC4 cipher state and wire order never diverge.
     /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask WriteMcsSendDataAsync(
         ushort userChannelId,
         ushort targetChannelId,
@@ -54,26 +58,22 @@ internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            byte[] tpkt;
+            // Reserve the longest header. Span.CopyTo also handles a one-byte left shift.
+            ReadOnlySpan<byte> payload = clearPayload.Span;
+            Span<byte> body = _packet.AsSpan(15);
             if (securityLayer is { IsEncrypted: true })
             {
-                byte[] wrapped = securityLayer.WrapSlowPathPayload(secFlags, clearPayload.Span);
-                tpkt = McsSession.BuildSendDataRequestTpkt(userChannelId, targetChannelId, wrapped);
+                int size = securityLayer.WrapSlowPathPayload(secFlags, payload, body);
+                payload = body[..size];
             }
             else if (secFlags != 0)
             {
-                byte[] withBasicSec = new byte[4 + clearPayload.Length];
-                BinaryPrimitives.WriteUInt16LittleEndian(withBasicSec.AsSpan(0, 2), secFlags);
-                BinaryPrimitives.WriteUInt16LittleEndian(withBasicSec.AsSpan(2, 2), 0);
-                clearPayload.Span.CopyTo(withBasicSec.AsSpan(4));
-                tpkt = McsSession.BuildSendDataRequestTpkt(userChannelId, targetChannelId, withBasicSec);
+                BinaryPrimitives.WriteUInt32LittleEndian(body, secFlags);
+                payload.CopyTo(body[4..]);
+                payload = body[..(4 + payload.Length)];
             }
-            else
-            {
-                tpkt = McsSession.BuildSendDataRequestTpkt(userChannelId, targetChannelId, clearPayload.Span);
-            }
-
-            await active.WriteAsync(tpkt, cancellationToken).ConfigureAwait(false);
+            int length = McsSession.WriteSendDataRequestTpkt(userChannelId, targetChannelId, payload, _packet);
+            await active.WriteAsync(_packet.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
             await active.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -85,6 +85,7 @@ internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable
     /// <summary>
     /// Atomically encodes and encrypts (if Standard RDP Security is active) a FastPath input command under <see cref="_writeLock"/>.
     /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask WriteFastPathInputAsync(
         Memory.OutboundCommand cmd,
         IRdpSecurityLayer? securityLayer,
@@ -95,11 +96,11 @@ internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            byte[] fpPdu = FastPathCodec.EncodeInputCommand(in cmd, securityLayer);
-            if (fpPdu.Length > 0)
+            int length = FastPathCodec.EncodeInputCommand(in cmd, _packet.AsSpan(0, FastPathCodec.MaxInputBytes), securityLayer);
+            if (length > 0)
             {
-                packetTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.FastPath, "FASTPATH_INPUT", fpPdu);
-                await active.WriteAsync(fpPdu, cancellationToken).ConfigureAwait(false);
+                packetTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.FastPath, "FASTPATH_INPUT", _packet.AsSpan(0, length));
+                await active.WriteAsync(_packet.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
                 await active.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
         }
@@ -109,5 +110,9 @@ internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable
         }
     }
 
-    public void Dispose() => _writeLock.Dispose();
+    public void Dispose()
+    {
+        Array.Clear(_packet);
+        _writeLock.Dispose();
+    }
 }

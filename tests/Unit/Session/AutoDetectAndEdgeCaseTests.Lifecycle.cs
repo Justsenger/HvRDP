@@ -36,9 +36,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
             Assert.AreEqual(0L, FrameLeasePool.TotalAllocatedUnmanagedBytes);
             Assert.AreEqual(0, SharedTexturePool.LiveSlots);
             if (i % 20 != 0) continue;
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
+            // Sample the process as soon as teardown returns, without forcing finalization.
             process.Refresh();
             foreach (ProcessModule module in process.Modules)
             {

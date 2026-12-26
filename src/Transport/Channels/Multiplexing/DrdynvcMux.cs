@@ -149,10 +149,10 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
         int maxSingleData = StaticChannelMux.ChannelChunkLength - (1 + idBytes);
         if (payload.Length <= maxSingleData)
         {
-            byte[] packet = new byte[1 + idBytes + payload.Length];
+            Span<byte> packet = stackalloc byte[1 + idBytes + payload.Length];
             packet[0] = (byte)((CmdData << 4) | cbId);
-            idBuf[..idBytes].CopyTo(packet.AsSpan(1));
-            payload.CopyTo(packet.AsSpan(1 + idBytes));
+            idBuf[..idBytes].CopyTo(packet[1..]);
+            payload.CopyTo(packet[(1 + idBytes)..]);
             _staticMux.SendChannelPdu(_staticChannelId, packet);
             return;
         }
@@ -169,34 +169,33 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
 
     internal static IEnumerable<byte[]> Fragment(uint dynamicChannelId, ReadOnlyMemory<byte> payload)
     {
-        byte[] idBuf = new byte[4];
-        byte cbId = WriteVariableUInt(idBuf, dynamicChannelId, out int idBytes);
-        int maxSingleData = StaticChannelMux.ChannelChunkLength - (1 + idBytes);
-
-        // Fragmented DVC write: DATA_FIRST_PDU followed by DATA_PDU chunks
-        byte[] lenBuf = new byte[4];
-        byte cbLen = WriteVariableUInt(lenBuf, (uint)payload.Length, out int lenBytes);
-        int firstHdrLen = 1 + idBytes + lenBytes;
-        int firstChunk = StaticChannelMux.ChannelChunkLength - firstHdrLen;
-
-        byte[] firstPkt = new byte[StaticChannelMux.ChannelChunkLength];
-        firstPkt[0] = (byte)((CmdDataFirst << 4) | (cbLen << 2) | cbId);
-        idBuf.AsSpan(0, idBytes).CopyTo(firstPkt.AsSpan(1));
-        lenBuf.AsSpan(0, lenBytes).CopyTo(firstPkt.AsSpan(1 + idBytes));
-        payload.Span[..firstChunk].CopyTo(firstPkt.AsSpan(firstHdrLen));
-        yield return firstPkt;
-
-        int offset = firstChunk;
+        int offset = 0;
+        byte[] packet = new byte[StaticChannelMux.ChannelChunkLength];
         while (offset < payload.Length)
         {
-            int take = Math.Min(maxSingleData, payload.Length - offset);
-            byte[] nextPkt = new byte[1 + idBytes + take];
-            nextPkt[0] = (byte)((CmdData << 4) | cbId);
-            idBuf.AsSpan(0, idBytes).CopyTo(nextPkt.AsSpan(1));
-            payload.Span.Slice(offset, take).CopyTo(nextPkt.AsSpan(1 + idBytes));
-            yield return nextPkt;
-            offset += take;
+            int count = WriteFragment(dynamicChannelId, payload.Span, ref offset, packet);
+            yield return packet[..count];
         }
+    }
+
+    internal static int WriteFragment(uint id, ReadOnlySpan<byte> payload, ref int offset, Span<byte> packet)
+    {
+        byte cbId = WriteVariableUInt(packet[1..], id, out int idBytes);
+        int header = 1 + idBytes;
+        if (offset == 0)
+        {
+            byte cbLen = WriteVariableUInt(packet[header..], (uint)payload.Length, out int lenBytes);
+            header += lenBytes;
+            packet[0] = (byte)((CmdDataFirst << 4) | (cbLen << 2) | cbId);
+        }
+        else
+        {
+            packet[0] = (byte)((CmdData << 4) | cbId);
+        }
+        int take = Math.Min(StaticChannelMux.ChannelChunkLength - header, payload.Length - offset);
+        payload.Slice(offset, take).CopyTo(packet[header..]);
+        offset += take;
+        return header + take;
     }
 
     private void HandleCapabilityRequest(ReadOnlySpan<byte> body)

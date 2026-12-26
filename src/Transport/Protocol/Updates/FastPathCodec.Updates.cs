@@ -19,12 +19,8 @@ internal sealed partial class FastPathCodec
             if (securityLayer is not { IsEncrypted: true })
                 throw new HvRdpProtocolException(HvRdpErrorCode.SecurityLayerFailed, "Received encrypted FastPath output without active Standard RDP Security layer.");
 
-            byte[] copy = bodyMem.ToArray();
-            ReadOnlySpan<byte> unwrapped = copy;
-            if (!securityLayer.TryUnwrapFastPathOutput(encryptionFlags, ref unwrapped))
+            if (!securityLayer.TryReadFastPath(encryptionFlags, ref bodyMem))
                 throw new HvRdpProtocolException(HvRdpErrorCode.SecurityLayerFailed, "FastPath Standard RDP Security MAC/RC4 verification failed.");
-
-            bodyMem = unwrapped.ToArray();
         }
 
         int cursor = 0;

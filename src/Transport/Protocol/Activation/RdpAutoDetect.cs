@@ -73,7 +73,16 @@ internal sealed class RdpAutoDetect
         ulong nowTickMs,
         out byte[]? responseBody)
     {
-        responseBody = null;
+        Span<byte> response = stackalloc byte[14];
+        bool valid = TryProcessMessageChannelPayload(mcsPayload, securityLayer, nowTickMs, response, out int length);
+        responseBody = length == 0 ? null : response[..length].ToArray();
+        return valid;
+    }
+
+    internal bool TryProcessMessageChannelPayload(ReadOnlySpan<byte> mcsPayload, IRdpSecurityLayer? securityLayer,
+        ulong nowTickMs, Span<byte> response, out int length)
+    {
+        length = 0;
         if (mcsPayload.Length < 4)
             return false;
 
@@ -82,9 +91,8 @@ internal sealed class RdpAutoDetect
 
         if (securityLayer is { IsEncrypted: true } && (secFlags & RdpActivationAndPdu.SecEncrypt) != 0)
         {
-            byte[] copy = mcsPayload.ToArray();
-            ReadOnlySpan<byte> unwrapped = copy;
-            if (!securityLayer.TryUnwrapSlowPathPayload(ref unwrapped, expectSecurityHeader: true, out secFlags))
+            ReadOnlySpan<byte> unwrapped = mcsPayload;
+            if (!securityLayer.TryReadSlowSpan(ref unwrapped, true, out secFlags))
                 return false;
             body = unwrapped;
         }
@@ -96,7 +104,7 @@ internal sealed class RdpAutoDetect
         }
 
         if ((secFlags & RdpActivationAndPdu.SecAutodetectReq) != 0)
-            return TryProcessRequestPdu(body, nowTickMs, out responseBody);
+            return TryProcessRequestPdu(body, nowTickMs, response, out length);
 
         if ((secFlags & RdpActivationAndPdu.SecAutodetectRsp) != 0)
             return TryProcessResponsePdu(body);
@@ -112,7 +120,15 @@ internal sealed class RdpAutoDetect
     /// </summary>
     public bool TryProcessRequestPdu(ReadOnlySpan<byte> pdu, ulong nowTickMs, out byte[]? responseBody)
     {
-        responseBody = null;
+        Span<byte> response = stackalloc byte[14];
+        bool valid = TryProcessRequestPdu(pdu, nowTickMs, response, out int length);
+        responseBody = length == 0 ? null : response[..length].ToArray();
+        return valid;
+    }
+
+    internal bool TryProcessRequestPdu(ReadOnlySpan<byte> pdu, ulong nowTickMs, Span<byte> response, out int length)
+    {
+        length = 0;
         if (pdu.Length < 6)
             return false;
 
@@ -132,7 +148,8 @@ internal sealed class RdpAutoDetect
                 if (headerLength != 0x06)
                     return false;
 
-                responseBody = BuildRttMeasureResponse(sequenceNumber);
+                WriteRttMeasureResponse(sequenceNumber, response);
+                length = 6;
                 return true;
             }
 
@@ -195,7 +212,8 @@ internal sealed class RdpAutoDetect
                     ? BwResultsConnectTime
                     : BwResultsContinuous;
 
-                responseBody = BuildBandwidthMeasureResults(sequenceNumber, responseType, timeDeltaMs, _bandwidthMeasureByteCount);
+                WriteBandwidthMeasureResults(sequenceNumber, responseType, timeDeltaMs, _bandwidthMeasureByteCount, response);
+                length = 14;
                 return true;
             }
 
@@ -279,23 +297,33 @@ internal sealed class RdpAutoDetect
     public static byte[] BuildRttMeasureResponse(ushort sequenceNumber)
     {
         byte[] rsp = new byte[6];
+        WriteRttMeasureResponse(sequenceNumber, rsp);
+        return rsp;
+    }
+
+    private static void WriteRttMeasureResponse(ushort sequenceNumber, Span<byte> rsp)
+    {
         rsp[0] = 0x06;
         rsp[1] = TypeIdAutodetectResponse;
-        BinaryPrimitives.WriteUInt16LittleEndian(rsp.AsSpan(2, 2), sequenceNumber);
-        BinaryPrimitives.WriteUInt16LittleEndian(rsp.AsSpan(4, 2), RttResponseType);
-        return rsp;
+        BinaryPrimitives.WriteUInt16LittleEndian(rsp.Slice(2, 2), sequenceNumber);
+        BinaryPrimitives.WriteUInt16LittleEndian(rsp.Slice(4, 2), RttResponseType);
     }
 
     public static byte[] BuildBandwidthMeasureResults(ushort sequenceNumber, ushort responseType, uint timeDeltaMs, uint byteCount)
     {
         byte[] rsp = new byte[14];
+        WriteBandwidthMeasureResults(sequenceNumber, responseType, timeDeltaMs, byteCount, rsp);
+        return rsp;
+    }
+
+    private static void WriteBandwidthMeasureResults(ushort sequenceNumber, ushort responseType, uint timeDeltaMs, uint byteCount, Span<byte> rsp)
+    {
         rsp[0] = 0x0E;
         rsp[1] = TypeIdAutodetectResponse;
-        BinaryPrimitives.WriteUInt16LittleEndian(rsp.AsSpan(2, 2), sequenceNumber);
-        BinaryPrimitives.WriteUInt16LittleEndian(rsp.AsSpan(4, 2), responseType);
-        BinaryPrimitives.WriteUInt32LittleEndian(rsp.AsSpan(6, 4), timeDeltaMs);
-        BinaryPrimitives.WriteUInt32LittleEndian(rsp.AsSpan(10, 4), byteCount);
-        return rsp;
+        BinaryPrimitives.WriteUInt16LittleEndian(rsp.Slice(2, 2), sequenceNumber);
+        BinaryPrimitives.WriteUInt16LittleEndian(rsp.Slice(4, 2), responseType);
+        BinaryPrimitives.WriteUInt32LittleEndian(rsp.Slice(6, 4), timeDeltaMs);
+        BinaryPrimitives.WriteUInt32LittleEndian(rsp.Slice(10, 4), byteCount);
     }
 
     private void AddMeasuredBytes(uint delta)

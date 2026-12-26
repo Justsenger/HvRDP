@@ -64,9 +64,19 @@ internal sealed partial class FastPathCodec
         _fragActive = false;
     }
 
+    // Two pointer events are the largest command. Allow for the encrypted header and signature.
+    internal const int MaxInputBytes = 2 + 8 + 2 * 7;
+
     public static byte[] EncodeInputCommand(in OutboundCommand cmd, IRdpSecurityLayer? securityLayer = null)
     {
-        Span<byte> events = stackalloc byte[32];
+        Span<byte> buffer = stackalloc byte[MaxInputBytes];
+        int written = EncodeInputCommand(cmd, buffer, securityLayer);
+        return buffer[..written].ToArray();
+    }
+
+    internal static int EncodeInputCommand(in OutboundCommand cmd, Span<byte> destination, IRdpSecurityLayer? securityLayer = null)
+    {
+        Span<byte> events = stackalloc byte[14];
         byte numEvents;
         int len;
 
@@ -129,7 +139,7 @@ internal sealed partial class FastPathCodec
             {
                 bool relative = cmd.Kind == OutboundCommandKind.RelativePointer;
                 if (!InputRules.ValidateRelativePointer(cmd.Button, cmd.Down, cmd.Wheel, 1, 1, cmd.HorizontalWheel))
-                    return [];
+                    return 0;
                 bool extended = cmd.Button is HvRdpPointerButton.XButton1 or HvRdpPointerButton.XButton2;
                 bool scroll = cmd.Wheel != 0 || cmd.HorizontalWheel != 0;
                 byte tag = relative ? FastPathInputEventRelMouse : extended ? FastPathInputEventMouseX : FastPathInputEventMouse;
@@ -147,10 +157,17 @@ internal sealed partial class FastPathCodec
             }
 
             default:
-                return [];
+                return 0;
         }
 
-        return WrapFastPathInputEvents(numEvents, events[..len], securityLayer);
+        if (securityLayer is { IsEncrypted: true })
+            return securityLayer.WrapFastPathInput(numEvents, events[..len], destination);
+
+        Span<byte> packet = destination[..(2 + len)];
+        packet[0] = (byte)(numEvents << 2);
+        packet[1] = (byte)packet.Length;
+        events[..len].CopyTo(packet[2..]);
+        return packet.Length;
     }
 
     public static byte[] WrapFastPathInputEvents(byte numEvents, ReadOnlySpan<byte> eventsPayload, IRdpSecurityLayer? securityLayer = null)

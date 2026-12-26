@@ -78,9 +78,11 @@ internal sealed class VmConnectTransport : IAsyncDisposable
 
     public async Task ConnectAndUpgradeTlsAsync(Guid vmId, bool enhancedMode, IHvRdpPacketTap? packetTap, CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (_socket is not null) throw new InvalidOperationException("Transport already opened.");
         _verifiedVmmsPid = VmmsPeerVerifier.VerifyVmmsServiceAndListener();
 
-        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        var socket = _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
 
         try
         {
@@ -132,12 +134,10 @@ internal sealed class VmConnectTransport : IAsyncDisposable
                     HvRdpErrorCode.TlsHandshakeFailed,
                     "VMMS outer TLS handshake completed without capturing server SubjectPublicKey.");
             }
-
-            _socket = socket;
         }
         catch
         {
-            try { socket.Dispose(); } catch { }
+            await DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }
@@ -187,6 +187,8 @@ internal sealed class VmConnectTransport : IAsyncDisposable
     /// </summary>
     public async Task UpgradeInnerTlsAsync(CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (_innerSslStream is not null) throw new InvalidOperationException("Inner TLS already active.");
         SslStream outer = _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
         VmmsPeerVerifier.VerifyEstablishedLoopbackPeer(_localPort, _verifiedVmmsPid);
 

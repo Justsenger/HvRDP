@@ -15,5 +15,15 @@ internal struct OutboundItem
     public ushort ChannelId;
     public byte[]? Payload;
 
+    // Small acknowledgements travel by value. A queue reset needs no pool ownership transfer.
+    [System.Runtime.CompilerServices.InlineArray(64)]
+    internal struct SmallPacket
+    {
+        private byte _first;
+    }
+
+    internal SmallPacket Inline;
+    internal int InlineLength;
+
     public static implicit operator OutboundItem(OutboundCommand input) => new() { Input = input };
 }

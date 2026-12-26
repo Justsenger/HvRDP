@@ -32,6 +32,7 @@ internal sealed class StaticChannelMux
     private readonly IHvRdpPacketTap? _packetTap;
 
     private readonly Action<ushort, byte[], bool>? _enqueueWhole;
+    internal Action<ushort, ReadOnlySpan<byte>>? EnqueueSmall { get; init; }
 
     public StaticChannelMux(Action<ushort, byte[]> enqueueRawChannelWrite, IHvRdpPacketTap? packetTap = null,
         Action<ushort, byte[], bool>? enqueueWhole = null)
@@ -79,12 +80,10 @@ internal sealed class StaticChannelMux
             return false;
 
         ReadOnlySpan<byte> s = mcsChannelPayload;
-        byte[]? decryptedScratch = null;
         if (securityLayer is { IsEncrypted: true })
         {
-            decryptedScratch = s.ToArray();
-            ReadOnlySpan<byte> unwrapped = decryptedScratch;
-            if (!securityLayer.TryUnwrapSlowPathPayload(ref unwrapped, expectSecurityHeader: false, out _))
+            ReadOnlySpan<byte> unwrapped = s;
+            if (!securityLayer.TryReadSlowSpan(ref unwrapped, false, out _))
                 throw new HvRdpProtocolException(HvRdpErrorCode.SecurityLayerFailed, $"Static channel {ch.Handler.Name} security unwrap failed.");
             s = unwrapped;
         }
@@ -161,6 +160,14 @@ internal sealed class StaticChannelMux
         string tag = ch?.Handler.Name ?? "vc";
         _packetTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.McsChannel, tag, completePdu);
 
+        if (completePdu.Length <= 56 && EnqueueSmall is { } enqueue)
+        {
+            Span<byte> packet = stackalloc byte[8 + completePdu.Length];
+            WriteChunk(completePdu, 0, showProtocol, packet);
+            enqueue(channelId, packet);
+            return;
+        }
+
         if (completePdu.Length > ChannelChunkLength && _enqueueWhole != null)
         {
             // Reserve one queue item for a complete message. Never drop the tail of a fragmented PDU.
@@ -174,15 +181,21 @@ internal sealed class StaticChannelMux
 
     internal static byte[] MakeChunk(ReadOnlySpan<byte> payload, int offset, bool showProtocol)
     {
+        byte[] packet = new byte[8 + Math.Min(ChannelChunkLength, payload.Length - offset)];
+        WriteChunk(payload, offset, showProtocol, packet);
+        return packet;
+    }
+
+    internal static int WriteChunk(ReadOnlySpan<byte> payload, int offset, bool showProtocol, Span<byte> packet)
+    {
         int take = Math.Min(ChannelChunkLength, payload.Length - offset);
         uint flags = offset == 0 ? ChannelFlagFirst : 0;
         if (offset + take == payload.Length) flags |= ChannelFlagLast;
         if (showProtocol) flags |= ChannelFlagShowProtocol;
-        byte[] packet = new byte[8 + take];
         BinaryPrimitives.WriteInt32LittleEndian(packet, payload.Length);
-        BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(4), flags);
-        payload.Slice(offset, take).CopyTo(packet.AsSpan(8));
-        return packet;
+        BinaryPrimitives.WriteUInt32LittleEndian(packet[4..], flags);
+        payload.Slice(offset, take).CopyTo(packet[8..]);
+        return take + 8;
     }
 
     public void DisconnectAll()

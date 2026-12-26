@@ -135,20 +135,30 @@ internal static class McsSession
 
     public static byte[] BuildSendDataRequestTpkt(ushort userChannelId, ushort channelId, ReadOnlySpan<byte> payload)
     {
+        byte[] packet = new byte[SendDataLength(payload.Length)];
+        WriteSendDataRequestTpkt(userChannelId, channelId, payload, packet);
+        return packet;
+    }
+
+    private static int SendDataLength(int payload)
+    {
+        if ((uint)payload > 0x3FFF)
+            throw new ArgumentOutOfRangeException(nameof(payload), payload, "MCS SendDataRequest payload exceeds 16383 bytes.");
+        return (payload > 0x7F ? 15 : 14) + payload;
+    }
+
+    internal static int WriteSendDataRequestTpkt(ushort userChannelId, ushort channelId, ReadOnlySpan<byte> payload, Span<byte> destination)
+    {
         if (userChannelId < McsUserChannelBase)
             throw new ArgumentOutOfRangeException(nameof(userChannelId));
-        if (payload.Length > 0x3FFF)
-            throw new ArgumentOutOfRangeException(nameof(payload), payload.Length, "MCS SendDataRequest payload exceeds 16383 bytes.");
-
         int perLenSize = payload.Length > 0x7F ? 2 : 1;
-        int mcsLen = 6 + perLenSize + payload.Length;
-        byte[] tpkt = new byte[7 + mcsLen];
+        var tpkt = destination[..SendDataLength(payload.Length)];
         TpktFastPathFramer.WriteTpktHeader(tpkt, tpkt.Length);
         tpkt[4] = 0x02;
         tpkt[5] = 0xF0;
         tpkt[6] = 0x80;
 
-        Span<byte> mcs = tpkt.AsSpan(7);
+        Span<byte> mcs = tpkt[7..];
         mcs[0] = (byte)((byte)McsDomainPduType.SendDataRequest << 2);
         BinaryPrimitives.WriteUInt16BigEndian(mcs[1..3], (ushort)(userChannelId - McsUserChannelBase));
         BinaryPrimitives.WriteUInt16BigEndian(mcs[3..5], channelId);
@@ -165,7 +175,7 @@ internal static class McsSession
             payload.CopyTo(mcs[8..]);
         }
 
-        return tpkt;
+        return tpkt.Length;
     }
 
     public static bool TryInspectDomainPduTpkt(

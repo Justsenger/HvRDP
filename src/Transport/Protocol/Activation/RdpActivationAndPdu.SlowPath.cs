@@ -19,35 +19,32 @@ internal static partial class RdpActivationAndPdu
 
         if (securityLayer is { IsEncrypted: true })
         {
-            byte[] copy = s.ToArray();
-            ReadOnlySpan<byte> unwrapped = copy;
-            if (!securityLayer.TryUnwrapSlowPathPayload(ref unwrapped, expectSecurityHeader: expectBasicSecurityHeader, out ushort secFlags))
+            if (!securityLayer.TryReadSlowPath(ref mcsPayload, expectBasicSecurityHeader, out ushort secFlags))
                 return false;
 
             if ((secFlags & (SecLicensePkt | SecLicenseEncryptCs)) != 0)
             {
-                isLicensingValid = LicensePreamble.IsValidServerLicensingPreamble(unwrapped);
+                isLicensingValid = LicensePreamble.IsValidServerLicensingPreamble(mcsPayload.Span);
                 if (isLicensingValid)
-                    results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.Licensing, default, 0, 0, unwrapped.ToArray()));
+                    results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.Licensing, default, 0, 0, mcsPayload));
                 return isLicensingValid;
             }
 
             if ((secFlags & SecAutodetectReq) != 0)
             {
-                results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.AutoDetectRequest, default, 0, 0, unwrapped.ToArray()));
+                results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.AutoDetectRequest, default, 0, 0, mcsPayload));
                 return true;
             }
 
             if ((secFlags & SecAutodetectRsp) != 0)
             {
-                results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.AutoDetectResponse, default, 0, 0, unwrapped.ToArray()));
+                results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.AutoDetectResponse, default, 0, 0, mcsPayload));
                 return true;
             }
 
             if ((secFlags & SecHeartbeat) != 0)
                 return true;
 
-            mcsPayload = unwrapped.ToArray();
             s = mcsPayload.Span;
             baseOffset = 0;
         }

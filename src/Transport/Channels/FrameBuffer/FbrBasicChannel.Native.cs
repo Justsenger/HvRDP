@@ -54,24 +54,6 @@ internal sealed unsafe partial class FbrBasicChannel
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial uint GetLengthSid(nint pSid);
 
-    [LibraryImport("kernel32.dll", EntryPoint = "CreateEventW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint CreateEventW(
-        void* lpEventAttributes,
-        [MarshalAs(UnmanagedType.Bool)] bool bManualReset,
-        [MarshalAs(UnmanagedType.Bool)] bool bInitialState,
-        string? lpName);
-
-    [LibraryImport("kernel32.dll", EntryPoint = "SetEvent", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetEvent(nint hEvent);
-
-    [LibraryImport("kernel32.dll", EntryPoint = "ResetEvent", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool ResetEvent(nint hEvent);
-
     [LibraryImport("kernel32.dll", EntryPoint = "OpenEventW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial nint OpenEventW(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, string lpName);

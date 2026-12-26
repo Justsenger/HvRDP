@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using HvRDP.Protocol;
 
 namespace HvRDP.Transport;
@@ -50,7 +51,12 @@ internal class TransportReadBuffer
         return (hdr, frame);
     }
 
-    public async Task<(FramedPduHeader Header, ReadOnlyMemory<byte> Frame)> TryReadNextFramedPduOrEofAsync(
+    public Task<(FramedPduHeader Header, ReadOnlyMemory<byte> Frame)> TryReadNextFramedPduOrEofAsync(
+        VmConnectTransport transport, CancellationToken cancellationToken)
+        => ReadFrameAsync(transport, cancellationToken).AsTask();
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<(FramedPduHeader Header, ReadOnlyMemory<byte> Frame)> ReadFrameAsync(
         VmConnectTransport transport,
         CancellationToken cancellationToken)
     {

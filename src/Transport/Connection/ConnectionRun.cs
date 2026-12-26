@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using HvRDP.Channels;
 using HvRDP.Memory;
 using HvRDP.Protocol;
@@ -19,7 +20,9 @@ internal sealed class ConnectionRun : IAsyncDisposable
     internal IRdpSecurityLayer? Security;
     internal ushort UserId, IoId, MessageId;
     internal uint ShareId, LastError;
-    internal int InputFlags, LoginPending;
+    internal int InputFlags;
+    // 0 = idle, 1 = login awaiting dispatch, 2 = a frame was also presented before dispatch.
+    internal int LoginPending;
     internal int ClassicWidth, ClassicHeight;
     internal uint Bandwidth, AverageRtt, BaseRtt;
     internal uint GraphicsVersion, ObservedCodecs;
@@ -31,9 +34,13 @@ internal sealed class ConnectionRun : IAsyncDisposable
     private bool _closed;
     private EventWaitHandle? _stop;
     private FbrBasicChannel? _frameBuffer;
+    // The outbound loop is the sole consumer and awaits each write before advancing.
+    private readonly byte[] _chunk = new byte[StaticChannelMux.ChannelChunkLength + 8];
 
     internal void RegisterFrameBuffer(FrameCompositor compositor, Action signal, Action<HvRdpProtocolException> fail)
     {
+        ObjectDisposedException.ThrowIf(_closed, this);
+        if (_stop is not null) throw new InvalidOperationException("Frame buffer already registered.");
         _stop = new(false, EventResetMode.ManualReset);
         _frameBuffer = new(compositor, _stop.SafeWaitHandle.DangerousGetHandle(), signal, fail);
         Dynamic.RegisterListener(_frameBuffer);
@@ -65,7 +72,7 @@ internal sealed class ConnectionRun : IAsyncDisposable
             {
                 Kind = OutboundItem.Operation.RawChannelWrite, ChannelId = id,
                 Payload = bytes, Fragment = true, ShowProtocol = show
-            }));
+            })) { EnqueueSmall = EnqueueSmall };
         Dynamic = new(Channels, options.PacketTap)
         {
             EnqueueMessage = (id, dynamicId, bytes) => Enqueue(new()
@@ -79,6 +86,7 @@ internal sealed class ConnectionRun : IAsyncDisposable
 
     internal void Open((Stream Read, Stream Write)? streams)
     {
+        ObjectDisposedException.ThrowIf(_closed, this);
         if (Transport is not null) throw new InvalidOperationException("Connection already started.");
         Transport = streams is { } pair ? new(pair.Read, pair.Write) : new();
     }
@@ -104,7 +112,18 @@ internal sealed class ConnectionRun : IAsyncDisposable
     {
         uint share = Volatile.Read(ref ShareId);
         if (share != 0 && UserId != 0 && IoId != 0)
-            EnqueueRaw(IoId, RdpActivationAndPdu.BuildSurfaceFrameAcknowledgeMcsPayload(share, UserId, frameId));
+        {
+            Span<byte> payload = stackalloc byte[22];
+            int length = RdpActivationAndPdu.WriteSurfaceFrameAcknowledge(share, UserId, frameId, payload);
+            EnqueueSmall(IoId, payload[..length]);
+        }
+    }
+
+    private void EnqueueSmall(ushort id, ReadOnlySpan<byte> bytes)
+    {
+        var item = new OutboundItem { Kind = OutboundItem.Operation.RawChannelWrite, ChannelId = id, InlineLength = bytes.Length };
+        bytes.CopyTo(item.Inline);
+        Enqueue(item);
     }
 
     private void EnqueueRaw(ushort id, byte[] bytes) =>
@@ -116,22 +135,39 @@ internal sealed class ConnectionRun : IAsyncDisposable
             throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, "Channel send queue is full.");
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask WriteChannelAsync(OutboundItem item, CancellationToken token)
     {
-        if (item.Payload is not { Length: > 0 } bytes || item.ChannelId == 0) return;
+        if (item.ChannelId == 0) return;
+        if (item.InlineLength != 0)
+        {
+            item.Inline[..item.InlineLength].CopyTo(_chunk);
+            await Write(_chunk.AsMemory(0, item.InlineLength)).ConfigureAwait(false);
+            return;
+        }
+
+        if (item.Payload is not { Length: > 0 } bytes) return;
         if (item.Kind == OutboundItem.Operation.DynamicChannelWrite)
         {
-            foreach (var fragment in DrdynvcMux.Fragment(item.DynamicId, bytes))
-                await Write(StaticChannelMux.MakeChunk(fragment, 0, false)).ConfigureAwait(false);
+            int offset = 0;
+            while (offset < bytes.Length)
+            {
+                int length = DrdynvcMux.WriteFragment(item.DynamicId, bytes, ref offset, _chunk.AsSpan(8));
+                int count = StaticChannelMux.WriteChunk(_chunk.AsSpan(8, length), 0, false, _chunk);
+                await Write(_chunk.AsMemory(0, count)).ConfigureAwait(false);
+            }
         }
         else if (item.Fragment)
         {
             for (int offset = 0; offset < bytes.Length; offset += StaticChannelMux.ChannelChunkLength)
-                await Write(StaticChannelMux.MakeChunk(bytes, offset, item.ShowProtocol)).ConfigureAwait(false);
+            {
+                int count = StaticChannelMux.WriteChunk(bytes, offset, item.ShowProtocol, _chunk);
+                await Write(_chunk.AsMemory(0, count)).ConfigureAwait(false);
+            }
         }
         else await Write(bytes).ConfigureAwait(false);
 
-        ValueTask Write(byte[] payload) =>
+        ValueTask Write(ReadOnlyMemory<byte> payload) =>
             Writer.WriteMcsSendDataAsync(UserId, item.ChannelId, 0, payload, Security, token);
     }
 
@@ -159,11 +195,17 @@ internal sealed class ConnectionRun : IAsyncDisposable
         _closed = true;
         if (!Lifetime.IsCancellationRequested) Cancel();
         Abort();
-        Channels.DisconnectAll();
-        _frameBuffer?.Dispose();
-        _frameBuffer = null;
-        _stop?.Dispose();
-        _stop = null;
+        try { Channels.DisconnectAll(); }
+        finally
+        {
+            try { _frameBuffer?.Dispose(); }
+            finally
+            {
+                _frameBuffer = null;
+                _stop?.Dispose();
+                _stop = null;
+            }
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -171,8 +213,11 @@ internal sealed class ConnectionRun : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try
         {
-            CloseChannels();
-            if (Transport is not null) await Transport.DisposeAsync().ConfigureAwait(false);
+            try { CloseChannels(); }
+            finally
+            {
+                if (Transport is not null) await Transport.DisposeAsync().ConfigureAwait(false);
+            }
         }
         finally
         {

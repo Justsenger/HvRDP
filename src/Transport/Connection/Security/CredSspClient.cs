@@ -41,8 +41,10 @@ internal sealed unsafe partial class CredSspClient : IDisposable
     private uint _recvSeqNum;
     private bool _disposed;
 
-    public async Task AuthenticateAsync(VmConnectTransport transport, IHvRdpPacketTap? packetTap, CancellationToken cancellationToken)
+    internal void AcquireCredentials()
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_hasCredentials) throw new InvalidOperationException("Credentials already acquired.");
         int status = AcquireCredentialsHandleW(
             null,
             "Negotiate",
@@ -61,6 +63,12 @@ internal sealed unsafe partial class CredSspClient : IDisposable
                 $"AcquireCredentialsHandleW('Negotiate') failed with SSPI status 0x{(uint)status:X8}.");
         }
         _hasCredentials = true;
+    }
+
+    public async Task AuthenticateAsync(VmConnectTransport transport, IHvRdpPacketTap? packetTap, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        AcquireCredentials();
 
         byte[] clientNonce = RandomNumberGenerator.GetBytes(32);
         byte[] recvScratch = new byte[CredSspMaxPduBytes];

@@ -330,10 +330,20 @@ internal static partial class RdpActivationAndPdu
         return BuildShareDataPdu(shareId, userChannelId, 0x38, body, securityLayer);
     }
 
+    internal static int WriteSurfaceFrameAcknowledge(uint shareId, ushort userChannelId, uint frameId, Span<byte> destination)
+    {
+        Span<byte> body = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(body, frameId);
+        return WriteShareDataPdu(shareId, userChannelId, 0x38, body, destination);
+    }
+
     public static byte[] BuildAutoDetectResponseShareDataPayload(uint shareId, ushort userChannelId, ReadOnlySpan<byte> autoDetectResponse, IRdpSecurityLayer? securityLayer = null)
     {
         return BuildShareDataPdu(shareId, userChannelId, PduType2AutodetectResponse, autoDetectResponse, securityLayer);
     }
+
+    internal static int WriteAutoDetectResponse(uint shareId, ushort userChannelId, ReadOnlySpan<byte> response, Span<byte> destination)
+        => WriteShareDataPdu(shareId, userChannelId, PduType2AutodetectResponse, response, destination);
 
     private static byte[] BuildShareDataPdu(
         uint shareId,
@@ -342,9 +352,14 @@ internal static partial class RdpActivationAndPdu
         ReadOnlySpan<byte> body,
         IRdpSecurityLayer? securityLayer)
     {
+        byte[] pdu = new byte[18 + body.Length];
+        WriteShareDataPdu(shareId, userChannelId, pduType2, body, pdu);
+        return WrapShareControlIfEncrypted(pdu, securityLayer);
+    }
+
+    private static int WriteShareDataPdu(uint shareId, ushort userChannelId, byte pduType2, ReadOnlySpan<byte> body, Span<byte> s)
+    {
         int totalLen = 18 + body.Length;
-        byte[] pdu = new byte[totalLen];
-        Span<byte> s = pdu;
 
         BinaryPrimitives.WriteUInt16LittleEndian(s[0..2], checked((ushort)totalLen));
         BinaryPrimitives.WriteUInt16LittleEndian(s[2..4], (ushort)(PduTypeData | TsProtocolVersion));
@@ -358,8 +373,7 @@ internal static partial class RdpActivationAndPdu
         s[15] = 0; // compressedType = 0
         BinaryPrimitives.WriteUInt16LittleEndian(s[16..18], 0);
         body.CopyTo(s[18..]);
-
-        return WrapShareControlIfEncrypted(pdu, securityLayer);
+        return totalLen;
     }
 
     private static byte[] WrapShareControlIfEncrypted(byte[] clearPdu, IRdpSecurityLayer? securityLayer)

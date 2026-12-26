@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using HvRDP.Graphics;
 using HvRDP.Protocol;
 
@@ -8,9 +9,12 @@ internal sealed class InboundRouter(ConnectionRun run, Func<ushort, GraphicsRece
     Action signalDispatcher)
 {
     private readonly List<ParsedSlowPathPdu> _slowBatch = new(4);
+    // Reserve 18 bytes ahead of the response for an optional Share Data header.
+    private readonly byte[] _response = new byte[18 + 14];
     private bool _licensing;
 
-    private async Task<bool> ReadBatchAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> ReadBatchAsync(
         FastPathCodec fastPath, IFastPathUpdateSink updateBridge,
         bool activating, bool expectHeader, CancellationToken token)
     {
@@ -18,7 +22,7 @@ internal sealed class InboundRouter(ConnectionRun run, Func<ushort, GraphicsRece
         {
             var (header, frame) = activating
                 ? await run.Reader.ReadNextFramedPduAsync(run.Transport, token).ConfigureAwait(false)
-                : await run.Reader.TryReadNextFramedPduOrEofAsync(run.Transport, token).ConfigureAwait(false);
+                : await run.Reader.ReadFrameAsync(run.Transport, token).ConfigureAwait(false);
             if (frame.IsEmpty) return false;
             run.AutoDetect.RecordInboundFrameBytes(frame.Length);
 
@@ -46,12 +50,13 @@ internal sealed class InboundRouter(ConnectionRun run, Func<ushort, GraphicsRece
             if (run.MessageId != 0 && sendData.ChannelId == run.MessageId)
             {
                 run.Options.PacketTap?.OnPacket(HvRdpPacketDirection.Inbound, HvRdpPacketLayer.Transport, "MCS_MSGCHANNEL", sendData.Payload.Span);
-                if (!run.AutoDetect.TryProcessMessageChannelPayload(sendData.Payload.Span, run.Security, (ulong)Environment.TickCount64, out byte[]? autoRsp))
+                if (!run.AutoDetect.TryProcessMessageChannelPayload(sendData.Payload.Span, run.Security, (ulong)Environment.TickCount64, _response.AsSpan(18), out int responseLength))
                     throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Malformed Auto-Detect / MessageChannel PDU.");
 
-                if (autoRsp is not null)
+                if (responseLength != 0)
                 {
-                    run.Options.PacketTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "AUTODETECT_RSP", autoRsp);
+                    var autoRsp = _response.AsMemory(18, responseLength);
+                    run.Options.PacketTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "AUTODETECT_RSP", autoRsp.Span);
                     await run.Writer.WriteMcsSendDataAsync(run.UserId, run.MessageId, RdpActivationAndPdu.SecAutodetectRsp, autoRsp, run.Security, token).ConfigureAwait(false);
                 }
                 continue;
@@ -81,25 +86,27 @@ internal sealed class InboundRouter(ConnectionRun run, Func<ushort, GraphicsRece
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask HandleAutoDetectAsync(ParsedSlowPathPdu slowPdu,
         uint currentShareId, CancellationToken token)
     {
         if (slowPdu.Kind == SlowPathDataPduKind.AutoDetectRequest)
         {
-            if (!run.AutoDetect.TryProcessRequestPdu(slowPdu.UpdatePayload.Span, (ulong)Environment.TickCount64, out byte[]? autoRsp))
+            if (!run.AutoDetect.TryProcessRequestPdu(slowPdu.UpdatePayload.Span, (ulong)Environment.TickCount64, _response.AsSpan(18), out int responseLength))
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Malformed Slow-Path Auto-Detect Request PDU.");
 
-            if (autoRsp is not null)
+            if (responseLength != 0)
             {
-                run.Options.PacketTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "AUTODETECT_RSP", autoRsp);
+                var autoRsp = _response.AsMemory(18, responseLength);
+                run.Options.PacketTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "AUTODETECT_RSP", autoRsp.Span);
                 if (run.MessageId != 0)
                 {
                     await run.Writer.WriteMcsSendDataAsync(run.UserId, run.MessageId, RdpActivationAndPdu.SecAutodetectRsp, autoRsp, run.Security, token).ConfigureAwait(false);
                 }
                 else if (currentShareId != 0)
                 {
-                    byte[] shareRsp = RdpActivationAndPdu.BuildAutoDetectResponseShareDataPayload(currentShareId, run.UserId, autoRsp, securityLayer: null);
-                    await run.Writer.WriteMcsSendDataAsync(run.UserId, run.IoId, 0, shareRsp, run.Security, token).ConfigureAwait(false);
+                    int size = RdpActivationAndPdu.WriteAutoDetectResponse(currentShareId, run.UserId, autoRsp.Span, _response);
+                    await run.Writer.WriteMcsSendDataAsync(run.UserId, run.IoId, 0, _response.AsMemory(0, size), run.Security, token).ConfigureAwait(false);
                 }
                 else
                 {
@@ -211,7 +218,7 @@ internal sealed class InboundRouter(ConnectionRun run, Func<ushort, GraphicsRece
                         // INFOTYPE_LOGON (0), INFOTYPE_LOGON_LONG (1), INFOTYPE_LOGON_PLAINNOTIFY (2)
                         if (slowPdu.SaveSessionInfoType <= 2u)
                         {
-                            Interlocked.Exchange(ref run.LoginPending, 1);
+                            Interlocked.CompareExchange(ref run.LoginPending, 1, 0);
                             signalDispatcher();
                         }
                         break;

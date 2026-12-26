@@ -1,3 +1,4 @@
+using System.Threading.Tasks.Sources;
 using static HvRDP.Protocol.InputRules;
 
 namespace HvRDP.Memory;
@@ -7,13 +8,17 @@ namespace HvRDP.Memory;
 /// engine-level scan-code normalization, and shrink-resize button-UP protection.
 /// Key press/release and mouse button clicks are never dropped or overwritten by mouse moves.
 /// </summary>
-internal sealed class OutboundQueue : IDisposable
+internal sealed class OutboundQueue : IDisposable, IValueTaskSource<bool>
 {
     private const int MaxQueuedBytes = 32 * 1024 * 1024;
     private readonly object _gate = new();
     private readonly OutboundItem[] _ring = new OutboundItem[HvRdpLimits.InputQueueCapacity];
-    private readonly SemaphoreSlim _signal = new(0, 1);
-    internal int PendingWakeups => _signal.CurrentCount;
+    // Exactly one outbound loop owns the read side. Producers complete its reusable
+    // wait under the ring lock, but never execute the consumer on a producer thread.
+    private ManualResetValueTaskSourceCore<bool> _signal = new() { RunContinuationsAsynchronously = true };
+    private CancellationTokenRegistration _registration;
+    private bool _reading, _waiting;
+    internal int PendingWakeups { get { lock (_gate) return _reading && !_waiting ? 1 : 0; } }
     private int _head;
     private int _count;
     private int _queuedPayloadBytes;
@@ -69,7 +74,7 @@ internal sealed class OutboundQueue : IDisposable
                 };
                 _count++;
             }
-            if (_count == events.Length && _signal.CurrentCount == 0) _signal.Release();
+            WakeReaderLocked();
         }
         return true;
     }
@@ -126,7 +131,7 @@ internal sealed class OutboundQueue : IDisposable
 
     public bool TryEnqueue(in OutboundItem command)
     {
-        int payloadLen = command.Payload?.Length ?? 0;
+        int payloadLen = command.Payload?.Length ?? command.InlineLength;
 
         lock (_gate)
         {
@@ -160,7 +165,7 @@ internal sealed class OutboundQueue : IDisposable
             _ring[idx] = command;
             _count++;
             _queuedPayloadBytes += payloadLen;
-            if (_count == 1 && _signal.CurrentCount == 0) _signal.Release();
+            WakeReaderLocked();
         }
         return true;
     }
@@ -179,28 +184,59 @@ internal sealed class OutboundQueue : IDisposable
             _ring[_head] = default;
             _head = (_head + 1) % HvRdpLimits.InputQueueCapacity;
             _count--;
-            if (_count == 0) _signal.Wait(0);
-            if (command.Payload is not null)
-                _queuedPayloadBytes -= command.Payload.Length;
+            _queuedPayloadBytes -= command.Payload?.Length ?? command.InlineLength;
             return true;
         }
     }
 
-    public async ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken)
+    public ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken)
     {
-        while (true)
+        lock (_gate)
         {
-            lock (_gate)
-            {
-                if (_count > 0)
-                    return true;
-                if (_closed)
-                    return false;
-            }
-
-            await _signal.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (_reading) throw new InvalidOperationException("Only one outbound reader is supported.");
+            if (_count != 0) return new(true);
+            if (_closed) return new(false);
+            if (cancellationToken.IsCancellationRequested) return ValueTask.FromCanceled<bool>(cancellationToken);
+            _signal.Reset();
+            _reading = _waiting = true;
+            _registration = cancellationToken.UnsafeRegister(static (state, token) =>
+                ((OutboundQueue)state!).CancelRead(token), this);
+            return new(this, _signal.Version);
         }
     }
+
+    private void WakeReaderLocked()
+    {
+        if (!_waiting) return;
+        _waiting = false;
+        _signal.SetResult(!_closed);
+    }
+
+    private void CancelRead(CancellationToken token)
+    {
+        lock (_gate)
+        {
+            if (!_waiting) return;
+            _waiting = false;
+            _signal.SetException(new OperationCanceledException(token));
+        }
+    }
+
+    bool IValueTaskSource<bool>.GetResult(short token)
+    {
+        // Join a racing cancellation callback before reusing the source for a new wait.
+        _registration.Dispose();
+        lock (_gate)
+        {
+            try { return _signal.GetResult(token); }
+            finally { _reading = false; }
+        }
+    }
+
+    ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token) => _signal.GetStatus(token);
+
+    void IValueTaskSource<bool>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        => _signal.OnCompleted(continuation, state, token, flags);
 
     // Called only after the old writer has stopped. Even a reused MCS ID may
     // refer to a different channel after reconnect. Only the display intent survives.
@@ -219,7 +255,6 @@ internal sealed class OutboundQueue : IDisposable
                 }
             }
             ClearLocked();
-            while (_signal.Wait(0)) { }
             return latest;
         }
     }
@@ -238,13 +273,10 @@ internal sealed class OutboundQueue : IDisposable
                 return;
             _closed = true;
             ClearLocked();
-            if (_signal.CurrentCount == 0) _signal.Release();
+            WakeReaderLocked();
+            _registration.Unregister();
         }
     }
 
-    public void Dispose()
-    {
-        Close();
-        _signal.Dispose();
-    }
+    public void Dispose() => Close();
 }

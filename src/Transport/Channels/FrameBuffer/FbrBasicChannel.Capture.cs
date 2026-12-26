@@ -113,7 +113,7 @@ internal sealed unsafe partial class FbrBasicChannel
 
     private void FrameEventLoop()
     {
-        nint* waits = stackalloc nint[3] { _channelStopEvent, _sessionStopEvent, _vmmsEvent };
+        nint* waits = stackalloc nint[3] { ChannelStopHandle, _sessionStopEvent, _vmmsEvent };
         while (true)
         {
             uint wake = WaitForMultipleObjects(3, waits, false, InfiniteTimeout);
@@ -131,7 +131,7 @@ internal sealed unsafe partial class FbrBasicChannel
 
             uint status = CaptureFrameCore(
                 _compositor,
-                _channelStopEvent,
+                ChannelStopHandle,
                 _sessionStopEvent,
                 _vmmsMutex,
                 _mappedHeader,
@@ -160,8 +160,7 @@ internal sealed unsafe partial class FbrBasicChannel
 
     private void StopMapping()
     {
-        if (_channelStopEvent != 0)
-            _ = SetEvent(_channelStopEvent);
+        _channelStop.Set();
 
         if (_waitThread is not null)
         {

@@ -39,7 +39,9 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
     private readonly Action _notifyFrameReady;
     private readonly Action<HvRdpProtocolException> _notifyFatalError;
 
-    private nint _channelStopEvent;
+    private readonly EventWaitHandle _channelStop = new(false, EventResetMode.ManualReset);
+    // StopMapping joins the only native waiter before either stop event is released.
+    private nint ChannelStopHandle => _channelStop.SafeWaitHandle.DangerousGetHandle();
     private nint _vmmsEvent;
     private nint _vmmsMutex;
     private nint _vmmsMapping;
@@ -62,9 +64,6 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
         _sessionStopEvent = sessionStopEvent;
         _notifyFrameReady = notifyFrameReady;
         _notifyFatalError = notifyFatalError;
-        _channelStopEvent = CreateEventW(null, true, false, null);
-        if (_channelStopEvent == 0)
-            throw new OutOfMemoryException("Failed to create FBR stop event.");
     }
 
     public string ChannelName => FbrChannelName;
@@ -116,7 +115,7 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
         }
 
         StopMapping();
-        _ = ResetEvent(_channelStopEvent);
+        _channelStop.Reset();
 
         _vmmsEvent = OpenEventW(SynchronizeAccess, false, eventName);
         _vmmsMutex = OpenMutexW(SynchronizeAccess, false, mutexName);
@@ -137,7 +136,7 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
             throw new HvRdpProtocolException(HvRdpErrorCode.FbrSharedMemoryFailed, $"MapViewOfFile(header) failed (Win32 error {err}).");
         }
 
-        nint* waits = stackalloc nint[3] { _channelStopEvent, _sessionStopEvent, _vmmsMutex };
+        nint* waits = stackalloc nint[3] { ChannelStopHandle, _sessionStopEvent, _vmmsMutex };
         uint wait = WaitForMultipleObjects(3, waits, false, 3000);
         if (wait != WaitObject0 + 2 && wait != WaitAbandoned0 + 2)
         {
@@ -191,7 +190,7 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
 
         uint initialStatus = CaptureFrameCore(
             _compositor,
-            _channelStopEvent,
+            ChannelStopHandle,
             _sessionStopEvent,
             _vmmsMutex,
             _mappedHeader,
@@ -210,12 +209,13 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
 
         _notifyFrameReady();
 
-        _waitThread = new Thread(FrameEventLoop)
+        var worker = new Thread(FrameEventLoop)
         {
             IsBackground = true,
             Name = "HvRDP.FbrEventWait",
         };
-        _waitThread.Start();
+        worker.Start();
+        _waitThread = worker;
 
         ReadOnlySpan<byte> ack = [9, 0, 0, 0, 3, 0, 0, 0, 0];
         _sendDvc?.Invoke(ack);
@@ -223,7 +223,8 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
 
     public void OnClose()
     {
-        StopMapping();
+        _sendDvc = null;
+        if (!_disposed) StopMapping();
     }
 
     public void Dispose()
@@ -232,12 +233,9 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
             return;
         _disposed = true;
 
-        StopMapping();
-        if (_channelStopEvent != 0)
-        {
-            _ = CloseHandle(_channelStopEvent);
-            _channelStopEvent = 0;
-        }
+        _sendDvc = null;
+        try { StopMapping(); }
+        finally { _channelStop.Dispose(); }
     }
 
     internal static bool TryBuildFbrObjectName(ReadOnlySpan<byte> pdu, uint offset, uint byteLength, out string fullObjectName)
