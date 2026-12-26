@@ -42,6 +42,8 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
     private enum Pending { None, Normal, NotReady }
     private Pending _pending;
     private bool _replayed;
+    private bool _resetReplayed;
+    private bool _sentSuperseded;
     private bool _newBindingReady;
     private bool _loggedIn;
     private bool _desktopFrame;
@@ -49,6 +51,7 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
     private uint _lastScale;
     private (int Width, int Height, uint Scale)? _target;
     private (int Width, int Height)? _lastSent;
+    private (int Width, int Height)? _lastResetSize;
 
     internal ((int Width, int Height, uint Scale)? Target, (int Width, int Height)? LastSent) GetDesktopState()
     {
@@ -63,10 +66,12 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             _pendingRejections.Clear();
             _target = (width, height, scale);
             _lastSent = null;
+            _lastResetSize = null;
+            _sentSuperseded = false;
             _pending = Pending.Normal;
             // The fitted activation size need not be the user's original request.
             _implicitLayout = true;
-            _loggedIn = _desktopFrame = _replayed = _newBindingReady = false;
+            _loggedIn = _desktopFrame = _replayed = _resetReplayed = _newBindingReady = false;
             _isOpen = _capsReceived = false;
             _sendCallback = null;
             _hasSentOnce = _invalidCaps = false;
@@ -176,15 +181,62 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
 
     internal void OnDesktopFrame()
     {
-        if (!Volatile.Read(ref _loggedIn) || Volatile.Read(ref _desktopFrame)) return;
+        bool wake = false;
         lock (_gate)
         {
-            if (!_loggedIn || _desktopFrame) return;
-            _desktopFrame = true;
-            if (_pending != Pending.NotReady) return;
+            if (!_loggedIn)
+                return;
+            if (!_desktopFrame)
+            {
+                _desktopFrame = true;
+                if (_pending == Pending.NotReady)
+                    wake = true;
+            }
+            if (_pending == Pending.None && _sentSuperseded && !_resetReplayed &&
+                _target is { } target && _lastResetSize is { } rst &&
+                FitLocked(target.Width, target.Height) != rst)
+            {
+                _resetReplayed = true;
+                _pending = _isOpen ? Pending.Normal : Pending.NotReady;
+                if (_isOpen)
+                    wake = true;
+            }
         }
         // A GPU frame may arrive on the graphics worker. Only wake the dispatcher here.
-        _signalDispatcher();
+        if (wake)
+            _signalDispatcher();
+    }
+
+    internal void OnGraphicsReset(int width, int height)
+    {
+        bool wake = false;
+        lock (_gate)
+        {
+            _lastResetSize = (width, height);
+            if (_lastSent is { } sent)
+            {
+                if (sent == (width, height))
+                {
+                    _sentSuperseded = false;
+                }
+                else
+                {
+                    // A server desktop transition (e.g. Windows 11 22631+ post-logon 1024x768 surface reset)
+                    // superseded our earlier layout. Mark _sentSuperseded so caller retries are never swallowed,
+                    // and schedule one post-login self-heal replay once interactive desktop is active.
+                    _sentSuperseded = true;
+                    if (_loggedIn && !_resetReplayed && _pending == Pending.None && _target is { } target &&
+                        FitLocked(target.Width, target.Height) != (width, height))
+                    {
+                        _resetReplayed = true;
+                        _pending = _isOpen ? Pending.Normal : Pending.NotReady;
+                        wake = _isOpen;
+                    }
+                }
+            }
+        }
+        if (wake)
+            _signalDispatcher();
     }
 
     internal void RejectResize(uint errorCode)
@@ -235,8 +287,9 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             }
 
             var requested = (evenWidth, height, desktopScale);
-            if (_target == requested && (_pending != Pending.None ||
-                (!_implicitLayout && _hasSentOnce && _lastScale == desktopScale && _lastSent == FitLocked(evenWidth, height))))
+            bool targetChanged = _target != requested;
+            if (!targetChanged && (_pending != Pending.None ||
+                (!_sentSuperseded && !_implicitLayout && _hasSentOnce && _lastScale == desktopScale && _lastSent == FitLocked(evenWidth, height))))
             {
                 _implicitLayout = false;
                 return false;
@@ -244,6 +297,8 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             _implicitLayout = false;
             _target = requested;
             _replayed = false;
+            if (targetChanged)
+                _resetReplayed = false;
             if (_pending != Pending.None) return false;
             if (!_isOpen) RejectLocked(ErrorNotReady);
             else _pending = Pending.Normal;
@@ -287,6 +342,7 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             sender = _sendCallback;
             _lastSent = size;
             _lastScale = scale;
+            _sentSuperseded = false;
             _replayed = _pending == Pending.NotReady;
             _pending = Pending.None;
             _hasSentOnce = true;

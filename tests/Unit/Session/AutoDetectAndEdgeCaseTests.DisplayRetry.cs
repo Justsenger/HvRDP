@@ -56,5 +56,12 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         Assert.IsTrue(session.Input.RequestResize(1600, 900, 200));
         Assert.AreEqual((1600, 900, 200u), await tap.Layouts.Reader.ReadAsync().AsTask().WaitAsync(Deadline));
         Assert.IsFalse(tap.Layouts.Reader.TryPeek(out _));
+
+        // Simulate Windows 11 22631+ post-logon user desktop reset back to 320x240 after layout was sent:
+        // RdpgfxChannel ResetGraphics(320, 240) + concurrent caller retry must coalesce and replay (1600, 900, 200) once.
+        SendSolidFrame(pipe, 1004, 320, 240, 9);
+        Assert.IsTrue(session.Input.RequestResize(1600, 900, 200));
+        Assert.AreEqual((1600, 900, 200u), await tap.Layouts.Reader.ReadAsync().AsTask().WaitAsync(Deadline));
+        Assert.IsFalse(tap.Layouts.Reader.TryPeek(out _));
     }
 }

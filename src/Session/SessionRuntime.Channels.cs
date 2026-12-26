@@ -21,7 +21,8 @@ internal sealed partial class SessionRuntime
             var gfx = session.Graphics.EnsurePipeline();
             if (gfx is null) return null;
             var channel = _channel ??= new RdpgfxChannel(
-                gfx, run.Quality, session.OnGfxCapsUpdatedInternal);
+                gfx, run.Quality, session.OnGfxCapsUpdatedInternal,
+                session._dispChannel is { } disp ? disp.OnGraphicsReset : null);
             return channel.AcceptChannel(dynamicChannelId, sendCallback);
         }
     }

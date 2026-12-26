@@ -268,6 +268,8 @@ internal sealed partial class RdpgfxChannel
 
             if (!_owner._pipeline.ResetGraphics((int)width, (int)height, (ulong)Environment.TickCount64))
                 throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, $"ResetGraphics({width}x{height}) exceeded desktop limits.");
+
+            _owner._onGraphicsReset?.Invoke((int)width, (int)height);
         }
 
         private void HandleCreateSurface(ReadOnlySpan<byte> body)

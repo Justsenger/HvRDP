@@ -158,4 +158,47 @@ public sealed class DisplayRetryTests
         Assert.AreEqual(Timeout.Infinite, display.GetWaitTimeoutMs(1200));
         Assert.HasCount(2, sent);
     }
+
+    [TestMethod]
+    public void PostLoginServerGraphicsResetToInitialSizeReplaysTargetOnceAndCoalescesCallerRetry()
+    {
+        List<byte[]> sent = [];
+        List<uint> errors = [];
+        var display = new DispChannel(static () => { }, errors.Add);
+
+        // Pre-login resize while disp DVC is closed -> 0x15 queued as NotReady.
+        display.RequestResize(1152, 864, 125, 100);
+        display.DrainPendingEventsOutsideLocks();
+        CollectionAssert.AreEqual(new uint[] { 0x15 }, errors);
+
+        // Login completes; at T+9ms disp opens and early frame triggers initial replay (1152x864 @ 125%).
+        display.OnLoginCompleted();
+        display.OnDesktopFrame();
+        Bind(display, sent);
+        ulong tick = (ulong)Environment.TickCount64;
+        Assert.HasCount(1, sent);
+        CollectionAssert.AreEqual(DispChannel.BuildMonitorLayoutPdu(1152, 864, 125), sent[0]);
+
+        // At T+136ms (as observed on Windows 11 22631), the new user desktop resets its initial surface to 1024x768.
+        display.OnGraphicsReset(1024, 768);
+        // Downstream LoginDisplayRetry also calls RequestResize(1152, 864, 125) when cliprdr becomes ready at T+170ms.
+        display.RequestResize(1152, 864, 125, tick + 170);
+        // Still throttled inside the 200ms debounce window.
+        int remaining = display.GetWaitTimeoutMs(tick + 170);
+        Assert.IsTrue(remaining is > 0 and <= 30, $"Expected positive throttle remainder <= 30ms, got {remaining}.");
+        Assert.HasCount(1, sent);
+
+        // Once the 200ms debounce window elapses, coalesced post-reset replay fires exactly once.
+        Assert.AreEqual(Timeout.Infinite, display.GetWaitTimeoutMs(tick + 220));
+        Assert.HasCount(2, sent);
+        CollectionAssert.AreEqual(DispChannel.BuildMonitorLayoutPdu(1152, 864, 125), sent[1]);
+
+        // A second conflicting reset without a new user request does not infinite-loop auto-replay,
+        // while an explicit caller retry is still honored because _sentSuperseded was set.
+        display.OnGraphicsReset(1024, 768);
+        Assert.AreEqual(Timeout.Infinite, display.GetWaitTimeoutMs(tick + 500));
+        Assert.HasCount(2, sent);
+        display.RequestResize(1152, 864, 125, tick + 600);
+        Assert.HasCount(3, sent);
+    }
 }
