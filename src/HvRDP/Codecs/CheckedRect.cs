@@ -4,7 +4,7 @@ namespace HvRDP.Codecs;
 /// Overflow-safe 64-bit checked geometry, stride, and buffer bounds validator,
 /// paired with a Y-X banded non-overlapping <see cref="Region16"/> set.
 /// </summary>
-public static class CheckedRect
+internal static class CheckedRect
 {
     public static bool TryValidateSurface(int width, int height, int maxBytes, out int stride, out int totalBytes)
     {
@@ -140,10 +140,10 @@ public static class CheckedRect
 }
 
 /// <summary>
-/// Maintains a normalized, non-overlapping Y-X banded set of rectangles (MS-RDPEGFX / FreeRDP REGION16 semantics).
+/// Maintains a normalized, non-overlapping Y-X banded set of rectangles (non-overlapping Y-X band decomposition).
 /// Ensures tile clipping and GPU uploads never overwrite gap pixels outside the exact region.
 /// </summary>
-public sealed class Region16
+internal sealed class Region16
 {
     private HvRdpRect[] _rects = [];
     private int _count;

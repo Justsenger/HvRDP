@@ -47,7 +47,7 @@ internal sealed class VmConnectTransport : IAsyncDisposable
     public int LocalPort => _localPort;
 
     /// <summary>
-    /// Encodes <c>RDP_PRECONNECTION_PDU_V2</c> (<c>MS-RDPBCGR §2.2.1.3.2</c>).
+    /// Encodes <c>RDP_PRECONNECTION_PDU_V2</c> .
     /// </summary>
     public static byte[] BuildPreconnectionPduV2(Guid vmId, bool enhancedMode)
     {
@@ -168,7 +168,7 @@ internal sealed class VmConnectTransport : IAsyncDisposable
         // Re-verify that the local loopback socket is still owned by %SystemRoot%\System32\vmms.exe.
         VmmsPeerVerifier.VerifyEstablishedLoopbackPeer(_localPort, _verifiedVmmsPid);
 
-        // [MS-CSSP] §3.1.5: SubjectPublicKey is the raw BIT STRING payload of SubjectPublicKeyInfo.
+        // §3.1.5: SubjectPublicKey is the raw BIT STRING payload of SubjectPublicKeyInfo.
         byte[] pubKey = certificate.GetPublicKey();
         if (pubKey.Length == 0)
             return false;

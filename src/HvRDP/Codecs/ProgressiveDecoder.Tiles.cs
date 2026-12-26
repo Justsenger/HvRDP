@@ -1,0 +1,455 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+
+namespace HvRDP.Codecs;
+
+internal sealed partial class ProgressiveDecoder
+{
+    private bool DecompressTileFirst(ReadOnlySpan<byte> fullStream, ProgressiveTile tile)
+    {
+        tile.Pass = 1;
+        bool coeffDiff = (tile.Flags & RfxTileDifference) != 0;
+        bool extrapolate = (_regionFlags & RfxDwtReduceExtrapolate) != 0;
+        _ = _contextFlags & RfxSubbandDiffing;
+
+        if (tile.QuantIdxY >= _numQuant || tile.QuantIdxCb >= _numQuant || tile.QuantIdxCr >= _numQuant)
+            return false;
+
+        ref readonly ComponentQuant quantY = ref _regionQuants[tile.QuantIdxY];
+        ref readonly ComponentQuant quantCb = ref _regionQuants[tile.QuantIdxCb];
+        ref readonly ComponentQuant quantCr = ref _regionQuants[tile.QuantIdxCr];
+
+        ProgressiveCodecQuant prog;
+        if (tile.Quality == 0xFF)
+        {
+            prog = _quantProgValFull;
+        }
+        else
+        {
+            if (tile.Quality >= _numProgQuant)
+                return false;
+            prog = _regionProgQuants[tile.Quality];
+        }
+
+        tile.YBitPos = ComponentQuant.Add(in quantY, in prog.Y);
+        tile.CbBitPos = ComponentQuant.Add(in quantCb, in prog.Cb);
+        tile.CrBitPos = ComponentQuant.Add(in quantCr, in prog.Cr);
+        if (!tile.YBitPos.AllInRange(1, 16) || !tile.CbBitPos.AllInRange(1, 16) ||
+            !tile.CrBitPos.AllInRange(1, 16)) return false;
+
+        ComponentQuant shiftY = tile.YBitPos;
+        ComponentQuant shiftCb = tile.CbBitPos;
+        ComponentQuant shiftCr = tile.CrBitPos;
+        if (!ComponentQuant.TrySubScalar(ref shiftY, 1) ||
+            !ComponentQuant.TrySubScalar(ref shiftCb, 1) ||
+            !ComponentQuant.TrySubScalar(ref shiftCr, 1))
+        {
+            return false;
+        }
+
+        if (!DecodeFirstComponent(fullStream.Slice(tile.YOff, tile.YLen), in shiftY, _bufY, tile.CurrentY, tile.SignY, coeffDiff, extrapolate) ||
+            !DecodeFirstComponent(fullStream.Slice(tile.CbOff, tile.CbLen), in shiftCb, _bufCb, tile.CurrentCb, tile.SignCb, coeffDiff, extrapolate) ||
+            !DecodeFirstComponent(fullStream.Slice(tile.CrOff, tile.CrLen), in shiftCr, _bufCr, tile.CurrentCr, tile.SignCr, coeffDiff, extrapolate))
+        {
+            return false;
+        }
+
+        RfxMathPrimitives.YCbCrToBgra64x64(_bufY, _bufCb, _bufCr, tile.Bgra);
+        return true;
+    }
+
+    private bool DecodeFirstComponent(
+        ReadOnlySpan<byte> data,
+        in ComponentQuant shift,
+        Span<short> buffer,
+        Span<short> current,
+        Span<short> sign,
+        bool coeffDiff,
+        bool extrapolate)
+    {
+        if (!RlgrDecoder.TryDecode(RlgrMode.Rlgr1, data, buffer))
+            return false;
+
+        buffer.CopyTo(sign);
+
+        if (!extrapolate)
+        {
+            RfxMathPrimitives.DifferentialDecode(buffer.Slice(4032, 64));
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(0, 1024), shift.HL1);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(1024, 1024), shift.LH1);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(2048, 1024), shift.HH1);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3072, 256), shift.HL2);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3328, 256), shift.LH2);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3584, 256), shift.HH2);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3840, 64), shift.HL3);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3904, 64), shift.LH3);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3968, 64), shift.HH3);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(4032, 64), shift.LL3);
+        }
+        else
+        {
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(0, 1023), shift.HL1);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(1023, 1023), shift.LH1);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(2046, 961), shift.HH1);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3007, 272), shift.HL2);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3279, 272), shift.LH2);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3551, 256), shift.HH2);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3807, 72), shift.HL3);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3879, 72), shift.LH3);
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3951, 64), shift.HH3);
+            RfxMathPrimitives.DifferentialDecode(buffer.Slice(4015, 81));
+            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(4015, 81), shift.LL3);
+        }
+
+        ApplyDwt2D(buffer, current, coeffDiff, extrapolate, reverse: false);
+        return true;
+    }
+
+    private bool DecompressTileUpgrade(ReadOnlySpan<byte> fullStream, ProgressiveTile tile)
+    {
+        tile.Pass++;
+        bool coeffDiff = (tile.Flags & RfxTileDifference) != 0;
+        bool extrapolate = (_regionFlags & RfxDwtReduceExtrapolate) != 0;
+
+        if (tile.QuantIdxY >= _numQuant || tile.QuantIdxCb >= _numQuant || tile.QuantIdxCr >= _numQuant)
+            return false;
+
+        ref readonly ComponentQuant quantY = ref _regionQuants[tile.QuantIdxY];
+        ref readonly ComponentQuant quantCb = ref _regionQuants[tile.QuantIdxCb];
+        ref readonly ComponentQuant quantCr = ref _regionQuants[tile.QuantIdxCr];
+
+        ProgressiveCodecQuant prog;
+        if (tile.Quality == 0xFF)
+        {
+            prog = _quantProgValFull;
+        }
+        else
+        {
+            if (tile.Quality >= _numProgQuant)
+                return false;
+            prog = _regionProgQuants[tile.Quality];
+        }
+
+        ComponentQuant yBitPos = ComponentQuant.Add(in quantY, in prog.Y);
+        ComponentQuant cbBitPos = ComponentQuant.Add(in quantCb, in prog.Cb);
+        ComponentQuant crBitPos = ComponentQuant.Add(in quantCr, in prog.Cr);
+
+        if (!ComponentQuant.TrySub(in tile.YBitPos, in yBitPos, out ComponentQuant yNumBits) ||
+            !ComponentQuant.TrySub(in tile.CbBitPos, in cbBitPos, out ComponentQuant cbNumBits) ||
+            !ComponentQuant.TrySub(in tile.CrBitPos, in crBitPos, out ComponentQuant crNumBits))
+        {
+            return false;
+        }
+
+        ComponentQuant shiftY = yBitPos;
+        ComponentQuant shiftCb = cbBitPos;
+        ComponentQuant shiftCr = crBitPos;
+        if (!ComponentQuant.TrySubScalar(ref shiftY, 1) ||
+            !ComponentQuant.TrySubScalar(ref shiftCb, 1) ||
+            !ComponentQuant.TrySubScalar(ref shiftCr, 1))
+        {
+            return false;
+        }
+
+        tile.YBitPos = yBitPos;
+        tile.CbBitPos = cbBitPos;
+        tile.CrBitPos = crBitPos;
+
+        if (!UpgradeComponent(
+                in shiftY,
+                in yNumBits,
+                _bufY,
+                tile.CurrentY,
+                tile.SignY,
+                fullStream.Slice(tile.YSrlOff, tile.YSrlLen),
+                fullStream.Slice(tile.YRawOff, tile.YRawLen),
+                coeffDiff,
+                extrapolate) ||
+            !UpgradeComponent(
+                in shiftCb,
+                in cbNumBits,
+                _bufCb,
+                tile.CurrentCb,
+                tile.SignCb,
+                fullStream.Slice(tile.CbSrlOff, tile.CbSrlLen),
+                fullStream.Slice(tile.CbRawOff, tile.CbRawLen),
+                coeffDiff,
+                extrapolate) ||
+            !UpgradeComponent(
+                in shiftCr,
+                in crNumBits,
+                _bufCr,
+                tile.CurrentCr,
+                tile.SignCr,
+                fullStream.Slice(tile.CrSrlOff, tile.CrSrlLen),
+                fullStream.Slice(tile.CrRawOff, tile.CrRawLen),
+                coeffDiff,
+                extrapolate))
+        {
+            return false;
+        }
+
+        RfxMathPrimitives.YCbCrToBgra64x64(_bufY, _bufCb, _bufCr, tile.Bgra);
+        return true;
+    }
+
+    private bool UpgradeComponent(
+        in ComponentQuant shift,
+        in ComponentQuant numBits,
+        Span<short> buffer,
+        Span<short> current,
+        Span<short> sign,
+        ReadOnlySpan<byte> srlData,
+        ReadOnlySpan<byte> rawData,
+        bool coeffDiff,
+        bool extrapolate)
+    {
+        var state = new UpgradeState
+        {
+            NonLL = true,
+            Srl = new RfxBitStream(srlData),
+            Raw = new RfxBitStream(rawData),
+            Kp = 8,
+            Nz = 0,
+            Mode = false,
+        };
+
+        // Note: progressive.c:1321-1360 uses extrapolated band lengths unconditionally during TILE_UPGRADE
+        // because Progressive encoders only emit TILE_UPGRADE on extrapolated progressive streams;
+        // if non-extrapolated, subband sizes are 1024/256/64/64 vs 1023/961/272/256/72/64/81.
+        // Match progressive.c:1321-1360 verbatim when extrapolate is true, and standard layout when false!
+        if (extrapolate)
+        {
+            if (!UpgradeBlock(ref state, current.Slice(0, 1023), sign.Slice(0, 1023), shift.HL1, numBits.HL1) ||
+                !UpgradeBlock(ref state, current.Slice(1023, 1023), sign.Slice(1023, 1023), shift.LH1, numBits.LH1) ||
+                !UpgradeBlock(ref state, current.Slice(2046, 961), sign.Slice(2046, 961), shift.HH1, numBits.HH1) ||
+                !UpgradeBlock(ref state, current.Slice(3007, 272), sign.Slice(3007, 272), shift.HL2, numBits.HL2) ||
+                !UpgradeBlock(ref state, current.Slice(3279, 272), sign.Slice(3279, 272), shift.LH2, numBits.LH2) ||
+                !UpgradeBlock(ref state, current.Slice(3551, 256), sign.Slice(3551, 256), shift.HH2, numBits.HH2) ||
+                !UpgradeBlock(ref state, current.Slice(3807, 72), sign.Slice(3807, 72), shift.HL3, numBits.HL3) ||
+                !UpgradeBlock(ref state, current.Slice(3879, 72), sign.Slice(3879, 72), shift.LH3, numBits.LH3) ||
+                !UpgradeBlock(ref state, current.Slice(3951, 64), sign.Slice(3951, 64), shift.HH3, numBits.HH3))
+            {
+                return false;
+            }
+
+            state.NonLL = false;
+            if (!UpgradeBlock(ref state, current.Slice(4015, 81), sign.Slice(4015, 81), shift.LL3, numBits.LL3))
+                return false;
+        }
+        else
+        {
+            if (!UpgradeBlock(ref state, current.Slice(0, 1024), sign.Slice(0, 1024), shift.HL1, numBits.HL1) ||
+                !UpgradeBlock(ref state, current.Slice(1024, 1024), sign.Slice(1024, 1024), shift.LH1, numBits.LH1) ||
+                !UpgradeBlock(ref state, current.Slice(2048, 1024), sign.Slice(2048, 1024), shift.HH1, numBits.HH1) ||
+                !UpgradeBlock(ref state, current.Slice(3072, 256), sign.Slice(3072, 256), shift.HL2, numBits.HL2) ||
+                !UpgradeBlock(ref state, current.Slice(3328, 256), sign.Slice(3328, 256), shift.LH2, numBits.LH2) ||
+                !UpgradeBlock(ref state, current.Slice(3584, 256), sign.Slice(3584, 256), shift.HH2, numBits.HH2) ||
+                !UpgradeBlock(ref state, current.Slice(3840, 64), sign.Slice(3840, 64), shift.HL3, numBits.HL3) ||
+                !UpgradeBlock(ref state, current.Slice(3904, 64), sign.Slice(3904, 64), shift.LH3, numBits.LH3) ||
+                !UpgradeBlock(ref state, current.Slice(3968, 64), sign.Slice(3968, 64), shift.HH3, numBits.HH3))
+            {
+                return false;
+            }
+
+            state.NonLL = false;
+            if (!UpgradeBlock(ref state, current.Slice(4032, 64), sign.Slice(4032, 64), shift.LL3, numBits.LL3))
+                return false;
+        }
+
+        ApplyDwt2D(buffer, current, coeffDiff, extrapolate, reverse: true);
+        return true;
+    }
+
+    private static bool UpgradeBlock(
+        ref UpgradeState state,
+        Span<short> current,
+        Span<short> sign,
+        byte shift,
+        byte numBits)
+    {
+        if (numBits == 0) return true;
+        if (numBits > 15 || shift >= 16) return false;
+
+        long scale = 1L << shift;
+        if (!state.NonLL)
+        {
+            for (int i = 0; i < current.Length; i++)
+            {
+                int input = state.Raw.ReadBitsInt16(numBits);
+                long val = current[i] + input * scale;
+                if (val is > short.MaxValue or < short.MinValue)
+                    return false;
+                current[i] = (short)val;
+            }
+            return true;
+        }
+
+        for (int i = 0; i < current.Length; i++)
+        {
+            int input;
+            if (sign[i] > 0)
+            {
+                input = state.Raw.ReadBitsInt16(numBits);
+            }
+            else if (sign[i] < 0)
+            {
+                input = -state.Raw.ReadBitsInt16(numBits);
+            }
+            else
+            {
+                input = SrlRead(ref state, numBits);
+                sign[i] = (short)input;
+            }
+
+            long val = current[i] + input * scale;
+            if (val is > short.MaxValue or < short.MinValue)
+                return false;
+            current[i] = (short)val;
+        }
+
+        return true;
+    }
+
+    private static short SrlRead(ref UpgradeState state, uint numBits)
+    {
+        if (state.Nz > 0)
+        {
+            state.Nz--;
+            return 0;
+        }
+
+        uint k = state.Kp / 8u;
+        if (!state.Mode)
+        {
+            bool bit = (state.Srl.Accumulator & 0x80000000u) != 0;
+            state.Srl.Shift(1);
+
+            if (!bit)
+            {
+                state.Nz = 1 << (int)k;
+                state.Kp += 4;
+                if (state.Kp > 80)
+                    state.Kp = 80;
+                state.Nz--;
+                return 0;
+            }
+
+            state.Nz = 0;
+            state.Mode = true;
+            if (k > 0)
+            {
+                uint mask = (1u << (int)k) - 1u;
+                state.Nz = (short)((state.Srl.Accumulator >> (int)(32u - k)) & mask);
+                state.Srl.Shift(k);
+            }
+
+            if (state.Nz > 0)
+            {
+                state.Nz--;
+                return 0;
+            }
+        }
+
+        state.Mode = false;
+        bool sign = (state.Srl.Accumulator & 0x80000000u) != 0;
+        state.Srl.Shift(1);
+
+        state.Kp = state.Kp < 6 ? 0 : (state.Kp - 6);
+        if (numBits == 1)
+            return sign ? (short)-1 : (short)1;
+
+        uint mag = 1;
+        uint max = (1u << (int)numBits) - 1u;
+        while (mag < max)
+        {
+            if (state.Srl.Position >= state.Srl.Length)
+            {
+                mag = max;
+                break;
+            }
+
+            bool bit = (state.Srl.Accumulator & 0x80000000u) != 0;
+            state.Srl.Shift(1);
+            if (bit)
+                break;
+            mag++;
+        }
+
+        if (mag > (uint)short.MaxValue)
+            mag = (uint)short.MaxValue;
+        return sign ? (short)(-(int)mag) : (short)mag;
+    }
+
+    private void ApplyDwt2D(
+        Span<short> buffer,
+        Span<short> current,
+        bool coeffDiff,
+        bool extrapolate,
+        bool reverse)
+    {
+        if (reverse)
+            current.CopyTo(buffer);
+        else if (!coeffDiff)
+            buffer.CopyTo(current);
+        else
+            RfxMathPrimitives.AddInPlaceDual(buffer, current);
+
+        if (!extrapolate)
+            RfxMathPrimitives.Dwt2DDecodeStandard(buffer, _dwtTemp);
+        else
+            RfxMathPrimitives.Dwt2DDecodeExtrapolated(buffer, _dwtTemp);
+    }
+
+    private bool UpdateTiles(
+        ProgressiveSurfaceContext surface,
+        int dstLength, int dstStride, int destX, int destY, List<Blit> draws)
+    {
+        var clippingRects = new Region16();
+        for (int i = 0; i < _regionRects.Count; i++)
+        {
+            var (rx, ry, rw, rh) = _regionRects[i];
+            long cx = (long)destX + rx;
+            long cy = (long)destY + ry;
+            long cr = Math.Min(cx + rw, surface.Width);
+            long cb = Math.Min(cy + rh, surface.Height);
+
+            if (cr > cx && cb > cy)
+                clippingRects.UnionRect(new HvRdpRect((int)cx, (int)cy, (int)cr, (int)cb));
+        }
+
+        var updateRegion = new Region16();
+        foreach (ProgressiveTile tile in surface.Frame.Tiles.Values)
+        {
+            long dl = (long)destX + tile.X;
+            long dt = (long)destY + tile.Y;
+            if (dl > ushort.MaxValue - 64 || dt > ushort.MaxValue - 64)
+                return false;
+
+            var tileRect = new HvRdpRect((int)dl, (int)dt, (int)dl + 64, (int)dt + 64);
+            clippingRects.IntersectRect(tileRect, updateRegion);
+            ReadOnlySpan<HvRdpRect> rects = updateRegion.Rectangles;
+
+            for (int j = 0; j < rects.Length; j++)
+            {
+                HvRdpRect r = rects[j];
+                if (r.Left < tileRect.Left || r.Right > surface.Width || r.Bottom > surface.Height)
+                    return false;
+
+                int nXSrc = r.Left - tileRect.Left;
+                int nYSrc = r.Top - tileRect.Top;
+                int w = r.Width;
+                int h = r.Height;
+
+                if (!CheckedRect.TryComputeBufferWindow(r.Left, r.Top, w, h, dstStride, dstLength, out _, out _))
+                    return false;
+                draws.Add(new Blit(tile, r, nXSrc, nYSrc));
+            }
+        }
+
+        return true;
+    }
+}

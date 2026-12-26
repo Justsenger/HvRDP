@@ -646,7 +646,7 @@ internal sealed unsafe class FrameCompositor : IDisposable
             }
         }
 
-        // Software cursor movement or NativeCursorMode 0<->1 toggle without new guest pixels (Bug #5 fix).
+        // Software cursor movement or NativeCursorMode 0<->1 toggle without new guest pixels.
         if (targetSlot is null && !stillPending && _front is not null && _frontFrame is not null && cursorRev != _renderedCursorRevision)
         {
             if (cursor is null && _front.UnderlayWidth == 0)

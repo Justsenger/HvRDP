@@ -7,7 +7,7 @@ using HvRDP.Protocol;
 namespace HvRDP.Security;
 
 /// <summary>
-/// Pure C# Standard RDP Security layer (<c>MS-RDPBCGR §5.3</c>) for guests selecting <c>PROTOCOL_RDP</c>
+/// Standard RDP Security layer for guests selecting <c>PROTOCOL_RDP</c>
 /// on the inner X.224 hop (e.g. Linux <c>xrdp</c> over Hyper-V <c>hv_sock</c> with <c>security_layer=rdp</c>).
 /// Implements textbook unsigned little-endian RSA <c>ClientRandom</c> exchange (<c>CERT_CHAIN_VERSION_1</c> &amp; <c>2</c>),
 /// 40/56/128-bit RC4 key derivation, Salted &amp; Standard MAC signatures, and 4096-packet key rotation.
@@ -190,7 +190,7 @@ internal sealed class StandardRdpSecurity : IRdpSecurityLayer
             RandomNumberGenerator.Fill(clientRandom);
         }
 
-        // [MS-RDPBCGR §5.3.4]: Unsigned little-endian textbook RSA (y = x^e mod n) + 8-byte zero padding.
+        // Unsigned little-endian textbook RSA (y = x^e mod n) + 8-byte zero padding.
         BigInteger x = new(clientRandom, isUnsigned: true, isBigEndian: false);
         if (x >= modulus || modulus.Sign <= 0 || exponent.Sign <= 0)
         {
@@ -238,7 +238,7 @@ internal sealed class StandardRdpSecurity : IRdpSecurityLayer
         {
             case CertChainVersion1:
             {
-                // PROPRIETARYSERVERCERTIFICATE ([MS-RDPBCGR §2.2.1.4.3.1.1])
+                // PROPRIETARYSERVERCERTIFICATE
                 if (body.Length < 12)
                     return false;
 
@@ -278,7 +278,7 @@ internal sealed class StandardRdpSecurity : IRdpSecurityLayer
 
             case CertChainVersion2:
             {
-                // X509_CERTIFICATE_CHAIN ([MS-RDPELE §2.2.1.4.2])
+                // X509_CERTIFICATE_CHAIN
                 if (body.Length < 4)
                     return false;
 

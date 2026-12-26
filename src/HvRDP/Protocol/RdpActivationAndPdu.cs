@@ -112,7 +112,7 @@ internal static class RdpActivationAndPdu
     private const ushort CapTypeBitmapCodecs = 0x001D;
     private const ushort CapTypeFrameAcknowledge = 0x001E;
 
-    // Codec GUIDs (MS-RDPRFX / MS-RDPNSC)
+    // Codec GUIDs
     // CODEC_GUID_NSCODEC: CA8D1BB9-000F-154F-589F-AE2D1A87E2D6
     private static ReadOnlySpan<byte> CodecGuidNsCodec =>
         [0xB9, 0x1B, 0x8D, 0xCA, 0x0F, 0x00, 0x4F, 0x15, 0x58, 0x9F, 0xAE, 0x2D, 0x1A, 0x87, 0xE2, 0xD6];
@@ -130,7 +130,7 @@ internal static class RdpActivationAndPdu
     public const byte CodecIdImageRemoteFx = 4;
 
     /// <summary>
-    /// Builds <c>Client Info PDU</c> (<c>MS-RDPBCGR §2.2.1.11</c>) with strictly empty Domain/User/Password
+    /// Builds <c>Client Info PDU</c> with strictly empty Domain/User/Password
     /// (zero guest credential delegation).
     /// </summary>
     public static byte[] BuildClientInfoMcsPayload(HvRdpSessionOptions options, IRdpSecurityLayer? securityLayer = null)
@@ -260,7 +260,7 @@ internal static class RdpActivationAndPdu
         }
         else if (expectBasicSecurityHeader && s.Length >= 4)
         {
-            // [MS-RDPBCGR §2.2.8.1.1.2.1]: TS_SECURITY_HEADER.flagsHi (bytes 2..4) is unused and MUST be
+            // TS_SECURITY_HEADER.flagsHi (bytes 2..4) is unused and MUST be
             // ignored on receipt (e.g. Linux xrdp populates flagsHi with the licensing PDU byte length).
             ushort secFlags = BinaryPrimitives.ReadUInt16LittleEndian(s[0..2]);
             if ((secFlags & (SecLicensePkt | SecLicenseEncryptCs)) != 0 &&
@@ -293,7 +293,7 @@ internal static class RdpActivationAndPdu
         {
             ushort totalLength = BinaryPrimitives.ReadUInt16LittleEndian(s[0..2]);
 
-            // T.128 Flow Control PDU (totalLength == 0x8000, 8 bytes total) — ignore per FreeRDP rdp_read_share_control_header
+            // T.128 Flow Control PDU (totalLength == 0x8000, 8 bytes total) — ignore for Windows Server compatibility
             if (totalLength == 0x8000)
             {
                 if (s.Length < 8)
@@ -463,7 +463,7 @@ internal static class RdpActivationAndPdu
         WriteZeroBitmapCacheV2CapabilitySet(caps);
         capCount++;
 
-        // 5. Pointer Capability Set (clamped to server-advertised cache sizes per MS-RDPBCGR §2.2.7.1.5)
+        // 5. Pointer Capability Set (clamped to server-advertised cache sizes per )
         WritePointerCapabilitySet(caps, demand.ColorPointerCacheSize, demand.NewPointerCacheSize);
         capCount++;
 
@@ -805,7 +805,7 @@ internal static class RdpActivationAndPdu
     private static void WriteZeroOrdersCapabilitySet(IBufferWriter<byte> w)
     {
         // 88 bytes total: orderSupport[32] (bytes 36..68) is 100% zeros (zero GDI Drawing Orders!).
-        // MS-RDPBCGR §2.2.7.1.3 mandates NEGOTIATEORDERSUPPORT (0x0002) | ZEROBOUNDSDELTASSUPPORT (0x0008) in orderFlags (bytes 34..36).
+        // mandates NEGOTIATEORDERSUPPORT (0x0002) | ZEROBOUNDSDELTASSUPPORT (0x0008) in orderFlags (bytes 34..36).
         Span<byte> s = w.GetSpan(88);
         s[..88].Clear();
         BinaryPrimitives.WriteUInt16LittleEndian(s[0..2], CapTypeOrder);

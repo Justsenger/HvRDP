@@ -3,7 +3,7 @@ using System.Buffers;
 namespace HvRDP.Security;
 
 /// <summary>
-/// Minimal zero-reflection, bounds-checked ASN.1 DER/BER reader and writer for CredSSP (<c>MS-CSSP</c>)
+/// Minimal zero-reflection, bounds-checked ASN.1 DER/BER reader and writer for CredSSP 
 /// and X.509 / MCS protocol structures. Never throws index exceptions on malformed inputs.
 /// </summary>
 internal ref struct Asn1DerReader

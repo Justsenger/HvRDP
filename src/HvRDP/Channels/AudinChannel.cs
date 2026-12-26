@@ -3,7 +3,7 @@ using System.Buffers.Binary;
 namespace HvRDP.Channels;
 
 /// <summary>
-/// Audio Input Dynamic Virtual Channel (<c>MS-RDPEAI</c>, <c>AUDIO_INPUT</c>) implementing <see cref="IHvRdpAudioInputEndpoint"/>.
+/// Audio Input Dynamic Virtual Channel (<c>AUDIO_INPUT</c>) implementing <see cref="IHvRdpAudioInputEndpoint"/>.
 /// Negotiates <c>S16LE</c> / <c>F32LE</c> formats (<c>[8000..96000]</c> Hz, <c>1..2</c> ch), enforces a bounded
 /// <c>64</c>-packet / <c>1 MiB</c> outbound capture queue, and maintains a generation + in-flight drain barrier on close
 /// that prevents use-after-close races across threads while avoiding self-deadlock on re-entrant close.

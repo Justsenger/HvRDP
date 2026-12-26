@@ -48,7 +48,7 @@ internal struct OutboundCommand
 
 /// <summary>
 /// Bounded 256-slot outbound input &amp; control queue with pure mouse-move coalescing,
-/// engine-level scan-code normalization (Bug #3), and shrink-resize button-UP protection (Bug #9).
+/// engine-level scan-code normalization, and shrink-resize button-UP protection.
 /// Key press/release and mouse button clicks are never dropped or overwritten by mouse moves.
 /// </summary>
 internal sealed class BoundedInputQueue : IDisposable
@@ -68,7 +68,7 @@ internal sealed class BoundedInputQueue : IDisposable
     }
 
     /// <summary>
-    /// Normalizes PC AT scan codes before transmission (Bug #3 fix):
+    /// Normalizes PC AT scan codes before transmission:
     /// Right Shift (<c>0x36</c>) and NumLock (<c>0x45</c>) MUST NOT set <c>KBDFLAGS_EXTENDED</c>,
     /// because Windows guests ignore <c>0xE036</c> and <c>0xE045</c>.
     /// </summary>
@@ -95,7 +95,7 @@ internal sealed class BoundedInputQueue : IDisposable
         if (!isButtonRelease && (x >= desktopWidth || y >= desktopHeight))
             return false;
 
-        // Bug #9 fix: button-UP releases outside current dimensions after a window shrink are allowed and clamped.
+        // button-UP releases outside current dimensions after a window shrink are allowed and clamped.
         if (x >= desktopWidth)
             x = (ushort)(desktopWidth - 1);
         if (y >= desktopHeight)

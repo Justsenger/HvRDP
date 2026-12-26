@@ -1,10 +1,10 @@
 using System.Buffers.Binary;
-using HvRDP.Graphics.D3D11;
+using HvRDP.Graphics;
 
 namespace HvRDP.Channels;
 
 /// <summary>
-/// Remote Desktop Protocol: Graphics Pipeline Extension (<c>MS-RDPEGFX</c>) client channel over DVC
+/// Remote Desktop Protocol: Graphics Pipeline Extension client channel over DVC
 /// <c>"Microsoft::Windows::RDS::Graphics"</c>, supporting versions <c>8.0</c> through <c>11.5</c>,
 /// per-message ZGFX decompression, multi-PDU batching, capability negotiation across <see cref="HvRdpQualityMode"/>,
 /// <c>AVC420</c>/<c>AVC444</c>/<c>AVC444v2</c>/<c>HEVC420</c> metablock parsing, and frame acknowledgments.

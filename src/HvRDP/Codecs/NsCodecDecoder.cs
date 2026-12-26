@@ -5,8 +5,7 @@ using System.Runtime.Intrinsics;
 namespace HvRDP.Codecs;
 
 /// <summary>
-/// Pure C# SIMD NSCodec decoder (<c>MS-RDPNSC</c>) with 4-plane RLE and <see cref="Vector128{T}"/>
-/// CoCg-R → BGRA32 color conversion matching FreeRDP <c>nsc.c</c> and <c>nsc_sse2.c</c> byte-for-byte.
+/// NSCodec 4-plane RLE and CoCg-R to BGRA32 decoder.
 /// </summary>
 internal sealed class NsCodecDecoder
 {
@@ -25,7 +24,7 @@ internal sealed class NsCodecDecoder
         bool dstHasAlpha,
         bool flipVertical)
     {
-        // MS-RDPNSC header: PlaneByteCount[4] (16) + ColorLossLevel (1) + ChromaSubsamplingLevel (1) + Reserved (2) = 20 bytes
+        // header: PlaneByteCount[4] (16) + ColorLossLevel (1) + ChromaSubsamplingLevel (1) + Reserved (2) = 20 bytes
         if (src.Length < 20 || dst.IsEmpty)
             return false;
         if (width <= 0 || height <= 0 || width > HvRdpLimits.MaxSurfaceDimension || height > HvRdpLimits.MaxSurfaceDimension)

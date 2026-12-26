@@ -2,8 +2,8 @@
   <PropertyGroup>
     <PackageId>HvRDP</PackageId>
     <Version>0.1.0</Version>
-    <Authors>HvRDP Contributors</Authors>
-    <Description>Zero-dependency pure C# NativeAOT Hyper-V local VMMS RDP &amp; D3D11 hardware graphics engine.</Description>
+    <Authors>Justsenger</Authors>
+    <Description>Managed RDP client and Direct3D 11 graphics pipeline for local Windows Hyper-V VMMS console connections.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RootNamespace>HvRDP</RootNamespace>
@@ -21,11 +21,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="HvRDP.Tests" />
     <InternalsVisibleTo Include="ExHyperV.Core.Tests" />
-    <InternalsVisibleTo Include="HvRDP.UnitTests" />
-    <InternalsVisibleTo Include="HvRDP.GoldenTests" />
-    <InternalsVisibleTo Include="HvRDP.FuzzTests" />
-    <InternalsVisibleTo Include="HvRDP.LiveHlkTests" />
-    <InternalsVisibleTo Include="HvRDP.CaptureTool" />
+    <InternalsVisibleTo Include="SurfaceReplay" />
   </ItemGroup>
 </Project>

@@ -22,7 +22,7 @@ internal readonly record struct McsSendDataIndication(
 
 /// <summary>
 /// Sans-I/O T.125 MCS Connect-Initial / Connect-Response, ErectDomain, AttachUser, ChannelJoin,
-/// SendDataRequest, SendDataIndication, and DisconnectProviderUltimatum codec (<c>MS-RDPBCGR §2.2.1.3–§2.2.1.8</c>).
+/// SendDataRequest, SendDataIndication, and DisconnectProviderUltimatum codec .
 /// </summary>
 internal static class McsSession
 {

@@ -4,8 +4,7 @@ using System.Runtime.Intrinsics;
 namespace HvRDP.Codecs;
 
 /// <summary>
-/// Pure C# SIMD RDP 6.0 Planar Bitmap decoder (<c>MS-RDPEGDI §2.2.2.5.1</c>) with 100% SHA-256
-/// zero-byte-error parity against FreeRDP <c>planar.c</c> and <c>prim_YCoCg.c</c>.
+/// RDP 6.0 Planar bitmap decoder.
 /// </summary>
 internal sealed class PlanarDecoder
 {

@@ -13,7 +13,7 @@ internal interface IStaticChannelHandler
 }
 
 /// <summary>
-/// Multiplexes and defragments MCS static virtual channels (<c>MS-RDPBCGR §2.2.6.1</c>)
+/// Multiplexes and defragments MCS static virtual channels 
 /// with strict <c>64 MiB</c> per-channel defragmentation quotas and <c>1600</c>-byte chunked outbound framing.
 /// </summary>
 internal sealed class StaticChannelMux

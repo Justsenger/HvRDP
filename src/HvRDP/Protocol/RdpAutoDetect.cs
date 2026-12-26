@@ -3,7 +3,7 @@ using System.Buffers.Binary;
 namespace HvRDP.Protocol;
 
 /// <summary>
-/// Sans-I/O RDP8 Network Characteristics Auto-Detection state machine (<c>MS-RDPBCGR §2.2.14</c>).
+/// Sans-I/O RDP8 Network Characteristics Auto-Detection state machine .
 /// Handles Connect-Time and Continuous RTT &amp; Bandwidth probes over both <c>SC_MCS_MSGCHANNEL</c>
 /// (<c>SEC_AUTODETECT_REQ</c> / <c>SEC_AUTODETECT_RSP</c> / <c>SEC_HEARTBEAT</c>) and Slow-Path Share Data
 /// (<c>PDUTYPE2_AUTODETECT_REQUEST</c> / <c>PDUTYPE2_AUTODETECT_RESPONSE</c>).
@@ -159,7 +159,7 @@ internal sealed class RdpAutoDetect
                 if (pdu.Length < 8 + payloadLength)
                     return false;
 
-                // mstsc & FreeRDP 3.34.2 rule: include the 8-byte headerLength in byteCount so Windows
+                // Windows server compatibility: include the 8-byte headerLength in byteCount so Windows
                 // Connect-Time auto-detection completes immediately without a 5-second fallback stall.
                 AddMeasuredBytes((uint)headerLength + payloadLength);
                 return true;

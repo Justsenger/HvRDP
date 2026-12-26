@@ -20,7 +20,7 @@ internal interface IDynamicChannelInstance
 }
 
 /// <summary>
-/// Dynamic Virtual Channel multiplexer (<c>MS-RDPEDYC</c> v1–v3) over static channel <c>drdynvc</c>.
+/// Dynamic Virtual Channel multiplexer (v1–v3) over static channel <c>drdynvc</c>.
 /// Supports <c>CAPS_PDU</c>, <c>CREATE_REQUEST_PDU</c>, <c>DATA_FIRST_PDU</c>, <c>DATA_PDU</c>,
 /// <c>COMPRESSED_DATA_FIRST</c>, <c>COMPRESSED_DATA</c>, <c>CLOSE_PDU</c>, and <c>SOFT_SYNC_REQUEST_PDU</c>,
 /// enforcing <see cref="HvRdpLimits.MaxConcurrentDvcReassemblies"/> (<c>16</c>) and <see cref="HvRdpLimits.MaxDvcReassemblyBytes"/> (<c>64 MiB</c>).
@@ -274,7 +274,7 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
         }
         else
         {
-            creationStatus = unchecked((int)0xC0000225); // STATUS_NOT_FOUND (same as mstsc / FreeRDP)
+            creationStatus = unchecked((int)0xC0000225); // STATUS_NOT_FOUND (same as mstsc)
         }
 
         Span<byte> idBuf = stackalloc byte[4];
@@ -297,7 +297,7 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
         }
 
         if (!_channels.TryGetValue(channelId, out ActiveDvc? dvc))
-            return; // Ignore unregistered/closed DVC per FreeRDP Windows Server compatibility
+            return; // Ignore unregistered/closed DVC for Windows Server compatibility
 
         if (totalLength > HvRdpLimits.MaxDvcReassemblyBytes)
             throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, $"DVC '{dvc.Name}' DATA_FIRST length {totalLength} exceeds {HvRdpLimits.MaxDvcReassemblyBytes}.");

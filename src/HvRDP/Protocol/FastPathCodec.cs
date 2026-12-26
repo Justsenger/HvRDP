@@ -42,8 +42,8 @@ internal interface IFastPathUpdateSink
 }
 
 /// <summary>
-/// Sans-I/O FastPath Input encoder (<c>MS-RDPBCGR §2.2.8.1.2</c>) and FastPath Output / Pointer Cache
-/// decoder (<c>MS-RDPBCGR §2.2.9.1.2</c>), including multi-fragment reassembly up to <c>16 MiB</c>
+/// Sans-I/O FastPath Input encoder and FastPath Output / Pointer Cache
+/// decoder , including multi-fragment reassembly up to <c>16 MiB</c>
 /// and 1/15/16/24/32-bpp XOR+AND mask conversion to BGRA32.
 /// </summary>
 internal sealed class FastPathCodec
@@ -738,7 +738,7 @@ internal sealed class FastPathCodec
                         b = g = r = a = 0;
                     }
                 }
-                else // 15 / 16 bpp (RGB555 per FreeRDP pointer conversion)
+                else // 15 / 16 bpp (RGB555 for Windows Server compatibility)
                 {
                     ushort px = BinaryPrimitives.ReadUInt16LittleEndian(xorRow.Slice(x * 2, 2));
                     uint r5 = (uint)((px >> 10) & 0x1F);

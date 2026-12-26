@@ -5,7 +5,7 @@ using HvRDP.Transport;
 namespace HvRDP.Security;
 
 /// <summary>
-/// Pure C# CredSSP v2–v6 (<c>MS-CSSP</c>) client over Windows <c>secur32.dll</c> SSPI (<c>Negotiate</c>)
+/// CredSSP v2–v6 client over Windows <c>secur32.dll</c> SSPI (<c>Negotiate</c>)
 /// authenticating exclusively to local Hyper-V VMMS (<c>Microsoft Virtual Console Service/127.0.0.1</c>)
 /// with current user outbound handle and strictly empty <c>TSPasswordCreds</c> (zero guest credential delegation).
 /// </summary>
@@ -228,7 +228,7 @@ internal sealed unsafe partial class CredSspClient : IDisposable
             QuerySizes();
 
             // If we never received a server TSRequest yet (e.g. 1-leg Kerberos), send token first or attach pubKeyAuth:
-            // [MS-CSSP] §3.1.5: if server hasn't spoken yet, peerVersion is not yet known until server responds unless 1-leg;
+            // §3.1.5: if server hasn't spoken yet, peerVersion is not yet known until server responds unless 1-leg;
             // in Negotiate over VMMS loopback (NTLM or Kerberos mutual auth), ISC_REQ_MUTUAL_AUTH guarantees >= 1 server reply.
             byte[] pubKeyPlain = BuildClientPubKeyBindingPlaintext(peerVersion, clientNonce, transport.ServerPublicKey);
             byte[] encryptedPubKeyAuth = EncryptBlob(pubKeyPlain);
@@ -340,8 +340,8 @@ internal sealed unsafe partial class CredSspClient : IDisposable
         byte[] emptyOctets = Asn1DerWriter.EncodeOctetString([]);
         byte[] passwordCreds = Asn1DerWriter.EncodeSequence(
             Asn1DerWriter.EncodeContextExplicit(0, emptyOctets), // domainName [0] OCTET STRING
-            Asn1DerWriter.EncodeContextExplicit(1, emptyOctets), // userName   [1] OCTET STRING
-            Asn1DerWriter.EncodeContextExplicit(2, emptyOctets)); // password   [2] OCTET STRING
+            Asn1DerWriter.EncodeContextExplicit(1, emptyOctets), // userName [1] OCTET STRING
+            Asn1DerWriter.EncodeContextExplicit(2, emptyOctets)); // password [2] OCTET STRING
 
         return Asn1DerWriter.EncodeSequence(
             Asn1DerWriter.EncodeContextExplicit(0, Asn1DerWriter.EncodeInteger(1)), // credType [0] INTEGER (1 = TSPasswordCreds)

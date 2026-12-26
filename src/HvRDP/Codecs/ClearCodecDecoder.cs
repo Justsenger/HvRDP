@@ -5,9 +5,8 @@ using System.Runtime.CompilerServices;
 namespace HvRDP.Codecs;
 
 /// <summary>
-/// Pure C# ClearCodec 3-layer stateful decoder (<c>MS-RDPEGFX §2.2.4.1</c>) with 32,768-slot V-Bar cache,
-/// 16,384-slot Short V-Bar cache, 4,000-slot Glyph cache (with upstream PR #14737 destination-bounds clamping),
-/// and <c>Raw</c> / <c>NSCodec</c> / <c>RLEX</c> subcodecs matching FreeRDP <c>clear.c</c> byte-for-byte.
+/// ClearCodec 3-layer stateful decoder with 32,768-slot V-Bar cache,
+/// 16,384-slot Short V-Bar cache, 4,000-slot Glyph cache, and Raw / NSCodec / RLEX residual subcodecs.
 /// </summary>
 internal sealed class ClearCodecDecoder
 {
@@ -622,7 +621,7 @@ internal sealed class ClearCodecDecoder
                     break;
                 }
 
-                case 1: // NSCodec (FREERDP_FLIP_NONE = top-down)
+                case 1: // NSCodec (top-down)
                 {
                     if (!_nsc.TryDecompress(
                         payload,

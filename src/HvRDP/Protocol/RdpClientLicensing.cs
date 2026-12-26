@@ -7,7 +7,7 @@ using HvRDP.Security;
 namespace HvRDP.Protocol;
 
 /// <summary>
-/// Sans-I/O Remote Desktop Protocol: Licensing Extension (<c>MS-RDPELE</c>) client state machine.
+/// Sans-I/O Remote Desktop Protocol: Licensing Extension client state machine.
 /// Supports desktop Windows <c>ERROR_ALERT (STATUS_VALID_CLIENT)</c> fast-path as well as full 4-way
 /// RSA/RC4/Salted-MAC licensing handshakes (<c>LICENSE_REQUEST 0x01</c> → <c>CLIENT_NEW_LICENSE_REQUEST 0x13</c> →
 /// <c>PLATFORM_CHALLENGE 0x02</c> → <c>CLIENT_PLATFORM_CHALLENGE_RESPONSE 0x15</c> →
@@ -119,7 +119,7 @@ internal sealed class RdpClientLicensing
 
     /// <summary>
     /// Validates whether an unwrapped payload begins with a structurally valid Server-to-Client
-    /// <c>LICENSE_PREAMBLE</c> (<c>MS-RDPELE §2.2.1.1</c>).
+    /// <c>LICENSE_PREAMBLE</c> .
     /// </summary>
     public static bool IsValidServerLicensingPreamble(ReadOnlySpan<byte> body)
     {
@@ -248,7 +248,7 @@ internal sealed class RdpClientLicensing
                 return false;
         }
 
-        // 6. Generate randoms, derive [MS-RDPELE] keys + HWID, and RSA-encrypt 48-byte PreMasterSecret
+        // 6. Generate randoms, derive keys + HWID, and RSA-encrypt 48-byte PreMasterSecret
         if (_clientRandomOverride is not null)
             _clientRandomOverride.CopyTo(_clientRandom, 0);
         else
@@ -449,7 +449,7 @@ internal sealed class RdpClientLicensing
         Span<byte> outLicensingEncKey16,
         Span<byte> outHwid20)
     {
-        // [MS-RDPELE §5.1.1]:
+        // 
         // MasterSecret = SaltedHash(PreMasterSecret, "A"|"BB"|"CCC", ClientRandom, ServerRandom)
         Span<byte> masterSecret = stackalloc byte[48];
         SaltedHash(preMaster48, "A"u8, clientRandom32, serverRandom32, masterSecret[0..16]);

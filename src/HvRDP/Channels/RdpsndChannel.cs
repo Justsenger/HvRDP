@@ -5,7 +5,7 @@ using HvRDP.Protocol;
 namespace HvRDP.Channels;
 
 /// <summary>
-/// Audio Output Virtual Channel (<c>MS-RDPEA</c>) supporting both static <c>rdpsnd</c> and dynamic <c>AUDIO_PLAYBACK_DVC</c>.
+/// Audio Output Virtual Channel supporting both static <c>rdpsnd</c> and dynamic <c>AUDIO_PLAYBACK_DVC</c>.
 /// Accepts <c>WAVE_FORMAT_PCM</c> (16-bit <c>S16LE</c> plus 8-bit→16-bit PCM expansion) and <c>WAVE_FORMAT_IEEE_FLOAT</c>
 /// (32-bit <c>F32LE</c>) within <c>[8000..96000]</c> Hz, <c>1..2</c> channels, with accurate <c>SNDC_WAVECONFIRM</c> pacing
 /// and a bounded <c>256</c>-packet / <c>4 MiB</c> drop-oldest delivery queue.

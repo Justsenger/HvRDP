@@ -22,7 +22,7 @@ internal readonly record struct ServerGccConferenceInfo(
 }
 
 /// <summary>
-/// Sans-I/O T.124 GCC Conference Create Request &amp; Response encoder/decoder (<c>MS-RDPBCGR §2.2.1.3 / §2.2.1.4</c>).
+/// Sans-I/O T.124 GCC Conference Create Request &amp; Response encoder/decoder .
 /// Populates <c>TS_UD_CS_CORE.clientDigProductId</c> from host <c>Terminal Server\InstanceID</c> so Hyper-V VMMS
 /// offers Basic Session shared-memory FBR (<c>Microsoft::Windows::RDS::Frame_Buffer::Control::v08.01</c>).
 /// </summary>
@@ -71,7 +71,7 @@ internal static class GccConference
 
     public static (uint PhysicalWidthMm, uint PhysicalHeightMm) EstimatePhysicalDimensionsMm(int widthPx, int heightPx, uint desktopScale)
     {
-        // Standard 96 DPI @ 100% scale (~25.4 mm per 96 * scale/100 px), clamped to [10..10000] mm per MS-RDPEDISP.
+        // Standard 96 DPI @ 100% scale (~25.4 mm per 96 * scale/100 px), clamped to [10..10000] mm per .
         double dpi = 96.0 * (Math.Clamp(desktopScale, 100u, 500u) / 100.0);
         uint physW = (uint)Math.Clamp((int)Math.Round(widthPx * 25.4 / dpi), 10, 10000);
         uint physH = (uint)Math.Clamp((int)Math.Round(heightPx * 25.4 / dpi), 10, 10000);
@@ -106,11 +106,11 @@ internal static class GccConference
         WriteBytes(gcc, T124OidPer);
 
         // ConnectData::connectPDU length = 14 + PER length size of userData + userData.Length?
-        // Wait: in FreeRDP gcc_write_conference_create_request:
+        // GCC Conference Create Request layout:
         // connectPDU contains:
-        //   choice(0x00) [1] + selection(0x08) [1] + numeric_string("1" => 0x00, 0x10) [2] + padding(0x00) [1]
-        //   + num_sets(0x01) [1] + choice(0xC0) [1] + h221("Duca" => 0x00, 'D','u','c','a') [5]
-        //   + per_length(userData.Length) [1 or 2] + userData [N].
+        // choice(0x00) [1] + selection(0x08) [1] + numeric_string("1" => 0x00, 0x10) [2] + padding(0x00) [1]
+        // + num_sets(0x01) [1] + choice(0xC0) [1] + h221("Duca" => 0x00, 'D','u','c','a') [5]
+        // + per_length(userData.Length) [1 or 2] + userData [N].
         // Notice 1+1+2+1+1+1+5 = 12 bytes + (2 bytes when userData.Length > 127, which CS_CORE=234 always is -> 14 bytes)!
         int userDataPerLenBytes = userData.Length > 0x7F ? 2 : 1;
         int connectPduLen = 12 + userDataPerLenBytes + userData.Length;
@@ -145,7 +145,7 @@ internal static class GccConference
             return false;
         s = s[T124OidPer.Length..];
 
-        // ConnectData::connectPDU length (ignored by client per MS-RDPBCGR, we parse inner fields)
+        // ConnectData::connectPDU length (ignored by client per , we parse inner fields)
         if (!BerPerCodec.TryReadPerLength(ref s, out _))
             return false;
 
@@ -313,9 +313,9 @@ internal static class GccConference
         // RNS_UD_CS_VALID_CONNECTION_TYPE (0x0020) |
         // RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL (0x0100) |
         // (Enhanced only: RNS_UD_CS_RELATIVE_MOUSE_INPUT (0x0010) |
-        //                 RNS_UD_CS_SUPPORT_MONITOR_LAYOUT_PDU (0x0040) |
-        //                 RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT (0x0080) |
-        //                 RNS_UD_CS_SUPPORT_HEARTBEAT_PDU (0x0400))
+        // RNS_UD_CS_SUPPORT_MONITOR_LAYOUT_PDU (0x0040) |
+        // RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT (0x0080) |
+        // RNS_UD_CS_SUPPORT_HEARTBEAT_PDU (0x0400))
         ushort earlyFlags = 0x0001 | 0x0002 | 0x0020 | 0x0100;
         if (enhancedMode)
             earlyFlags |= 0x0010 | 0x0040 | 0x0080 | 0x0400;

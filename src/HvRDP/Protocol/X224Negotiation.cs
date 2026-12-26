@@ -18,7 +18,7 @@ internal readonly record struct X224ConnectionConfirmResult(
     uint FailureCode);
 
 /// <summary>
-/// Sans-I/O inner X.224 Connection Request / Connection Confirm negotiation (<c>MS-RDPBCGR §2.2.1.1 / §2.2.1.2</c>).
+/// Sans-I/O inner X.224 Connection Request / Connection Confirm negotiation .
 /// Intentionally omits <c>PROTOCOL_HYBRID_EX</c> on VMMS connections and accepts <c>HYBRID</c>, <c>SSL</c>,
 /// and standard <c>PROTOCOL_RDP</c> (including <c>li == 6</c> without <c>RDP_NEG_RSP</c> for Linux <c>xrdp</c> guests).
 /// </summary>

@@ -3,7 +3,7 @@ using System.Buffers.Binary;
 namespace HvRDP.Channels;
 
 /// <summary>
-/// Pure C# RDP8 ZGFX (<c>MS-RDPEGFX §3.1.8.1</c>) LZ77 + Huffman bitstream decompressor
+/// RDP8 ZGFX LZ77 + Huffman bitstream decompressor
 /// with a persistent <c>2,500,000</c>-byte history ring buffer, reusable output slab (zero LOH GC pressure),
 /// and strict <see cref="HvRdpLimits.MaxZgfxOutputBytes"/> (<c>64 MiB</c>) decompression bomb protection.
 /// </summary>

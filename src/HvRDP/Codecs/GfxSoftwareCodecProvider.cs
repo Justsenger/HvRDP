@@ -1,9 +1,9 @@
-using HvRDP.Graphics.D3D11;
+using HvRDP.Graphics;
 
 namespace HvRDP.Codecs;
 
 /// <summary>
-/// Combines pure C# SIMD <see cref="ClearCodecDecoder"/>, <see cref="PlanarDecoder"/>,
+/// Combines <see cref="ClearCodecDecoder"/>, <see cref="PlanarDecoder"/>,
 /// <see cref="ProgressiveDecoder"/>, and <see cref="RemoteFxDecoder"/> behind <see cref="IGfxSoftwareCodecProvider"/>
 /// for <c>rdpgfx</c> hybrid D3D11 + CPU-mirror composition.
 /// </summary>

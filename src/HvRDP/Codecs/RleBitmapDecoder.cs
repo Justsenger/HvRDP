@@ -4,8 +4,7 @@ using System.Runtime.CompilerServices;
 namespace HvRDP.Codecs;
 
 /// <summary>
-/// Pure C# Interleaved RLE Bitmap decoder (<c>MS-RDPBCGR §2.2.9.1.1.3.1.2.4</c>) and
-/// 8/15/16/24/32-bpp bottom-up/top-down BGRA32 converter with zero-byte-error parity against FreeRDP <c>interleaved.c</c>.
+/// Interleaved RLE bitmap decoder and 8/15/16/24/32-bpp BGRA32 pixel converter.
 /// </summary>
 internal sealed class RleBitmapDecoder
 {

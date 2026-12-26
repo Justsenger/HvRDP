@@ -1,11 +1,11 @@
 using System.Buffers.Binary;
 using HvRDP.Protocol;
-using HvRDP.Graphics.D3D11;
+using HvRDP.Graphics;
 
 namespace HvRDP.Channels;
 
 /// <summary>
-/// Dynamic Display Control channel (<c>MS-RDPEDISP</c>, <c>Microsoft::Windows::RDS::DisplayControl</c>).
+/// Dynamic Display Control channel (<c>Microsoft::Windows::RDS::DisplayControl</c>).
 /// Enforces even-aligned widths (<c>width &amp; ~1</c> for H.264/HEVC 4:2:0 compatibility),
 /// physical mm estimation from DPI (<c>[10..10000]</c> mm), <c>DesktopScaleFactor</c> (<c>[100..500]</c>),
 /// <c>DeviceScaleFactor</c> (<c>100/140/180</c>), and <c>200 ms</c> coalescing debounce so rapid drag-resizes
@@ -341,7 +341,7 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         int evenWidth = Math.Clamp(width & ~1, HvRdpLimits.MinDesktopDimension, HvRdpLimits.MaxSurfaceDimension);
         int clampedHeight = Math.Clamp(height, HvRdpLimits.MinDesktopDimension, HvRdpLimits.MaxSurfaceDimension);
         uint clampedScale = Math.Clamp(desktopScale, HvRdpLimits.MinDesktopScale, HvRdpLimits.MaxDesktopScale);
-        const uint deviceScale = 100u; // Per console.c & Windows 10/11 MS-RDPEDISP desktop DPI scaling rules
+        const uint deviceScale = 100u; // Windows 10/11 desktop DPI scaling rules
 
         uint physWidthMm = (uint)Math.Clamp((long)((ulong)evenWidth * 2540UL / (96UL * clampedScale)), 10L, 10000L);
         uint physHeightMm = (uint)Math.Clamp((long)((ulong)clampedHeight * 2540UL / (96UL * clampedScale)), 10L, 10000L);
