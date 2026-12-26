@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Runtime.CompilerServices;
 
 namespace HvRDP.Codecs;
 
@@ -395,32 +394,10 @@ internal sealed partial class ClearCodecDecoder
         if (!CheckedRect.TryComputeBufferWindow(dstX, dstY, copyW, copyH, dstStride, dst.Length, out _, out _))
             return;
 
-        if (!dstHasAlpha)
-        {
-            int rowBytes = copyW * 4;
-            for (int y = 0; y < copyH; y++)
-            {
-                ReadOnlySpan<byte> sRow = src.Slice(y * srcStep, rowBytes);
-                Span<byte> dRow = dst.Slice((dstY + y) * dstStride + dstX * 4, rowBytes);
-                sRow.CopyTo(dRow);
-                for (int x = 0; x < copyW; x++)
-                    dRow[x * 4 + 3] = 0xFF;
-            }
-        }
-        else
-        {
-            for (int y = 0; y < copyH; y++)
-            {
-                ReadOnlySpan<byte> sRow = src.Slice(y * srcStep, copyW * 4);
-                Span<byte> dRow = dst.Slice((dstY + y) * dstStride + dstX * 4, copyW * 4);
-                for (int x = 0; x < copyW; x++)
-                {
-                    dRow[x * 4 + 0] = sRow[x * 4 + 0];
-                    dRow[x * 4 + 1] = sRow[x * 4 + 1];
-                    dRow[x * 4 + 2] = sRow[x * 4 + 2];
-                }
-            }
-        }
+        int rowBytes = copyW * 4;
+        for (int y = 0; y < copyH; y++)
+            BgraRows.Copy(src.Slice(y * srcStep, rowBytes),
+                dst.Slice((dstY + y) * dstStride + dstX * 4, rowBytes), dstHasAlpha);
     }
 
     private static void EnsureVBarCapacity(ref VBarEntry entry, int pixelCount)
@@ -436,14 +413,5 @@ internal sealed partial class ClearCodecDecoder
             Array.Resize(ref entry.Pixels, needed);
             entry.Pixels.AsSpan(oldLen).Clear();
         }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void WriteBgra(Span<byte> dst, int offset, byte b, byte g, byte r)
-    {
-        dst[offset + 0] = b;
-        dst[offset + 1] = g;
-        dst[offset + 2] = r;
-        dst[offset + 3] = 0xFF;
     }
 }

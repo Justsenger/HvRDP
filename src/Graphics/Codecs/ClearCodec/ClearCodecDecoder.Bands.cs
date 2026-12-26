@@ -81,14 +81,8 @@ internal sealed partial class ClearCodecDecoder
                     shortEntry.Count = vBarShortPixelCount;
 
                     Span<byte> sp = shortEntry.Pixels!;
-                    for (int y = 0; y < vBarShortPixelCount; y++)
-                    {
-                        sp[y * 4 + 0] = bands[pos];
-                        sp[y * 4 + 1] = bands[pos + 1];
-                        sp[y * 4 + 2] = bands[pos + 2];
-                        sp[y * 4 + 3] = 0xFF;
-                        pos += 3;
-                    }
+                    BgraRows.ExpandBgr24(bands.Slice(pos, vBarShortPixelCount * 3), sp[..(vBarShortPixelCount * 4)], false);
+                    pos += vBarShortPixelCount * 3;
 
                     _shortVBarCursor = (_shortVBarCursor + 1) % ShortVBarCacheSize;
                     vBarUpdate = true;
@@ -118,14 +112,9 @@ internal sealed partial class ClearCodecDecoder
                     entry.Count = vBarHeight;
 
                     Span<byte> ep = entry.Pixels!;
-                    int writeRow = 0;
-
-                    int topBkg = Math.Min(vBarYOn, vBarHeight);
-                    for (int k = 0; k < topBkg; k++)
-                    {
-                        WriteBgra(ep, writeRow * 4, cb, cg, cr);
-                        writeRow++;
-                    }
+                    uint background = (uint)(cb | cg << 8 | cr << 16);
+                    int writeRow = Math.Min(vBarYOn, vBarHeight);
+                    BgraRows.Fill(ep[..(writeRow * 4)], background, false);
 
                     int midCount = vBarShortPixelCount;
                     if (vBarYOn + midCount > vBarHeight)
@@ -143,11 +132,7 @@ internal sealed partial class ClearCodecDecoder
 
                     int remStart = vBarYOn + vBarShortPixelCount;
                     int botCount = vBarHeight > remStart ? (vBarHeight - remStart) : 0;
-                    for (int k = 0; k < botCount; k++)
-                    {
-                        WriteBgra(ep, writeRow * 4, cb, cg, cr);
-                        writeRow++;
-                    }
+                    BgraRows.Fill(ep.Slice(writeRow * 4, botCount * 4), background, false);
 
                     _vBarCursor = (_vBarCursor + 1) % VBarCacheSize;
                 }

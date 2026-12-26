@@ -44,6 +44,9 @@ internal sealed partial class ProgressiveDecoder
     private readonly ComponentQuant[] _regionQuants = new ComponentQuant[8];
     private readonly ProgressiveCodecQuant[] _regionProgQuants = new ProgressiveCodecQuant[256];
     private readonly List<ProgressiveTile> _regionTiles = [];
+    private readonly List<Blit> _draws = [];
+    private readonly Region16 _clip = new();
+    private readonly Region16 _update = new();
 
     private ProgressiveCodecQuant _quantProgValFull = new() { Quality = 100 };
     private byte _contextFlags;
@@ -81,7 +84,13 @@ internal sealed partial class ProgressiveDecoder
         _surfaces.Remove((surfaceId, contextId));
     }
 
-    public bool TryDecompress(
+    // SurfaceReplay binds the sole public instance method to an eleven-parameter delegate.
+    public bool TryDecompress(ushort surfaceId, uint frameId, ReadOnlySpan<byte> src, Span<byte> dst,
+        int dstStride, bool dstHasAlpha, int surfaceWidth, int surfaceHeight, int destX, int destY, Region16 invalidRegion)
+        => TryDecompress(surfaceId, frameId, src, dst, dstStride, dstHasAlpha,
+            surfaceWidth, surfaceHeight, destX, destY, invalidRegion, 0);
+
+    internal bool TryDecompress(
         ushort surfaceId,
         uint frameId,
         ReadOnlySpan<byte> src,
@@ -92,7 +101,7 @@ internal sealed partial class ProgressiveDecoder
         int surfaceHeight,
         int destX,
         int destY,
-        Region16 invalidRegion, uint contextId = 0)
+        Region16 invalidRegion, uint contextId)
     {
         invalidRegion.Clear();
         if (src.IsEmpty || dst.IsEmpty)
@@ -119,7 +128,7 @@ internal sealed partial class ProgressiveDecoder
         if (surface.Frame.Id != frameId) surface.Frame.Tiles.Clear();
         surface.Frame.Id = null;
         _contextFlags = surface.ContextFlags;
-        var draws = new List<Blit>();
+        var draws = _draws;
         try
         {
             if (!ParseFrame(src, surface, dst.Length, dstStride, destX, destY, draws)) return false;
@@ -131,7 +140,7 @@ internal sealed partial class ProgressiveDecoder
                     var input = draw.Tile.Bgra.AsSpan((draw.SourceY + y) * 256 + draw.SourceX * 4, r.Width * 4);
                     var output = dst.Slice((r.Top + y) * dstStride + r.Left * 4, r.Width * 4);
                     if (!dstHasAlpha) input.CopyTo(output);
-                    else for (int x = 0; x < output.Length; x += 4) input.Slice(x, 3).CopyTo(output[x..]);
+                    else BgraRows.Copy(input, output, keepAlpha: true);
                 }
                 invalidRegion.UnionRect(r);
             }
@@ -149,6 +158,7 @@ internal sealed partial class ProgressiveDecoder
         {
             if (surface.Frame.Id is null) surface.Frame.Tiles.Clear();
             surface.Pending.Clear();
+            draws.Clear();
             _regionTiles.Clear();
         }
     }

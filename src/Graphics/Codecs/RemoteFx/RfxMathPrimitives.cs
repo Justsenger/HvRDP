@@ -31,6 +31,9 @@ internal static class RfxMathPrimitives
             return;
 
         int i = 0;
+        if (Vector256.IsHardwareAccelerated && shift < 16)
+            for (; i <= data.Length - 16; i += 16)
+                (Vector256.LoadUnsafe(ref data[i]) << shift).StoreUnsafe(ref data[i]);
         if (Vector128.IsHardwareAccelerated && shift < 16)
         {
             for (; i <= data.Length - 8; i += 8)
@@ -70,13 +73,31 @@ internal static class RfxMathPrimitives
 
     public static void AddInPlaceDual(Span<short> buffer, Span<short> current)
     {
-        for (int i = 0; i < buffer.Length; i++)
-        {
-            int v = ClampI16(buffer[i] + current[i]);
-            short sv = (short)v;
-            buffer[i] = sv;
-            current[i] = sv;
-        }
+        if (current.Length < buffer.Length) throw new ArgumentException("Truncated coefficient history.");
+        int i = 0;
+        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported)
+            for (; i <= buffer.Length - 16; i += 16)
+            {
+                var sum = System.Runtime.Intrinsics.X86.Avx2.AddSaturate(
+                    Vector256.LoadUnsafe(ref buffer[i]), Vector256.LoadUnsafe(ref current[i]));
+                sum.StoreUnsafe(ref buffer[i]);
+                sum.StoreUnsafe(ref current[i]);
+            }
+        if (Vector128.IsHardwareAccelerated)
+            for (; i <= buffer.Length - 8; i += 8)
+            {
+                var a = Vector128.LoadUnsafe(ref buffer[i]);
+                var b = Vector128.LoadUnsafe(ref current[i]);
+                var min = Vector128.Create((int)short.MinValue);
+                var max = Vector128.Create((int)short.MaxValue);
+                var sum = Vector128.Narrow(
+                    Vector128.Clamp(Vector128.WidenLower(a) + Vector128.WidenLower(b), min, max),
+                    Vector128.Clamp(Vector128.WidenUpper(a) + Vector128.WidenUpper(b), min, max));
+                sum.StoreUnsafe(ref buffer[i]);
+                sum.StoreUnsafe(ref current[i]);
+            }
+        for (; i < buffer.Length; i++)
+            buffer[i] = current[i] = ClampI16(buffer[i] + current[i]);
     }
 
     public static void Dwt2DDecodeStandard(Span<short> buffer, Span<short> temp)
@@ -338,29 +359,74 @@ internal static class RfxMathPrimitives
         ReadOnlySpan<short> cbPlane,
         ReadOnlySpan<short> crPlane,
         Span<byte> dstTileBgra)
+        => ConvertPixels(yPlane[..4096], cbPlane, crPlane, dstTileBgra);
+
+    internal static unsafe void ConvertPixels(ReadOnlySpan<short> yPlane, ReadOnlySpan<short> cbPlane,
+        ReadOnlySpan<short> crPlane, Span<byte> dstTileBgra)
     {
-        const uint cCrR = 91916u;
-        const uint cCrG = 46819u;
-        const uint cCbG = 22527u;
-        const uint cCbB = 115992u;
-        const int shift = 21; // divisor(16) + 5
-
-        for (int i = 0; i < 4096; i++)
+        int count = yPlane.Length;
+        if (count > cbPlane.Length || count > crPlane.Length || count > dstTileBgra.Length / 4)
+            throw new ArgumentException("Incomplete color plane or destination.");
+        int i = 0;
+        fixed (short* py = yPlane, pcb = cbPlane, pcr = crPlane)
+        fixed (byte* dst = dstTileBgra)
         {
-            uint y = (uint)(yPlane[i] + 4096) << 16;
-            uint cb = (uint)(int)cbPlane[i];
-            uint cr = (uint)(int)crPlane[i];
-
-            int r = (int)(cr * cCrR + y) >> shift;
-            int g = (int)(y - cb * cCbG - cr * cCrG) >> shift;
-            int b = (int)(cb * cCbB + y) >> shift;
-
-            int off = i * 4;
-            dstTileBgra[off + 0] = ClampByte(b);
-            dstTileBgra[off + 1] = ClampByte(g);
-            dstTileBgra[off + 2] = ClampByte(r);
-            dstTileBgra[off + 3] = 0xFF;
+            if (Vector256.IsHardwareAccelerated)
+            {
+                for (; i <= count - 8; i += 8)
+                {
+                    var y = Vector256.WidenLower(Vector128.Load(py + i).ToVector256Unsafe());
+                    var cb = Vector256.WidenLower(Vector128.Load(pcb + i).ToVector256Unsafe());
+                    var cr = Vector256.WidenLower(Vector128.Load(pcr + i).ToVector256Unsafe());
+                    Pack(y, cb, cr).AsByte().Store(dst + i * 4);
+                }
+            }
+            if (Vector128.IsHardwareAccelerated)
+            {
+                for (; i <= count - 4; i += 4)
+                {
+                    var y = Vector128.WidenLower(Vector64.Load(py + i).ToVector128Unsafe());
+                    var cb = Vector128.WidenLower(Vector64.Load(pcb + i).ToVector128Unsafe());
+                    var cr = Vector128.WidenLower(Vector64.Load(pcr + i).ToVector128Unsafe());
+                    Pack(y, cb, cr).AsByte().Store(dst + i * 4);
+                }
+            }
+            for (; i < count; i++)
+            {
+                int y = (py[i] + 4096) << 16;
+                int cb = pcb[i], cr = pcr[i];
+                dst[i * 4] = ClampByte(unchecked(cb * 115992 + y) >> 21);
+                dst[i * 4 + 1] = ClampByte(unchecked(y - cb * 22527 - cr * 46819) >> 21);
+                dst[i * 4 + 2] = ClampByte(unchecked(cr * 91916 + y) >> 21);
+                dst[i * 4 + 3] = 255;
+            }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<int> Pack(Vector256<int> y, Vector256<int> cb, Vector256<int> cr)
+    {
+        // Keep the original modulo-2^32 products and arithmetic right shifts.
+        y = (y + Vector256.Create(4096)) << 16;
+        var zero = Vector256<int>.Zero;
+        var max = Vector256.Create(255);
+        var b = Vector256.Clamp((cb * 115992 + y) >> 21, zero, max);
+        var g = Vector256.Clamp((y - cb * 22527 - cr * 46819) >> 21, zero, max);
+        var r = Vector256.Clamp((cr * 91916 + y) >> 21, zero, max);
+        return b | (g << 8) | (r << 16) | Vector256.Create(-16777216);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<int> Pack(Vector128<int> y, Vector128<int> cb, Vector128<int> cr)
+    {
+        // Keep the original modulo-2^32 products and arithmetic right shifts.
+        y = (y + Vector128.Create(4096)) << 16;
+        var zero = Vector128<int>.Zero;
+        var max = Vector128.Create(255);
+        var b = Vector128.Clamp((cb * 115992 + y) >> 21, zero, max);
+        var g = Vector128.Clamp((y - cb * 22527 - cr * 46819) >> 21, zero, max);
+        var r = Vector128.Clamp((cr * 91916 + y) >> 21, zero, max);
+        return b | (g << 8) | (r << 16) | Vector128.Create(-16777216);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

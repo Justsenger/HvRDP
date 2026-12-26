@@ -8,6 +8,9 @@ public sealed partial class HvRdpSession : IAsyncDisposable
 {
     internal SessionRuntime Runtime { get; }
 
+    // Retained for the offline graphics probe, which binds this method by name.
+    internal Graphics.GfxSurfacePipeline? EnsureGfxPipeline() => Runtime.Graphics.EnsurePipeline();
+
     /// <summary>Initializes a new console session with validated <paramref name="options"/>.</summary>
     public HvRdpSession(HvRdpSessionOptions options)
     {

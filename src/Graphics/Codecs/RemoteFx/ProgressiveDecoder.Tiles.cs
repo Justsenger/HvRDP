@@ -1,3 +1,5 @@
+using System.Runtime.Intrinsics;
+
 namespace HvRDP.Codecs;
 
 internal sealed partial class ProgressiveDecoder
@@ -268,24 +270,27 @@ internal sealed partial class ProgressiveDecoder
         if (numBits == 0) return true;
         if (numBits > 15 || shift >= 16) return false;
 
-        long scale = 1L << shift;
-        if (!state.NonLL)
-        {
-            for (int i = 0; i < current.Length; i++)
-            {
-                int input = state.Raw.ReadBitsInt16(numBits);
-                long val = current[i] + input * scale;
-                if (val is > short.MaxValue or < short.MinValue)
-                    return false;
-                current[i] = (short)val;
-            }
-            return true;
-        }
-
+        int scale = 1 << shift;
         for (int i = 0; i < current.Length; i++)
         {
+            if (Vector128.IsHardwareAccelerated && i <= current.Length - 4 && numBits <= 8)
+            {
+                var signs = state.NonLL ? Vector64.LoadUnsafe(ref sign[i]) : Vector64.Create((short)1);
+                if (!Vector64.EqualsAny(signs, Vector64<short>.Zero))
+                {
+                    if (!RefineFour(ref state.Raw, current[i..], signs, numBits, shift)) return false;
+                    i += 3;
+                    continue;
+                }
+                if (state.Nz >= 4 && signs == Vector64<short>.Zero)
+                {
+                    state.Nz -= 4;
+                    i += 3;
+                    continue;
+                }
+            }
             int input;
-            if (sign[i] > 0)
+            if (!state.NonLL || sign[i] > 0)
             {
                 input = state.Raw.ReadBitsInt16(numBits);
             }
@@ -305,6 +310,24 @@ internal sealed partial class ProgressiveDecoder
             current[i] = (short)val;
         }
 
+        return true;
+    }
+
+    // Four nonzero coefficients consume contiguous RAW bits. Mixed runs keep the serial SRL state.
+    internal static bool RefineFour(ref RfxBitStream raw, scoped Span<short> values, Vector64<short> signs, int bits, int shift)
+    {
+        uint word = raw.Accumulator;
+        var fields = Vector128.Create(word, word << bits, word << (2 * bits), word << (3 * bits));
+        var magnitude = (fields >>> (32 - bits)).AsInt32();
+        var negative = Vector128.WidenLower(signs.ToVector128Unsafe()) >> 31;
+        var signed = (magnitude ^ negative) - negative;
+        var previous = Vector128.WidenLower(Vector64.Create((ReadOnlySpan<short>)values[..4]).ToVector128Unsafe());
+        var sum = previous + (signed << shift);
+        if (Vector128.GreaterThanAny(sum, Vector128.Create((int)short.MaxValue)) ||
+            Vector128.LessThanAny(sum, Vector128.Create((int)short.MinValue))) return false;
+        Vector128.Narrow(sum, sum).GetLower().CopyTo(values);
+        if (bits == 8) raw.Shift32();
+        else raw.Shift((uint)(bits * 4));
         return true;
     }
 
@@ -402,7 +425,8 @@ internal sealed partial class ProgressiveDecoder
         ProgressiveSurfaceContext surface,
         int dstLength, int dstStride, int destX, int destY, List<Blit> draws)
     {
-        var clippingRects = new Region16();
+        var clippingRects = _clip;
+        clippingRects.Clear();
         for (int i = 0; i < _regionRects.Count; i++)
         {
             var (rx, ry, rw, rh) = _regionRects[i];
@@ -415,7 +439,8 @@ internal sealed partial class ProgressiveDecoder
                 clippingRects.UnionRect(new HvRdpRect((int)cx, (int)cy, (int)cr, (int)cb));
         }
 
-        var updateRegion = new Region16();
+        var updateRegion = _update;
+        updateRegion.Clear();
         foreach (ProgressiveTile tile in surface.Frame.Tiles.Values)
         {
             long dl = (long)destX + tile.X;

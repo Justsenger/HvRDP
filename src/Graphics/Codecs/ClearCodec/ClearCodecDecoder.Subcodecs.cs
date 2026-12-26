@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace HvRDP.Codecs;
 
@@ -61,14 +62,7 @@ internal sealed partial class ClearCodecDecoder
                         {
                             ReadOnlySpan<byte> sRow = payload.Slice(y * srcStep, srcStep);
                             Span<byte> dRow = dst.Slice((yDstRel + y) * dstStride + xDstRel * 4, visibleW * 4);
-                            for (int x = 0; x < visibleW; x++)
-                            {
-                                dRow[x * 4 + 0] = sRow[x * 3 + 0];
-                                dRow[x * 4 + 1] = sRow[x * 3 + 1];
-                                dRow[x * 4 + 2] = sRow[x * 3 + 2];
-                                if (!dstHasAlpha)
-                                    dRow[x * 4 + 3] = 0xFF;
-                            }
+                            BgraRows.ExpandBgr24(sRow, dRow, dstHasAlpha);
                         }
                     }
                     break;
@@ -190,54 +184,36 @@ internal sealed partial class ClearCodecDecoder
 
             uint runColor = palette[startIndex];
             int runCount = (int)runLengthFactor;
-            for (int i = 0; i < runCount; i++)
-            {
-                if (xDstRel + x < dstWidth && yDstRel + y < dstHeight)
-                {
-                    int off = (yDstRel + y) * dstStride + (xDstRel + x) * 4;
-                    if (off < 0 || off + 4 > dst.Length)
-                        return false;
-                    byte alpha = dst[off + 3];
-                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(off, 4), runColor);
-                    if (dstHasAlpha) dst[off + 3] = alpha;
-                }
-
-                if (++x >= width)
-                {
-                    x = 0;
-                    y++;
-                }
-            }
-            pixelIndex += runCount;
-
             int suitePixels = suiteDepth + 1;
-            if (suitePixels > pixelCount - pixelIndex)
+            if (suitePixels > pixelCount - pixelIndex - runCount || startIndex + suitePixels > paletteCount)
                 return false;
 
-            int suiteIdx = startIndex;
-            for (int i = 0; i < suitePixels; i++)
+            // Both the repeated color and its palette suffix may cross several clipped rows.
+            int length = runCount + suitePixels;
+            for (int consumed = 0; consumed < length;)
             {
-                if (suiteIdx > 127)
-                    return false;
-
-                uint ccolor = palette[suiteIdx++];
-                if (xDstRel + x < dstWidth && yDstRel + y < dstHeight)
+                bool repeated = consumed < runCount;
+                int take = Math.Min(width - x, (repeated ? runCount : length) - consumed);
+                int visible = Math.Min(take, dstWidth - xDstRel - x);
+                if (visible > 0 && yDstRel + y < dstHeight)
                 {
-                    int off = (yDstRel + y) * dstStride + (xDstRel + x) * 4;
-                    if (off < 0 || off + 4 > dst.Length)
-                        return false;
-                    byte alpha = dst[off + 3];
-                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(off, 4), ccolor);
-                    if (dstHasAlpha) dst[off + 3] = alpha;
+                    long offset = (long)(yDstRel + y) * dstStride + (xDstRel + x) * 4L;
+                    if (offset < 0 || offset + visible * 4 > dst.Length) return false;
+                    var row = dst.Slice((int)offset, visible * 4);
+                    if (repeated)
+                        BgraRows.Fill(row, runColor, dstHasAlpha);
+                    else
+                        BgraRows.Copy(MemoryMarshal.AsBytes(palette.Slice(startIndex + consumed - runCount, visible)), row, dstHasAlpha);
                 }
-
-                if (++x >= width)
+                consumed += take;
+                x += take;
+                if (x == width)
                 {
                     x = 0;
                     y++;
                 }
             }
-            pixelIndex += suitePixels;
+            pixelIndex += length;
         }
 
         return pixelIndex == pixelCount;
