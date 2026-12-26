@@ -15,6 +15,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
     private TaskCompletionSource? _cleanup;
     private int _disposed;
     private int _connected;
+    private int _hadLiveTransport;
     private readonly DesktopState _desktop;
     private volatile ConnectionRun _run;
     internal ConnectionRun Run => _run;
@@ -159,6 +160,19 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
 
     private async Task StopAndDisposeAsync()
     {
+        if (await StopAndDisposeCoreAsync().ConfigureAwait(false))
+        {
+            // CoreCLR closes System.Threading.Thread's OS Thread and wait Event handles
+            // exclusively in ThreadNative's finalizer after dedicated worker threads exit.
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private async Task<bool> StopAndDisposeCoreAsync()
+    {
         if (Volatile.Read(ref _connected) != 0 &&
             (Volatile.Read(ref _pointerActivity) != 0 || _run.Outbound.Count > 0) &&
             _run.Outbound.RequestDrainAndRelease())
@@ -182,26 +196,24 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
             }
         }
 
+        bool sweepWorkerThreads;
         try
         {
             await Graphics.DisposeAsync().ConfigureAwait(false);
         }
         finally
         {
+            sweepWorkerThreads = Graphics.HadWorker ||
+                Volatile.Read(ref _hadLiveTransport) != 0 ||
+                (_run.Transport?.HasLiveIoWorkers == true) ||
+                !_options.EnhancedMode;
             _dispatcherSignal.Dispose();
             _compositor.Dispose();
             await _run.DisposeAsync().ConfigureAwait(false);
             _stopCts.Dispose();
         }
 
-        if (Graphics.HadWorker)
-        {
-            // CoreCLR closes System.Threading.Thread's OS Thread and wait Event handles
-            // exclusively in ThreadNative's finalizer after the worker thread exits.
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-        }
+        return sweepWorkerThreads;
     }
 
     internal void PresentDesktop(int width, int height)

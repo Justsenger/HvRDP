@@ -23,6 +23,8 @@ internal sealed partial class SessionRuntime
         var run = _run;
         lock (_qualityGate) run.Quality = QualityMode;
         var streams = testStreams?.Invoke();
+        if (streams is null)
+            Volatile.Write(ref _hadLiveTransport, 1);
         run.Open(streams);
         try
         {

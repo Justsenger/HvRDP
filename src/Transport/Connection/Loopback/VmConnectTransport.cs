@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -14,11 +15,15 @@ namespace HvRDP.Transport;
 /// verifies VMMS peer ownership, sends <c>RDP_PRECONNECTION_PDU_V2</c> in cleartext,
 /// and upgrades to SChannel TLS 1.2/1.3 while capturing the server certificate public key for CredSSP binding.
 /// </summary>
-internal sealed class VmConnectTransport : IAsyncDisposable
+internal sealed partial class VmConnectTransport : IAsyncDisposable
 {
     internal ConnectionWriter Writer { get; }
     private readonly Stream? _testReadStream;
     private readonly Stream? _testWriteStream;
+    private readonly PinnedWriteStream _pinnedWriteStream;
+    private readonly object _workerGate = new();
+    private TransportIoWorker? _readWorker;
+    private TransportIoWorker? _writeWorker;
     private Socket? _socket;
     private NetworkStream? _networkStream;
     private SslStream? _sslStream;
@@ -27,11 +32,16 @@ internal sealed class VmConnectTransport : IAsyncDisposable
     private byte[] _serverCertificateDer = [];
     private uint _verifiedVmmsPid;
     private int _localPort;
+    private int _usedLiveWorkers;
     private int _disposed;
 
     public VmConnectTransport()
     {
-        Writer = new(() => _testWriteStream ?? (Stream?)_innerSslStream ?? _sslStream
+        _pinnedWriteStream = new PinnedWriteStream(this);
+        Writer = new(() => _testWriteStream
+            ?? (_writeWorker is not null && (_innerSslStream is not null || _sslStream is not null) ? _pinnedWriteStream : null)
+            ?? (Stream?)_innerSslStream
+            ?? _sslStream
             ?? throw new ObjectDisposedException(nameof(VmConnectTransport)));
     }
 
@@ -47,6 +57,7 @@ internal sealed class VmConnectTransport : IAsyncDisposable
     public ReadOnlySpan<byte> ServerCertificateDer => _serverCertificateDer;
     public uint VerifiedVmmsPid => _verifiedVmmsPid;
     public int LocalPort => _localPort;
+    internal bool HasLiveIoWorkers => Volatile.Read(ref _usedLiveWorkers) != 0;
 
     /// <summary>
     /// Encodes <c>RDP_PRECONNECTION_PDU_V2</c> .
@@ -76,69 +87,118 @@ internal sealed class VmConnectTransport : IAsyncDisposable
         return pdu;
     }
 
+    private (TransportIoWorker Read, TransportIoWorker Write) EnsureLiveWorkers()
+    {
+        lock (_workerGate)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            Volatile.Write(ref _usedLiveWorkers, 1);
+            _writeWorker ??= new TransportIoWorker("HvRDP transport write");
+            _readWorker ??= new TransportIoWorker("HvRDP transport read");
+            return (_readWorker, _writeWorker);
+        }
+    }
+
     public async Task ConnectAndUpgradeTlsAsync(Guid vmId, bool enhancedMode, IHvRdpPacketTap? packetTap, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (_socket is not null) throw new InvalidOperationException("Transport already opened.");
-        _verifiedVmmsPid = VmmsPeerVerifier.VerifyVmmsServiceAndListener();
+        cancellationToken.ThrowIfCancellationRequested();
 
-        var socket = _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        var (_, writeWorker) = EnsureLiveWorkers();
+        byte[] pcbPdu = BuildPreconnectionPduV2(vmId, enhancedMode);
+        using var reg = cancellationToken.UnsafeRegister(static s => ((VmConnectTransport)s!).Abort(), this);
 
         try
         {
-            socket.NoDelay = true;
-            await socket.ConnectAsync(IPAddress.Loopback, HvRdpLimits.VmConnectPort, cancellationToken).ConfigureAwait(false);
-            if (socket.LocalEndPoint is not IPEndPoint localEp || !IPAddress.Loopback.Equals(localEp.Address))
+            await writeWorker.RunAsync(() =>
             {
-                throw new HvRdpProtocolException(
-                    HvRdpErrorCode.VmmsVerificationFailed,
-                    "Connected socket local endpoint is not IPv4 loopback 127.0.0.1.");
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                _verifiedVmmsPid = VmmsPeerVerifier.VerifyVmmsServiceAndListener();
 
-            _localPort = localEp.Port;
-            VmmsPeerVerifier.VerifyEstablishedLoopbackPeer(_localPort, _verifiedVmmsPid);
+                var socket = _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                socket.NoDelay = true;
+                socket.Connect(IPAddress.Loopback, HvRdpLimits.VmConnectPort);
+                if (socket.LocalEndPoint is not IPEndPoint localEp || !IPAddress.Loopback.Equals(localEp.Address))
+                {
+                    throw new HvRdpProtocolException(
+                        HvRdpErrorCode.VmmsVerificationFailed,
+                        "Connected socket local endpoint is not IPv4 loopback 127.0.0.1.");
+                }
 
-            byte[] pcbPdu = BuildPreconnectionPduV2(vmId, enhancedMode);
-            packetTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "PCB_V2", pcbPdu);
+                _localPort = localEp.Port;
+                VmmsPeerVerifier.VerifyEstablishedLoopbackPeer(_localPort, _verifiedVmmsPid);
 
-            var netStream = _networkStream = new NetworkStream(socket, ownsSocket: false);
-            await netStream.WriteAsync(pcbPdu, cancellationToken).ConfigureAwait(false);
-            await netStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                packetTap?.OnPacket(HvRdpPacketDirection.Outbound, HvRdpPacketLayer.Transport, "PCB_V2", pcbPdu);
 
-            var sslStream = _sslStream = new SslStream(netStream, leaveInnerStreamOpen: false);
-            var sslOptions = CreateVmmsTlsOptions();
+                var netStream = _networkStream = new NetworkStream(socket, ownsSocket: false);
+                netStream.Write(pcbPdu);
+                netStream.Flush();
 
-            try
-            {
-                await sslStream.AuthenticateAsClientAsync(sslOptions, cancellationToken).ConfigureAwait(false);
-            }
-            catch (HvRdpProtocolException)
-            {
-                throw;
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                throw new HvRdpProtocolException(
-                    HvRdpErrorCode.TlsHandshakeFailed,
-                    $"VMMS outer TLS handshake failed: {ex.Message}",
-                    ex);
-            }
+                var sslStream = _sslStream = new SslStream(netStream, leaveInnerStreamOpen: false);
+                var sslOptions = CreateVmmsTlsOptions();
+                try
+                {
+                    sslStream.AuthenticateAsClient(sslOptions);
+                }
+                catch (HvRdpProtocolException)
+                {
+                    throw;
+                }
+                catch (Exception) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    throw new HvRdpProtocolException(
+                        HvRdpErrorCode.TlsHandshakeFailed,
+                        $"VMMS outer TLS handshake failed: {ex.Message}",
+                        ex);
+                }
 
-            if (_serverPublicKey.Length == 0)
-            {
-                throw new HvRdpProtocolException(
-                    HvRdpErrorCode.TlsHandshakeFailed,
-                    "VMMS outer TLS handshake completed without capturing server SubjectPublicKey.");
-            }
+                if (_serverPublicKey.Length == 0)
+                {
+                    throw new HvRdpProtocolException(
+                        HvRdpErrorCode.TlsHandshakeFailed,
+                        "VMMS outer TLS handshake completed without capturing server SubjectPublicKey.");
+                }
+                return 0;
+            }).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested && ex is not HvRdpProtocolException)
+        {
+            await DisposeAsync().ConfigureAwait(false);
+            throw new OperationCanceledException(cancellationToken);
         }
         catch
         {
             await DisposeAsync().ConfigureAwait(false);
             throw;
+        }
+    }
+
+    internal async Task<T> RunOnWriteWorkerAsync<T>(Func<Stream, T> action, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        TransportIoWorker worker = _writeWorker ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
+        Stream active = (Stream?)_innerSslStream ?? _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
+        using var reg = cancellationToken.UnsafeRegister(static s => ((VmConnectTransport)s!).Abort(), this);
+        try
+        {
+            return await worker.RunAsync(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                return action(active);
+            }).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested && ex is not HvRdpProtocolException)
+        {
+            throw new OperationCanceledException(cancellationToken);
         }
     }
 
@@ -234,15 +294,23 @@ internal sealed class VmConnectTransport : IAsyncDisposable
             try { await innerSsl.DisposeAsync().ConfigureAwait(false); } catch { }
             throw new HvRdpProtocolException(
                 HvRdpErrorCode.TlsHandshakeFailed,
-                $"Guest inner TLS handshake failed: {ex.Message}",
+                $"Virtual machine inner TLS handshake failed: {ex.Message}",
                 ex);
         }
     }
 
     public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
-        Stream active = _testReadStream ?? (Stream?)_innerSslStream ?? _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
-        return active.ReadAsync(buffer, cancellationToken);
+        if (_testReadStream is not null)
+            return _testReadStream.ReadAsync(buffer, cancellationToken);
+
+        Stream active = (Stream?)_innerSslStream ?? _sslStream ?? throw new ObjectDisposedException(nameof(VmConnectTransport));
+        if (_readWorker is not { } worker)
+            return active.ReadAsync(buffer, cancellationToken);
+
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled<int>(cancellationToken);
+        return ReadPinnedAsync(worker, active, buffer, cancellationToken);
     }
 
     public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
@@ -270,25 +338,65 @@ internal sealed class VmConnectTransport : IAsyncDisposable
         try { _socket?.Close(); } catch { }
     }
 
+    private void DisposeStreamsCore()
+    {
+        try { _innerSslStream?.Dispose(); } catch { }
+        try { _sslStream?.Dispose(); } catch { }
+        try { _networkStream?.Dispose(); } catch { }
+        try { _socket?.Dispose(); } catch { }
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
         Abort();
-        if (_innerSslStream is not null)
-        {
-            try { await _innerSslStream.DisposeAsync().ConfigureAwait(false); } catch { }
-        }
-        if (_sslStream is not null)
-        {
-            try { await _sslStream.DisposeAsync().ConfigureAwait(false); } catch { }
-        }
-        if (_networkStream is not null)
-        {
-            try { await _networkStream.DisposeAsync().ConfigureAwait(false); } catch { }
-        }
-        try { _socket?.Dispose(); } catch { }
         await Writer.DisposeAsync().ConfigureAwait(false);
+
+        TransportIoWorker? readWorker;
+        TransportIoWorker? writeWorker;
+        lock (_workerGate)
+        {
+            readWorker = _readWorker;
+            writeWorker = _writeWorker;
+            _readWorker = null;
+            _writeWorker = null;
+        }
+
+        readWorker?.Dispose();
+
+        if (writeWorker is not null)
+        {
+            try
+            {
+                await writeWorker.RunAsync(() =>
+                {
+                    DisposeStreamsCore();
+                    return 0;
+                }).ConfigureAwait(false);
+            }
+            catch
+            {
+                DisposeStreamsCore();
+            }
+            writeWorker.Dispose();
+        }
+        else
+        {
+            if (_innerSslStream is not null)
+            {
+                try { await _innerSslStream.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+            if (_sslStream is not null)
+            {
+                try { await _sslStream.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+            if (_networkStream is not null)
+            {
+                try { await _networkStream.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+            try { _socket?.Dispose(); } catch { }
+        }
     }
 }

@@ -119,7 +119,15 @@ internal sealed partial class SessionRuntime
                 _run = new ConnectionRun(plan, _stopCts.Token);
         }
 
+        bool hadLiveWorkers = previous.Transport?.HasLiveIoWorkers == true;
         await previous.DisposeAsync().ConfigureAwait(false);
+        previous = null!;
+        if (hadLiveWorkers)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
         if (Graphics.Current is { IsHardwareD3D11: true }) await Graphics.GetWorker();
         bool keepFrame = reason != ReconnectReason.DesktopBudgetFallback;
         Graphics.Current?.ResetConnection(keepFrame);

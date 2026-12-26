@@ -27,8 +27,7 @@ internal static class RdpHandshake
                 if (connectVmms)
                 {
                     await transport.ConnectAndUpgradeTlsAsync(options.VmId, options.EnhancedMode, options.PacketTap, hsToken).ConfigureAwait(false);
-                    using var credSsp = new CredSspClient();
-                    await credSsp.AuthenticateAsync(transport, options.PacketTap, hsToken).ConfigureAwait(false);
+                    await CredSspClient.AuthenticateTransportAsync(transport, options.PacketTap, hsToken).ConfigureAwait(false);
                 }
 
                 // Inner X.224 Connection Request (strictly no PROTOCOL_HYBRID_EX over VMMS)
@@ -54,7 +53,7 @@ internal static class RdpHandshake
                 if (selectedProtocol == RdpNegotiationProtocols.ProtocolSsl)
                 {
                     recvState.EnsureNoUnreadBytesBeforeTlsUpgrade();
-                    await transport.UpgradeInnerTlsAsync(hsToken).ConfigureAwait(false);
+                    await transport.UpgradeInnerTlsPinnedAsync(hsToken).ConfigureAwait(false);
                 }
 
                 // T.125 MCS Connect-Initial + T.124 GCC Conference Create Request
