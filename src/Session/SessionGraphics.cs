@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using HvRDP.Codecs;
 using HvRDP.Graphics;
 using HvRDP.Memory;
@@ -103,12 +104,28 @@ internal sealed class SessionGraphics(HvRdpSessionOptions options, FrameComposit
         }
         finally
         {
-            if (_worker is { } receiver)
-            {
-                _worker = null;
-                await receiver.DisposeAsync().ConfigureAwait(false);
-            }
+            _ = await JoinAndClearWorkerAsync().ConfigureAwait(false);
         }
+    }
+
+    internal bool HadWorker => Volatile.Read(ref _hadWorker) != 0;
+    private int _hadWorker;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private async Task<bool> JoinAndClearWorkerAsync()
+    {
+        GraphicsReceiveThread? receiver;
+        lock (_gate)
+        {
+            receiver = _worker;
+            _worker = null;
+        }
+        if (receiver is null)
+            return false;
+        await receiver.DisposeAsync().ConfigureAwait(false);
+        receiver = null;
+        Volatile.Write(ref _hadWorker, 1);
+        return true;
     }
 
     internal IDisposable SubscribeGpuFrames(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader)

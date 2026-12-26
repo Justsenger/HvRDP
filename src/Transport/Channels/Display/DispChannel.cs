@@ -21,6 +21,7 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
 
     private const uint ErrorNotReady = 0x00000015u;       // ERROR_NOT_READY
     private const uint ErrorInvalidParameter = 0x00000057u; // ERROR_INVALID_PARAMETER
+    private const ulong UnconfirmedReplayDelayMs = 600;
 
     private readonly object _gate = new();
     private readonly Action _signalDispatcher;
@@ -43,15 +44,18 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
     private Pending _pending;
     private bool _replayed;
     private bool _resetReplayed;
-    private bool _sentSuperseded;
+    private bool _monitorReadyReplayed;
+    private bool _unconfirmedReplayed;
     private bool _newBindingReady;
     private bool _loggedIn;
     private bool _desktopFrame;
     private bool _implicitLayout;
     private uint _lastScale;
+    private uint _confirmedScale;
     private (int Width, int Height, uint Scale)? _target;
     private (int Width, int Height)? _lastSent;
     private (int Width, int Height)? _lastResetSize;
+    private (int Width, int Height)? _confirmedSize;
 
     internal ((int Width, int Height, uint Scale)? Target, (int Width, int Height)? LastSent) GetDesktopState()
     {
@@ -67,11 +71,12 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             _target = (width, height, scale);
             _lastSent = null;
             _lastResetSize = null;
-            _sentSuperseded = false;
+            _confirmedSize = null;
+            _confirmedScale = 0;
             _pending = Pending.Normal;
             // The fitted activation size need not be the user's original request.
             _implicitLayout = true;
-            _loggedIn = _desktopFrame = _replayed = _resetReplayed = _newBindingReady = false;
+            _loggedIn = _desktopFrame = _replayed = _resetReplayed = _monitorReadyReplayed = _unconfirmedReplayed = _newBindingReady = false;
             _isOpen = _capsReceived = false;
             _sendCallback = null;
             _hasSentOnce = _invalidCaps = false;
@@ -90,14 +95,7 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
 
     public string ChannelName => DvcChannelName;
 
-    public bool IsReady
-    {
-        get
-        {
-            lock (_gate)
-                return _isOpen && _capsReceived;
-        }
-    }
+    public bool IsReady { get { lock (_gate) return _isOpen && _capsReceived; } }
 
     public IDynamicChannelInstance? AcceptChannel(uint dynamicChannelId, Action<ReadOnlySpan<byte>> sendCallback)
     {
@@ -105,22 +103,12 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         lock (_gate)
         {
             _sendCallback = sendCallback;
-            _newBindingReady = false;
-            _invalidCaps = false;
-            _hasSentOnce = false;
-            _isOpen = false;
-            _capsReceived = false;
+            _newBindingReady = _invalidCaps = _hasSentOnce = _isOpen = _capsReceived = false;
         }
         return this;
     }
 
-    public void OnOpen()
-    {
-        lock (_gate)
-        {
-            _isOpen = true;
-        }
-    }
+    public void OnOpen() { lock (_gate) _isOpen = true; }
 
     public void OnClose()
     {
@@ -192,9 +180,9 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
                 if (_pending == Pending.NotReady)
                     wake = true;
             }
-            if (_pending == Pending.None && _sentSuperseded && !_resetReplayed &&
+            if (_pending == Pending.None && !_resetReplayed &&
                 _target is { } target && _lastResetSize is { } rst &&
-                FitLocked(target.Width, target.Height) != rst)
+                _lastSent is not null && _confirmedSize != FitLocked(target.Width, target.Height))
             {
                 _resetReplayed = true;
                 _pending = _isOpen ? Pending.Normal : Pending.NotReady;
@@ -207,31 +195,54 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             _signalDispatcher();
     }
 
+    internal void OnInteractiveDesktopReady()
+    {
+        bool wake = false;
+        lock (_gate)
+        {
+            _loggedIn = true;
+            _desktopFrame = true;
+            if (_pending == Pending.None && !_monitorReadyReplayed && _target is { } target)
+            {
+                var fitted = FitLocked(target.Width, target.Height);
+                if (_lastSent != fitted || _lastScale != target.Scale ||
+                    (_lastResetSize is not null && _confirmedSize != fitted))
+                {
+                    _monitorReadyReplayed = true;
+                    _pending = _isOpen ? Pending.Normal : Pending.NotReady;
+                    wake = _isOpen;
+                }
+            }
+            else if (_pending == Pending.NotReady && _isOpen)
+            {
+                wake = true;
+            }
+        }
+        if (wake)
+            _signalDispatcher();
+    }
+
     internal void OnGraphicsReset(int width, int height)
     {
         bool wake = false;
         lock (_gate)
         {
             _lastResetSize = (width, height);
+            _confirmedSize = (width, height);
             if (_lastSent is { } sent)
             {
                 if (sent == (width, height))
                 {
-                    _sentSuperseded = false;
+                    _confirmedScale = _lastScale;
                 }
-                else
+                else if (_loggedIn && !_resetReplayed && _pending == Pending.None && _target is { } target &&
+                    FitLocked(target.Width, target.Height) != (width, height))
                 {
                     // A server desktop transition (e.g. Windows 11 22631+ post-logon 1024x768 surface reset)
-                    // superseded our earlier layout. Mark _sentSuperseded so caller retries are never swallowed,
-                    // and schedule one post-login self-heal replay once interactive desktop is active.
-                    _sentSuperseded = true;
-                    if (_loggedIn && !_resetReplayed && _pending == Pending.None && _target is { } target &&
-                        FitLocked(target.Width, target.Height) != (width, height))
-                    {
-                        _resetReplayed = true;
-                        _pending = _isOpen ? Pending.Normal : Pending.NotReady;
-                        wake = _isOpen;
-                    }
+                    // superseded our earlier layout. Schedule one post-login self-heal replay.
+                    _resetReplayed = true;
+                    _pending = _isOpen ? Pending.Normal : Pending.NotReady;
+                    wake = _isOpen;
                 }
             }
         }
@@ -287,9 +298,11 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             }
 
             var requested = (evenWidth, height, desktopScale);
+            var fitted = FitLocked(evenWidth, height);
             bool targetChanged = _target != requested;
-            if (!targetChanged && (_pending != Pending.None ||
-                (!_sentSuperseded && !_implicitLayout && _hasSentOnce && _lastScale == desktopScale && _lastSent == FitLocked(evenWidth, height))))
+            bool confirmed = !_implicitLayout && _hasSentOnce && _lastScale == desktopScale && _lastSent == fitted &&
+                (_lastResetSize is null || (_confirmedSize == fitted && _confirmedScale == desktopScale));
+            if (!targetChanged && (_pending != Pending.None || confirmed))
             {
                 _implicitLayout = false;
                 return false;
@@ -298,7 +311,7 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             _target = requested;
             _replayed = false;
             if (targetChanged)
-                _resetReplayed = false;
+                _resetReplayed = _monitorReadyReplayed = _unconfirmedReplayed = false;
             if (_pending != Pending.None) return false;
             if (!_isOpen) RejectLocked(ErrorNotReady);
             else _pending = Pending.Normal;
@@ -319,8 +332,23 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         Action<ReadOnlySpan<byte>>? sender;
         (int Width, int Height) size;
         uint scale;
+        bool armWatchdog;
         lock (_gate)
         {
+            if (_pending == Pending.None && _loggedIn && _isOpen && _capsReceived && _hasSentOnce &&
+                !_unconfirmedReplayed && _lastResetSize is not null && _target is { } unconfirmed)
+            {
+                var expected = FitLocked(unconfirmed.Width, unconfirmed.Height);
+                if (_lastSent == expected && _confirmedSize != expected)
+                {
+                    ulong sinceSend = nowTickMs >= _lastSendTickMs ? nowTickMs - _lastSendTickMs : UnconfirmedReplayDelayMs;
+                    if (sinceSend < UnconfirmedReplayDelayMs)
+                        return (int)(UnconfirmedReplayDelayMs - sinceSend);
+                    _unconfirmedReplayed = true;
+                    _pending = Pending.Normal;
+                }
+            }
+
             if (_pending == Pending.None || _target is not { } pending || !_isOpen || _sendCallback is null)
                 return Timeout.Infinite;
             if (_invalidCaps || (_capsReceived && !IsWithinServerAreaLimitLocked(pending.Width, pending.Height)))
@@ -336,13 +364,17 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             if (elapsed < HvRdpLimits.DispThrottleIntervalMs)
                 return (int)(HvRdpLimits.DispThrottleIntervalMs - elapsed);
 
-            // Re-evaluate at send time. Negotiation may have changed during coalescing.
             size = FitLocked(pending.Width, pending.Height);
             scale = pending.Scale;
             sender = _sendCallback;
             _lastSent = size;
             _lastScale = scale;
-            _sentSuperseded = false;
+            if (_lastResetSize is null || _lastResetSize == size)
+            {
+                _confirmedSize = size;
+                _confirmedScale = scale;
+            }
+            armWatchdog = _loggedIn && !_unconfirmedReplayed && _lastResetSize is not null && _confirmedSize != size;
             _replayed = _pending == Pending.NotReady;
             _pending = Pending.None;
             _hasSentOnce = true;
@@ -352,7 +384,7 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         Span<byte> layout = stackalloc byte[56];
         WriteMonitorLayout(size.Width, size.Height, scale, layout);
         sender(layout);
-        return Timeout.Infinite;
+        return armWatchdog ? (int)UnconfirmedReplayDelayMs : Timeout.Infinite;
     }
 
     public void DrainPendingEventsOutsideLocks()

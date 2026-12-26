@@ -188,17 +188,61 @@ public sealed class DisplayRetryTests
         Assert.IsTrue(remaining is > 0 and <= 30, $"Expected positive throttle remainder <= 30ms, got {remaining}.");
         Assert.HasCount(1, sent);
 
-        // Once the 200ms debounce window elapses, coalesced post-reset replay fires exactly once.
-        Assert.AreEqual(Timeout.Infinite, display.GetWaitTimeoutMs(tick + 220));
+        // Once the 200ms debounce window elapses, coalesced post-reset replay fires and arms the 600ms confirmation watchdog.
+        Assert.AreEqual(600, display.GetWaitTimeoutMs(tick + 220));
         Assert.HasCount(2, sent);
         CollectionAssert.AreEqual(DispChannel.BuildMonitorLayoutPdu(1152, 864, 125), sent[1]);
 
-        // A second conflicting reset without a new user request does not infinite-loop auto-replay,
-        // while an explicit caller retry is still honored because _sentSuperseded was set.
+        // Once server confirms ResetGraphics(1152, 864), watchdog disarms; a later conflicting reset without a new user request
+        // does not re-trigger _resetReplayed, while an explicit caller retry is still honored.
+        display.OnGraphicsReset(1152, 864);
+        Assert.AreEqual(Timeout.Infinite, display.GetWaitTimeoutMs(tick + 300));
         display.OnGraphicsReset(1024, 768);
-        Assert.AreEqual(Timeout.Infinite, display.GetWaitTimeoutMs(tick + 500));
+        Assert.AreEqual(600, display.GetWaitTimeoutMs(tick + 220));
         Assert.HasCount(2, sent);
         display.RequestResize(1152, 864, 125, tick + 600);
         Assert.HasCount(3, sent);
+    }
+
+    [TestMethod]
+    public void SilentPostLoginDropWithoutGraphicsResetDoesNotSwallowMonitorReadyOrCallerRetry()
+    {
+        List<byte[]> sent = [];
+        List<uint> errors = [];
+        var display = new DispChannel(static () => { }, errors.Add);
+
+        // Initial pre-login surface is 1024x768; pre-login resize 1152x864@125% is queued as 0x15.
+        display.OnGraphicsReset(1024, 768);
+        display.RequestResize(1152, 864, 125, 100);
+        display.DrainPendingEventsOutsideLocks();
+        CollectionAssert.AreEqual(new uint[] { 0x15 }, errors);
+
+        // As observed on Windows Server 2022 (20348): login completes, disp opens at T+89ms and sends 1152x864@125%,
+        // and the server silently ignores it during session transition without emitting ANY new ResetGraphics PDU!
+        display.OnLoginCompleted();
+        display.OnDesktopFrame();
+        Bind(display, sent);
+        ulong tick = (ulong)Environment.TickCount64;
+        Assert.HasCount(1, sent);
+        CollectionAssert.AreEqual(DispChannel.BuildMonitorLayoutPdu(1152, 864, 125), sent[0]);
+
+        // At T+69ms after disp send, cliprdr CB_MONITOR_READY arrives (OnInteractiveDesktopReady) AND
+        // downstream LoginDisplayRetry calls RequestResize(1152, 864, 125): neither is swallowed, and both coalesce.
+        display.OnInteractiveDesktopReady();
+        display.RequestResize(1152, 864, 125, tick + 69);
+        int remaining = display.GetWaitTimeoutMs(tick + 69);
+        Assert.IsTrue(remaining is > 0 and <= 131, $"Expected debounce remainder <= 131ms, got {remaining}.");
+        Assert.HasCount(1, sent);
+
+        // At T+210ms, coalesced replay fires once.
+        Assert.AreEqual(600, display.GetWaitTimeoutMs(tick + 210));
+        Assert.HasCount(2, sent);
+        CollectionAssert.AreEqual(DispChannel.BuildMonitorLayoutPdu(1152, 864, 125), sent[1]);
+
+        // Once 20348 confirms with ResetGraphics(1152, 864), duplicate RequestResize calls are deduplicated cleanly.
+        display.OnGraphicsReset(1152, 864);
+        Assert.AreEqual(Timeout.Infinite, display.GetWaitTimeoutMs(tick + 500));
+        display.RequestResize(1152, 864, 125, tick + 500);
+        Assert.HasCount(2, sent);
     }
 }

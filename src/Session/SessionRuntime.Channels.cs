@@ -33,7 +33,8 @@ internal sealed partial class SessionRuntime
         _dispChannel = new(SignalDispatcher, error => EventDispatch.Raise(ResizeRejected, error),
             () => (NegotiatedGfxVersion, Graphics.Current?.ActiveHevc == true, _desktop.BudgetLimited));
         if (_options.RedirectClipboard)
-            _cliprdrChannel = new(_run.Channels, SignalDispatcher, InjectPasteCtrlV, _options.RedirectFileClipboard);
+            _cliprdrChannel = new(_run.Channels, SignalDispatcher, InjectPasteCtrlV, _options.RedirectFileClipboard,
+                _dispChannel.OnInteractiveDesktopReady);
         if (_options.RedirectAudioOutput)
             _rdpsndChannel = new(_run.Channels, SignalDispatcher);
         if (_options.RedirectAudioInput)

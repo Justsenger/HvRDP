@@ -179,6 +179,8 @@ internal sealed partial class CliprdrChannel
                 _staticMux.SendChannelPdu(chId, initialListPdu);
         }
 
+        _onMonitorReady?.Invoke();
+
         if (signal)
             _signalDispatcher();
     }

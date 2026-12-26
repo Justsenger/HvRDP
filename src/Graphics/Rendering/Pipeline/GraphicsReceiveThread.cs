@@ -11,7 +11,7 @@ internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncD
 {
     // One pending inbound continuation and one dispatcher request at most.
     private readonly BlockingCollection<Action> _next = new(2);
-    private readonly Thread _thread;
+    private Thread? _thread;
     private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public GraphicsReceiveThread()
@@ -69,7 +69,8 @@ internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncD
         }
         finally
         {
-            _thread.Join();
+            _thread?.Join();
+            _thread = null;
             _next.Dispose();
         }
     }

@@ -177,7 +177,20 @@ internal sealed class VmConnectTransport : IAsyncDisposable
 
         _serverPublicKey = pubKey;
         _serverCertificateDer = certificate.Export(X509ContentType.Cert);
+        ReleaseChainElements(chain, certificate);
         return true;
+    }
+
+    private static void ReleaseChainElements(X509Chain? chain, X509Certificate? activeCert)
+    {
+        if (chain is null)
+            return;
+        foreach (X509ChainElement element in chain.ChainElements)
+        {
+            if (!ReferenceEquals(element.Certificate, activeCert))
+                element.Certificate.Dispose();
+        }
+        chain.Reset();
     }
 
     /// <summary>
@@ -198,7 +211,11 @@ internal sealed class VmConnectTransport : IAsyncDisposable
             TargetHost = HvRdpLimits.LoopbackHost,
             EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-            RemoteCertificateValidationCallback = static (_, cert, _, _) => cert is not null,
+            RemoteCertificateValidationCallback = static (_, cert, chain, _) =>
+            {
+                ReleaseChainElements(chain, cert);
+                return cert is not null;
+            },
         };
 
         try

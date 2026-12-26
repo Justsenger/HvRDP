@@ -221,17 +221,20 @@ internal sealed partial class CliprdrChannel : IStaticChannelHandler, IHvRdpClip
     private readonly Dictionary<uint, PendingRemoteFileOperation> _pendingRemoteStreams = new();
 
     private readonly Queue<PendingUiEvent> _pendingEvents = new(8);
+    private readonly Action? _onMonitorReady;
 
     public CliprdrChannel(
         StaticChannelMux staticMux,
         Action signalDispatcher,
         Func<bool> injectPasteCtrlV,
-        bool initialEnableRemoteFileLists = false)
+        bool initialEnableRemoteFileLists = false,
+        Action? onMonitorReady = null)
     {
         _staticMux = staticMux;
         _signalDispatcher = signalDispatcher;
         _injectPasteCtrlV = injectPasteCtrlV;
         _enableRemoteFileLists = initialEnableRemoteFileLists ? 1 : 0;
+        _onMonitorReady = onMonitorReady;
     }
 
     public string Name => "cliprdr";

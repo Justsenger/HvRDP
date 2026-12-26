@@ -186,6 +186,15 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
             await _run.DisposeAsync().ConfigureAwait(false);
             _stopCts.Dispose();
         }
+
+        if (Graphics.HadWorker)
+        {
+            // CoreCLR closes System.Threading.Thread's OS Thread and wait Event handles
+            // exclusively in ThreadNative's finalizer after the worker thread exits.
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
     }
 
     internal void PresentDesktop(int width, int height)
