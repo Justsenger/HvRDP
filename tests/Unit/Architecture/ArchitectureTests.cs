@@ -7,17 +7,27 @@ namespace HvRDP.Tests;
 [TestClass]
 public sealed class ArchitectureTests
 {
+    private static readonly string[] TopLevelDomains = ["Contracts", "Session", "Transport", "Graphics"];
+
     private static readonly Dictionary<string, string[]> Allowed = new()
     {
         ["Contracts"] = [],
-        ["Frames"] = ["Contracts"],
-        ["Codecs"] = ["Contracts", "Frames"],
-        ["Protocol"] = ["Contracts"],
-        ["Graphics"] = ["Contracts", "Frames", "Codecs", "Protocol"],
-        ["Channels"] = ["Contracts", "Frames", "Protocol", "Graphics"],
-        ["Connection"] = ["Contracts", "Frames", "Protocol", "Graphics", "Channels"],
-        ["Session"] = ["Contracts", "Frames", "Protocol", "Graphics", "Channels", "Connection"]
+        ["Graphics/Frames"] = ["Contracts"],
+        ["Graphics/Codecs"] = ["Contracts", "Graphics/Frames"],
+        ["Transport/Protocol"] = ["Contracts"],
+        ["Graphics/Rendering"] = ["Contracts", "Graphics/Frames", "Graphics/Codecs", "Transport/Protocol"],
+        ["Transport/Channels"] = ["Contracts", "Graphics/Frames", "Transport/Protocol", "Graphics/Rendering"],
+        ["Transport/Connection"] = ["Contracts", "Graphics/Frames", "Transport/Protocol", "Graphics/Rendering", "Transport/Channels"],
+        ["Session"] = ["Contracts", "Graphics/Frames", "Transport/Protocol", "Graphics/Rendering", "Transport/Channels", "Transport/Connection"]
     };
+
+    private static string ResolveModule(string srcRoot, string filePath)
+    {
+        string[] parts = Path.GetRelativePath(srcRoot, filePath).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return parts[0] is "Transport" or "Graphics" && parts.Length >= 3
+            ? $"{parts[0]}/{parts[1]}"
+            : parts[0];
+    }
 
     [TestMethod]
     public void ReferencesFollowModuleBoundariesAndHaveNoUnexpectedCycles()
@@ -27,6 +37,10 @@ public sealed class ArchitectureTests
             root = root.Parent;
         Assert.IsNotNull(root);
         var src = Path.Combine(root.FullName, "src");
+        Assert.IsEmpty(Directory.GetFiles(src, "*.cs", SearchOption.TopDirectoryOnly));
+        CollectionAssert.AreEquivalent(
+            TopLevelDomains,
+            Directory.GetDirectories(src).Select(Path.GetFileName).ToArray());
         var options = new CSharpParseOptions(LanguageVersion.Preview);
         var trees = Directory.EnumerateFiles(src, "*.cs", SearchOption.AllDirectories)
             .Select(path => CSharpSyntaxTree.ParseText(File.ReadAllText(path), options, path)).ToArray();
@@ -63,7 +77,7 @@ public sealed class ArchitectureTests
                 .Single(d => d.Parent is BaseNamespaceDeclarationSyntax && d is BaseTypeDeclarationSyntax or DelegateDeclarationSyntax);
             var owner = (INamedTypeSymbol)model.GetDeclaredSymbol(declaration)!;
             string name = owner.ToDisplayString();
-            string module = Path.GetRelativePath(src, tree.FilePath).Split(Path.DirectorySeparatorChar)[0];
+            string module = ResolveModule(src, tree.FilePath);
             Assert.IsTrue(Allowed.ContainsKey(module), tree.FilePath);
             Assert.AreEqual(owner.Name, Path.GetFileName(tree.FilePath).Split('.')[0], tree.FilePath);
             Assert.IsLessThanOrEqualTo(500, File.ReadLines(tree.FilePath).Count(), tree.FilePath);

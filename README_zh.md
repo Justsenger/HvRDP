@@ -76,14 +76,10 @@ if (await Task.WhenAny(ready.Task, Task.Delay(TimeSpan.FromSeconds(10))) == read
 HvRDP.slnx
 src/
   HvRDP.csproj
-  Contracts/      HvRDP 命名空间下的公开契约
-  Session/        公开会话、持久端点、输入与重连决策
-  Connection/     单次连接、握手、收包路由与有序写入
-  Protocol/       分帧、协商、激活、许可、输入与图形更新
-  Channels/       静态与动态通道、显示控制、音频与剪贴板
-  Codecs/         位图、ClearCodec、NSCodec 与 RemoteFX 软件解码
-  Graphics/       传统图形更新、表面状态、D3D11 视频与帧发布
-  Frames/         共用 CPU 帧合成、帧租约与几何运算
+  Contracts/      对外公开契约、配置选项、帧对象与各功能端点接口
+  Session/        会话总控、持久端点生命周期与断线/切画质重连决策
+  Transport/      宿主 VMMS 连接、RDP 协议编解码与各静态/动态虚拟通道
+  Graphics/       CPU 软件编解码库、D3D11 硬件解码合成管线与公共帧交付池
 tests/
   HvRDP.Tests.csproj
   Unit/           离线单元测试、协议回放、编解码比对与边界健壮性测试
