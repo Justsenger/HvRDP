@@ -18,11 +18,14 @@ internal sealed partial class CliprdrChannel
             throw new ArgumentOutOfRangeException(nameof(files), $"File count must be in [1..{HvRdpLimits.MaxFileDescriptorEntries}].");
 
         var normalized = new HvRdpFileDescriptor[files.Count];
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < files.Count; i++)
         {
             HvRdpFileDescriptor entry = files[i] ?? throw new ArgumentException("File descriptor entry cannot be null.", nameof(files));
             if (!TryNormalizeSafeRelativePath(entry.RelativePath, entry.IsDirectory, out string cleanRelPath))
                 throw new ArgumentException($"Unsafe or invalid relative clipboard path '{entry.RelativePath}'.", nameof(files));
+            if (!seenPaths.Add(cleanRelPath))
+                throw new ArgumentException($"Duplicate normalized relative clipboard path '{cleanRelPath}'.", nameof(files));
             if (entry.FileSize is < 0)
                 throw new ArgumentOutOfRangeException(nameof(files), "FileSize cannot be negative.");
 
@@ -174,8 +177,8 @@ internal sealed partial class CliprdrChannel
     {
         if (offset < 0)
             throw new ArgumentOutOfRangeException(nameof(offset), "Offset must be non-negative.");
-        if (count < 0 || count > HvRdpLimits.MaxFileChunkBytes)
-            throw new ArgumentOutOfRangeException(nameof(count), $"Requested chunk count must be in [0..{HvRdpLimits.MaxFileChunkBytes}].");
+        if (count < 0 || count > HvRdpLimits.MaxFileChunkBytes || count > long.MaxValue - offset)
+            throw new ArgumentOutOfRangeException(nameof(count), $"Requested chunk count must be in [0..{HvRdpLimits.MaxFileChunkBytes}] and within Int64 range.");
 
         return IssueRemoteFileContentsRequestAsync(
             epoch,
@@ -235,7 +238,9 @@ internal sealed partial class CliprdrChannel
         if (stem.Equals("CON", StringComparison.OrdinalIgnoreCase) ||
             stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
             stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) ||
-            stem.Equals("NUL", StringComparison.OrdinalIgnoreCase))
+            stem.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("CONIN$", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("CONOUT$", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
@@ -321,6 +326,7 @@ internal sealed partial class CliprdrChannel
             return false;
 
         entries = new List<HvRdpFileDescriptor>((int)cItems);
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (uint i = 0; i < cItems; i++)
         {
             ReadOnlySpan<byte> slot = body.Slice(4 + (int)i * HvRdpLimits.FileDescriptorEntryBytes, HvRdpLimits.FileDescriptorEntryBytes);
@@ -331,6 +337,11 @@ internal sealed partial class CliprdrChannel
             string rawName = DecodeNullTerminatedUtf16(slot.Slice(72, 520));
             if (!TryNormalizeSafeRelativePath(rawName, isDir, out string safePath))
                 return false;
+            if (!seenPaths.Add(safePath))
+            {
+                if (!TryDisambiguateSafePath(safePath, isDir, seenPaths, out safePath))
+                    return false;
+            }
 
             long? size = null;
             if (!isDir && (flags & FdFileSize) != 0)
@@ -358,5 +369,28 @@ internal sealed partial class CliprdrChannel
         }
 
         return true;
+    }
+
+    private static bool TryDisambiguateSafePath(string safePath, bool isDir, HashSet<string> seenPaths, out string uniquePath)
+    {
+        int sep = safePath.LastIndexOf('\\');
+        string dir = sep >= 0 ? safePath[..(sep + 1)] : string.Empty;
+        string leaf = sep >= 0 ? safePath[(sep + 1)..] : safePath;
+        int dot = isDir ? -1 : leaf.LastIndexOf('.');
+        string stem = dot > 0 ? leaf[..dot] : leaf;
+        string ext = dot > 0 ? leaf[dot..] : string.Empty;
+        for (int n = 2; n <= HvRdpLimits.MaxFileDescriptorEntries + 1; n++)
+        {
+            string candidate = $"{dir}{stem} ({n}){ext}";
+            if (candidate.Length >= 260)
+                break;
+            if (seenPaths.Add(candidate))
+            {
+                uniquePath = candidate;
+                return true;
+            }
+        }
+        uniquePath = string.Empty;
+        return false;
     }
 }

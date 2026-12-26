@@ -20,6 +20,12 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
     internal ConnectionRun Run => _run;
     internal SessionGraphics Graphics { get; }
 
+    static SessionRuntime()
+    {
+        // Pre-warm System.Runtime.Numerics assembly before steady-state reconnect loops.
+        _ = System.Numerics.BigInteger.Zero;
+    }
+
     internal SessionRuntime(HvRdpSessionOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -28,7 +34,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         _desktop = new(options);
         _run = new(_desktop.Initial, _stopCts.Token);
         _quality = (int)options.Quality;
-        _compositor = new FrameCompositor(options.NativeCursorMode);
+        _compositor = new FrameCompositor(options.NativeCursorMode, SignalDispatcher);
         _inputSink = new InputSinkImpl(this);
         Graphics = new(options, _compositor, SignalDispatcher, RecordObservedCodecMaskInternal, PresentDesktop);
         InitializeEndpoints();
@@ -153,8 +159,9 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
 
     private async Task StopAndDisposeAsync()
     {
-        if (Volatile.Read(ref _pointerActivity) != 0 && Volatile.Read(ref _connected) != 0 &&
-            _run.Outbound.TryEnqueue(new() { Kind = OutboundItem.Operation.ReleasePointers }))
+        if (Volatile.Read(ref _connected) != 0 &&
+            (Volatile.Read(ref _pointerActivity) != 0 || _run.Outbound.Count > 0) &&
+            _run.Outbound.RequestDrainAndRelease())
         {
             try { await _released.Task.WaitAsync(TimeSpan.FromMilliseconds(150)).ConfigureAwait(false); }
             catch (TimeoutException) { }
@@ -238,7 +245,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
 
     internal void OnLoginCompletedInternal()
     {
-        if (Volatile.Read(ref _connected) == 0) return;
+        if (Volatile.Read(ref _connected) == 0 || Interlocked.Exchange(ref _run.LoginDispatched, 1) != 0) return;
         _dispChannel?.OnLoginCompleted();
         EventDispatch.Raise(LoginCompleted);
     }

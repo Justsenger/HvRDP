@@ -242,9 +242,9 @@ internal static partial class RdpActivationAndPdu
             return false;
 
         ushort numCaps = BinaryPrimitives.ReadUInt16LittleEndian(capsArea[0..2]);
-        ReadOnlySpan<byte> cursor = capsArea[4..];
-        if (lenCaps >= 4 && lenCaps - 4 <= cursor.Length)
-            cursor = cursor[..(lenCaps - 4)];
+        if (lenCaps < 4 || lenCaps > capsArea.Length)
+            return false;
+        ReadOnlySpan<byte> cursor = capsArea.Slice(4, lenCaps - 4);
 
         int desktopW = 0;
         int desktopH = 0;
@@ -260,7 +260,8 @@ internal static partial class RdpActivationAndPdu
         ushort serverLargePtrFlags = 0;
         uint serverMultifragMax = 0;
 
-        for (int i = 0; i < numCaps && !cursor.IsEmpty; i++)
+        int parsedCaps = 0;
+        for (int i = 0; i < numCaps && !cursor.IsEmpty; i++, parsedCaps++)
         {
             if (cursor.Length < 4)
                 return false;
@@ -324,7 +325,7 @@ internal static partial class RdpActivationAndPdu
             }
         }
 
-        if (desktopW > HvRdpLimits.MaxSurfaceDimension || desktopH > HvRdpLimits.MaxSurfaceDimension)
+        if (parsedCaps != numCaps || desktopW > HvRdpLimits.MaxSurfaceDimension || desktopH > HvRdpLimits.MaxSurfaceDimension)
             return false;
 
         info = new DemandActiveInfo(

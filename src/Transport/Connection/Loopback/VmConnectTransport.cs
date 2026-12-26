@@ -209,6 +209,7 @@ internal sealed class VmConnectTransport : IAsyncDisposable
         var innerOptions = new SslClientAuthenticationOptions
         {
             TargetHost = HvRdpLimits.LoopbackHost,
+            AllowTlsResume = false,
             EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
             RemoteCertificateValidationCallback = static (_, cert, chain, _) =>
@@ -288,6 +289,6 @@ internal sealed class VmConnectTransport : IAsyncDisposable
             try { await _networkStream.DisposeAsync().ConfigureAwait(false); } catch { }
         }
         try { _socket?.Dispose(); } catch { }
-        Writer.Dispose();
+        await Writer.DisposeAsync().ConfigureAwait(false);
     }
 }

@@ -94,7 +94,8 @@ internal static class RdpHandshake
                 {
                     await JoinMcsChannelAsync(transport, recvState, userChannelId, userChannelId, hsToken).ConfigureAwait(false);
                     await JoinMcsChannelAsync(transport, recvState, userChannelId, ioChannelId, hsToken).ConfigureAwait(false);
-                    foreach (ushort chId in gccResp.StaticChannelIds)
+                    ushort[] boundIds = staticMux.BoundChannelIds.ToArray();
+                    foreach (ushort chId in boundIds)
                     {
                         if (chId != 0 && chId != ioChannelId && chId != userChannelId)
                             await JoinMcsChannelAsync(transport, recvState, userChannelId, chId, hsToken).ConfigureAwait(false);
@@ -102,7 +103,7 @@ internal static class RdpHandshake
                     if (messageChannelId != 0 &&
                         messageChannelId != ioChannelId &&
                         messageChannelId != userChannelId &&
-                        Array.IndexOf(gccResp.StaticChannelIds, messageChannelId) < 0)
+                        !staticMux.IsChannelBound(messageChannelId))
                     {
                         await JoinMcsChannelAsync(transport, recvState, userChannelId, messageChannelId, hsToken).ConfigureAwait(false);
                     }

@@ -231,7 +231,7 @@ internal sealed partial class CliprdrChannel
                 if (formats.Count > 1024)
                     return false;
             }
-            return true;
+            return s.IsEmpty;
         }
 
         while (s.Length >= 4)
@@ -257,7 +257,7 @@ internal sealed partial class CliprdrChannel
                 return false;
         }
 
-        return true;
+        return s.IsEmpty;
     }
 
     private static string DecodeNullTerminatedUtf16(ReadOnlySpan<byte> bytes)

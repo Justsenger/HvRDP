@@ -82,12 +82,13 @@ internal sealed partial class CliprdrChannel : IStaticChannelHandler, IHvRdpClip
 
     private readonly record struct PendingRemoteRequest(RemoteRequestTarget Target, uint FormatId, uint AdvertisementGeneration);
 
-    private sealed class PendingRemoteFileOperation(uint epoch, uint flags, uint lockId, int limit, TaskCompletionSource<byte[]> tcs)
+    private sealed class PendingRemoteFileOperation(uint epoch, uint flags, uint lockId, int limit, long? declaredSize, TaskCompletionSource<byte[]> tcs)
     {
         public uint Epoch { get; } = epoch;
         public uint LockId { get; } = lockId;
         public bool Locked => LockId != 0;
         public int Limit { get; } = limit;
+        public long? DeclaredSize { get; } = declaredSize;
         public uint Flags { get; } = flags;
         public TaskCompletionSource<byte[]> Tcs { get; } = tcs;
     }

@@ -139,6 +139,13 @@ internal sealed partial class SessionRuntime
                         break;
                 }
             }
+
+            if (!cancellationToken.IsCancellationRequested && run.Outbound.TryConsumeDrainRequest())
+            {
+                await ReleaseAsync().ConfigureAwait(false);
+                _released.TrySetResult();
+                return;
+            }
         }
     }
 }

@@ -22,6 +22,7 @@ internal sealed class OutboundQueue : IDisposable, IValueTaskSource<bool>
     private int _head;
     private int _count;
     private int _queuedPayloadBytes;
+    private bool _drainRequested;
     private bool _closed;
 
     public int Count
@@ -189,12 +190,33 @@ internal sealed class OutboundQueue : IDisposable, IValueTaskSource<bool>
         }
     }
 
+    internal bool RequestDrainAndRelease()
+    {
+        lock (_gate)
+        {
+            if (_closed) return false;
+            _drainRequested = true;
+            WakeReaderLocked();
+            return true;
+        }
+    }
+
+    internal bool TryConsumeDrainRequest()
+    {
+        lock (_gate)
+        {
+            if (!_drainRequested || _count != 0) return false;
+            _drainRequested = false;
+            return true;
+        }
+    }
+
     public ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken)
     {
         lock (_gate)
         {
             if (_reading) throw new InvalidOperationException("Only one outbound reader is supported.");
-            if (_count != 0) return new(true);
+            if (_count != 0 || _drainRequested) return new(true);
             if (_closed) return new(false);
             if (cancellationToken.IsCancellationRequested) return ValueTask.FromCanceled<bool>(cancellationToken);
             _signal.Reset();
@@ -263,6 +285,7 @@ internal sealed class OutboundQueue : IDisposable, IValueTaskSource<bool>
     {
         Array.Clear(_ring);
         _head = _count = _queuedPayloadBytes = 0;
+        _drainRequested = false;
     }
 
     public void Close()

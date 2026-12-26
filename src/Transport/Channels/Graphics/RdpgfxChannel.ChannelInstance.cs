@@ -94,6 +94,7 @@ internal sealed partial class RdpgfxChannel
                 case CmdCapsReset:
                     _confirmedVersion = 0u;
                     _confirmedFlags = 0u;
+                    _frameStartTickMs = 0;
                     _owner._pipeline.DropAllSurfacesAndCache();
                     _owner._onCapsUpdated(0u, false);
                     AdvertiseCapabilities();
@@ -200,8 +201,8 @@ internal sealed partial class RdpgfxChannel
 
             uint version = BinaryPrimitives.ReadUInt32LittleEndian(body[0..4]);
             uint dataLen = BinaryPrimitives.ReadUInt32LittleEndian(body[4..8]);
-            if (dataLen > body.Length - 8)
-                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "RDPGFX_CAPS_CONFIRM_PDU capsDataLength exceeds PDU.");
+            if (dataLen != (uint)(body.Length - 8))
+                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "RDPGFX_CAPS_CONFIRM_PDU capsDataLength mismatch.");
 
             uint flags = dataLen >= 4 ? BinaryPrimitives.ReadUInt32LittleEndian(body[8..12]) : 0u;
 
@@ -266,6 +267,7 @@ internal sealed partial class RdpgfxChannel
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Invalid dimensions or monitorCount in RDPGFX_RESET_GRAPHICS_PDU.");
             }
 
+            _frameStartTickMs = 0;
             if (!_owner._pipeline.ResetGraphics((int)width, (int)height, (ulong)Environment.TickCount64))
                 throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, $"ResetGraphics({width}x{height}) exceeded desktop limits.");
 
@@ -297,6 +299,8 @@ internal sealed partial class RdpgfxChannel
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Truncated RDPGFX_END_FRAME_PDU.");
 
             uint frameId = BinaryPrimitives.ReadUInt32LittleEndian(body[0..4]);
+            ulong startTick = _frameStartTickMs;
+            _frameStartTickMs = 0;
             ulong endStart = (ulong)Environment.TickCount64;
             uint totalDecoded = _owner._pipeline.EndFrame(frameId, endStart);
             ulong endFinish = (ulong)Environment.TickCount64;
@@ -312,7 +316,7 @@ internal sealed partial class RdpgfxChannel
             // Send RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU on RDPGFX 10.0 / 10.2+ (not 10.1 or 8.x)
             if (_confirmedVersion >= RdpgfxCapVersions.V100 && _confirmedVersion != RdpgfxCapVersions.V101)
             {
-                ulong diffSe = _frameStartTickMs != 0 && endFinish >= _frameStartTickMs ? (endFinish - _frameStartTickMs) : 0;
+                ulong diffSe = startTick != 0 && endFinish >= startTick ? (endFinish - startTick) : 0;
                 if (diffSe > 65000)
                     diffSe = 0;
                 ulong diffEdr = endFinish >= endStart ? Math.Min(65000UL, endFinish - endStart) : 0;
@@ -320,7 +324,7 @@ internal sealed partial class RdpgfxChannel
                 Span<byte> qoe = stackalloc byte[20];
                 WriteHeader(qoe, CmdQoeFrameAcknowledge, 0, 20u);
                 BinaryPrimitives.WriteUInt32LittleEndian(qoe[8..12], frameId);
-                BinaryPrimitives.WriteUInt32LittleEndian(qoe[12..16], (uint)(_frameStartTickMs % uint.MaxValue));
+                BinaryPrimitives.WriteUInt32LittleEndian(qoe[12..16], unchecked((uint)startTick));
                 BinaryPrimitives.WriteUInt16LittleEndian(qoe[16..18], (ushort)diffSe);
                 BinaryPrimitives.WriteUInt16LittleEndian(qoe[18..20], (ushort)diffEdr);
                 _send(qoe);

@@ -10,7 +10,7 @@ internal sealed unsafe partial class FrameCompositor : IDisposable
     private readonly object _captureGate = new();
     private readonly object _frontGate = new();
     private readonly object _cursorGate = new();
-    private readonly FrameLeasePool _pool = new();
+    private readonly FrameLeasePool _pool;
 
     private FrameBufferSlot? _pending;
     private FrameBufferSlot? _front;
@@ -50,8 +50,9 @@ internal sealed unsafe partial class FrameCompositor : IDisposable
         lock (_frontGate) _surfaceFrameOpen = open;
     }
 
-    public FrameCompositor(bool initialNativeCursorMode = true)
+    public FrameCompositor(bool initialNativeCursorMode = true, Action? onSlotAvailable = null)
     {
+        _pool = new FrameLeasePool(onSlotAvailable);
         _nativeCursorMode = initialNativeCursorMode ? 1 : 0;
         _pending = _pool.TryTakeSlot() ?? throw new OutOfMemoryException("Failed to initialize pending frame slot.");
     }

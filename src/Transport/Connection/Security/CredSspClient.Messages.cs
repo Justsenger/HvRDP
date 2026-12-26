@@ -139,16 +139,16 @@ internal sealed unsafe partial class CredSspClient
                 case 1: // negoTokens [1] NegoData
                     if (!inner.TryReadSequence(out var negoSeq) || inner.HasData)
                         return false;
-                    if (negoSeq.HasData)
+                    while (negoSeq.HasData)
                     {
-                        if (!negoSeq.TryReadSequence(out var itemSeq))
-                            return false;
-                        if (!itemSeq.TryReadContextExplicit(0, out var tokCtx) ||
-                            !tokCtx.TryReadOctetString(out var tokBytes))
+                        if (!negoSeq.TryReadSequence(out var itemSeq) ||
+                            !itemSeq.TryReadContextExplicit(0, out var tokCtx) ||
+                            !tokCtx.TryReadOctetString(out var tokBytes) ||
+                            tokCtx.HasData || itemSeq.HasData)
                         {
                             return false;
                         }
-                        negoToken = tokBytes.ToArray();
+                        negoToken ??= tokBytes.ToArray();
                     }
                     break;
 

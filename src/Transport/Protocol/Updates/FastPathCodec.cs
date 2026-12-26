@@ -187,6 +187,8 @@ internal sealed partial class FastPathCodec
         else
         {
             totalLen = 3 + eventsPayload.Length;
+            if (totalLen > 0x7FFF)
+                throw new ArgumentOutOfRangeException(nameof(eventsPayload), totalLen, "Fast-Path frame length cannot exceed 32767 bytes.");
             byte[] pdu = new byte[totalLen];
             pdu[0] = (byte)(numEvents << 2);
             BinaryPrimitives.WriteUInt16BigEndian(pdu.AsSpan(1, 2), (ushort)(0x8000 | totalLen));

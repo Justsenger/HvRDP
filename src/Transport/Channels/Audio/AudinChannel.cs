@@ -32,6 +32,7 @@ internal sealed class AudinChannel : ISingleInstanceChannel, IDynamicChannelInst
     private bool _isOpen;
     private bool _deviceOpenedByServer;
     private bool _lastPublishedAvailable;
+    private HvRdpAudioFormat? _lastPublishedFormat;
 
     private uint _generation;
 
@@ -163,6 +164,7 @@ internal sealed class AudinChannel : ISingleInstanceChannel, IDynamicChannelInst
         if (!format.IsValid ||
             pcmBytes.IsEmpty ||
             pcmBytes.Length > HvRdpLimits.MaxAudioPacketBytes ||
+            pcmBytes.Length > HvRdpLimits.MaxAudioInputQueueBytes ||
             pcmBytes.Length % format.BlockAlign != 0)
         {
             return false;
@@ -173,10 +175,12 @@ internal sealed class AudinChannel : ISingleInstanceChannel, IDynamicChannelInst
             if (!IsAvailableLocked || _activeFormat != format)
                 return false;
 
-            if (_outboundQueue.Count >= HvRdpLimits.MaxAudioInputQueueCount ||
-                _outboundBytes + pcmBytes.Length > HvRdpLimits.MaxAudioInputQueueBytes)
+            while (_outboundQueue.Count > 0 &&
+                   (_outboundQueue.Count >= HvRdpLimits.MaxAudioInputQueueCount ||
+                    _outboundBytes + pcmBytes.Length > HvRdpLimits.MaxAudioInputQueueBytes))
             {
-                return false;
+                var dropped = _outboundQueue.Dequeue();
+                _outboundBytes -= dropped.Pdu.Length - 1;
             }
 
             byte[] dataPdu = new byte[1 + pcmBytes.Length];
@@ -301,16 +305,24 @@ internal sealed class AudinChannel : ISingleInstanceChannel, IDynamicChannelInst
 
         byte[] formatsPdu = BuildClientFormatsPdu(supported);
         Action<ReadOnlySpan<byte>>? sender;
+        uint gen;
         lock (_gate)
         {
             _clientFormats = supported.ToArray();
             sender = _sendCallback;
+            gen = _generation;
         }
 
         if (sender is not null)
         {
             sender([MsgSndinDataIncoming]);
-            sender(formatsPdu);
+            bool stillActive;
+            lock (_gate)
+            {
+                stillActive = _isOpen && _generation == gen && ReferenceEquals(_sendCallback, sender);
+            }
+            if (stillActive)
+                sender(formatsPdu);
         }
     }
 
@@ -325,10 +337,11 @@ internal sealed class AudinChannel : ISingleInstanceChannel, IDynamicChannelInst
         Action<ReadOnlySpan<byte>>? sender;
         bool signal = false;
         uint openHResult;
+        uint gen;
 
         lock (_gate)
         {
-            _generation++;
+            gen = ++_generation;
             _outboundQueue.Clear();
             _outboundBytes = 0;
             sender = _sendCallback;
@@ -351,18 +364,26 @@ internal sealed class AudinChannel : ISingleInstanceChannel, IDynamicChannelInst
 
         if (sender is not null)
         {
+            bool stillActive = true;
             if (openHResult == 0u)
             {
                 Span<byte> fmtChange = stackalloc byte[5];
                 fmtChange[0] = MsgSndinFormatChange;
                 BinaryPrimitives.WriteUInt32LittleEndian(fmtChange[1..5], initialFormat);
                 sender(fmtChange);
+                lock (_gate)
+                {
+                    stillActive = _isOpen && _generation == gen && ReferenceEquals(_sendCallback, sender);
+                }
             }
 
-            Span<byte> openReply = stackalloc byte[5];
-            openReply[0] = MsgSndinOpenReply;
-            BinaryPrimitives.WriteUInt32LittleEndian(openReply[1..5], openHResult);
-            sender(openReply);
+            if (stillActive)
+            {
+                Span<byte> openReply = stackalloc byte[5];
+                openReply[0] = MsgSndinOpenReply;
+                BinaryPrimitives.WriteUInt32LittleEndian(openReply[1..5], openHResult);
+                sender(openReply);
+            }
         }
 
         if (signal)
@@ -376,6 +397,7 @@ internal sealed class AudinChannel : ISingleInstanceChannel, IDynamicChannelInst
 
         uint newFormat = BinaryPrimitives.ReadUInt32LittleEndian(body[0..4]);
         Action<ReadOnlySpan<byte>>? sender = null;
+        bool signal;
 
         lock (_gate)
         {
@@ -387,6 +409,7 @@ internal sealed class AudinChannel : ISingleInstanceChannel, IDynamicChannelInst
             _outboundQueue.Clear();
             _outboundBytes = 0;
             sender = _sendCallback;
+            signal = UpdateAvailabilityLocked();
         }
 
         if (sender is not null)
@@ -396,6 +419,9 @@ internal sealed class AudinChannel : ISingleInstanceChannel, IDynamicChannelInst
             BinaryPrimitives.WriteUInt32LittleEndian(ack[1..5], newFormat);
             sender(ack);
         }
+
+        if (signal)
+            _signalDispatcher();
     }
 
     private static byte[] BuildClientFormatsPdu(List<RdpsndChannel.NegotiatedWireAudioFormat> formats)
@@ -429,10 +455,12 @@ internal sealed class AudinChannel : ISingleInstanceChannel, IDynamicChannelInst
     private bool UpdateAvailabilityLocked()
     {
         bool current = IsAvailableLocked;
-        if (current == _lastPublishedAvailable)
+        HvRdpAudioFormat? currentFmt = current ? _activeFormat : null;
+        if (current == _lastPublishedAvailable && currentFmt == _lastPublishedFormat)
             return false;
 
         _lastPublishedAvailable = current;
+        _lastPublishedFormat = currentFmt;
         _pendingAvailabilityEvents.Enqueue(current);
         return true;
     }

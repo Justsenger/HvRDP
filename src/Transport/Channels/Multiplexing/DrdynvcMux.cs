@@ -24,11 +24,12 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
 
     private const int MaxOpenDynamicChannels = 64;
 
-    private sealed class ActiveDvc(uint id, string name, IDynamicChannelInstance instance)
+    private sealed class ActiveDvc(uint id, string name, IDynamicChannelInstance instance, ulong token)
     {
         public uint Id { get; } = id;
         public string Name { get; } = name;
         public IDynamicChannelInstance Instance { get; } = instance;
+        public ulong Token { get; } = token;
         public ZgfxDecompressor Decompressor { get; } = new();
         public byte[]? ReassemblyBuffer;
         public int DeclaredLength;
@@ -36,10 +37,13 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
         public bool InReassembly;
     }
 
+    [ThreadStatic] internal static (uint Id, ulong Token) CurrentDynamicWrite;
     private readonly Dictionary<string, IDynamicChannelListener> _listeners = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, ActiveDvc> _channels = new();
     private readonly StaticChannelMux _staticMux;
-    internal Action<ushort, uint, byte[]>? EnqueueMessage { get; init; }
+    internal Action<ushort, uint, ulong, byte[]>? EnqueueMessage { get; init; }
+    private long _nextToken;
+    internal bool IsBindingActive(uint id, ulong token) => _channels.TryGetValue(id, out var dvc) && dvc.Token == token;
     private readonly IHvRdpPacketTap? _packetTap;
     private ushort _staticChannelId;
     private ushort _negotiatedVersion = 3;
@@ -135,7 +139,9 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
         }
     }
 
-    public void SendDynamicData(uint dynamicChannelId, ReadOnlySpan<byte> payload)
+    public void SendDynamicData(uint dynamicChannelId, ReadOnlySpan<byte> payload) => SendDynamicData(dynamicChannelId, payload, 0);
+
+    private void SendDynamicData(uint dynamicChannelId, ReadOnlySpan<byte> payload, ulong bindingToken)
     {
         if (_staticChannelId == 0)
             return;
@@ -153,7 +159,10 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
             packet[0] = (byte)((CmdData << 4) | cbId);
             idBuf[..idBytes].CopyTo(packet[1..]);
             payload.CopyTo(packet[(1 + idBytes)..]);
-            _staticMux.SendChannelPdu(_staticChannelId, packet);
+            var prev = CurrentDynamicWrite;
+            CurrentDynamicWrite = (dynamicChannelId, bindingToken);
+            try { _staticMux.SendChannelPdu(_staticChannelId, packet); }
+            finally { CurrentDynamicWrite = prev; }
             return;
         }
 
@@ -161,7 +170,7 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
         var message = payload.ToArray();
         ushort binding = _staticChannelId;
         if (EnqueueMessage is { } enqueue)
-            enqueue(binding, dynamicChannelId, message);
+            enqueue(binding, dynamicChannelId, bindingToken, message);
         else
             foreach (var fragment in Fragment(dynamicChannelId, message))
                 _staticMux.SendChannelPdu(binding, fragment);
@@ -261,10 +270,11 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
         }
         else if (_listeners.TryGetValue(channelName, out IDynamicChannelListener? listener))
         {
-            IDynamicChannelInstance? inst = listener.AcceptChannel(channelId, data => SendDynamicData(channelId, data));
+            ulong token = (ulong)Interlocked.Increment(ref _nextToken);
+            IDynamicChannelInstance? inst = listener.AcceptChannel(channelId, data => SendDynamicData(channelId, data, token));
             if (inst is not null)
             {
-                accepted = new ActiveDvc(channelId, channelName, inst);
+                accepted = new ActiveDvc(channelId, channelName, inst, token);
                 _channels[channelId] = accepted;
                 creationStatus = 0; // STATUS_SUCCESS
             }
@@ -310,6 +320,24 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
                 throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, $"ZGFX decompression failed on DVC '{dvc.Name}' DATA_FIRST_COMPRESSED.");
         }
 
+        int declaredLen = (int)totalLength;
+        if (chunk.Length > declaredLen)
+            throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"DVC '{dvc.Name}' first fragment ({chunk.Length}) exceeds declared total ({declaredLen}).");
+
+        if (chunk.Length == declaredLen)
+        {
+            if (dvc.InReassembly)
+            {
+                dvc.InReassembly = false;
+                _activeReassemblyCount = Math.Max(0, _activeReassemblyCount - 1);
+            }
+            dvc.DeclaredLength = declaredLen;
+            dvc.ReceivedLength = 0;
+            _packetTap?.OnPacket(HvRdpPacketDirection.Inbound, HvRdpPacketLayer.DynamicChannel, dvc.Name, chunk);
+            dvc.Instance.OnDataReceived(chunk);
+            return;
+        }
+
         if (!dvc.InReassembly)
         {
             if (_activeReassemblyCount >= HvRdpLimits.MaxConcurrentDvcReassemblies)
@@ -318,20 +346,8 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
             _activeReassemblyCount++;
         }
 
-        dvc.DeclaredLength = (int)totalLength;
+        dvc.DeclaredLength = declaredLen;
         dvc.ReceivedLength = 0;
-
-        if (chunk.Length > dvc.DeclaredLength)
-            throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"DVC '{dvc.Name}' first fragment ({chunk.Length}) exceeds declared total ({dvc.DeclaredLength}).");
-
-        if (chunk.Length == dvc.DeclaredLength)
-        {
-            dvc.InReassembly = false;
-            _activeReassemblyCount = Math.Max(0, _activeReassemblyCount - 1);
-            _packetTap?.OnPacket(HvRdpPacketDirection.Inbound, HvRdpPacketLayer.DynamicChannel, dvc.Name, chunk);
-            dvc.Instance.OnDataReceived(chunk);
-            return;
-        }
 
         if (dvc.ReassemblyBuffer is null || dvc.ReassemblyBuffer.Length < dvc.DeclaredLength)
             dvc.ReassemblyBuffer = new byte[dvc.DeclaredLength];
@@ -405,23 +421,10 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
     {
         switch (preferredCbId & 0x03)
         {
-            case 0 when value <= 0xFF:
-                destination[0] = (byte)value;
-                bytesWritten = 1;
-                return 0;
-
-            case 1 when value <= 0xFFFF:
-                BinaryPrimitives.WriteUInt16LittleEndian(destination[0..2], (ushort)value);
-                bytesWritten = 2;
-                return 1;
-
-            case 2:
-                BinaryPrimitives.WriteUInt32LittleEndian(destination[0..4], value);
-                bytesWritten = 4;
-                return 2;
-
-            default:
-                return WriteVariableUInt(destination, value, out bytesWritten);
+            case 0 when value <= 0xFF: destination[0] = (byte)value; bytesWritten = 1; return 0;
+            case 1 when value <= 0xFFFF: BinaryPrimitives.WriteUInt16LittleEndian(destination[0..2], (ushort)value); bytesWritten = 2; return 1;
+            case 2: BinaryPrimitives.WriteUInt32LittleEndian(destination[0..4], value); bytesWritten = 4; return 2;
+            default: return WriteVariableUInt(destination, value, out bytesWritten);
         }
     }
 

@@ -49,6 +49,9 @@ internal static class RfxMathPrimitives
 
     public static void AddInPlace(Span<short> dst, ReadOnlySpan<short> current)
     {
+        if (current.Length < dst.Length) throw new ArgumentException("Truncated coefficient history.");
+        Span<short> cur = System.Runtime.InteropServices.MemoryMarshal.CreateSpan(
+            ref System.Runtime.InteropServices.MemoryMarshal.GetReference(current), dst.Length);
         int i = 0;
         if (Vector128.IsHardwareAccelerated)
         {
@@ -56,19 +59,21 @@ internal static class RfxMathPrimitives
             {
                 Vector128<short> a = Vector128.Create((ReadOnlySpan<short>)dst.Slice(i, 8));
                 Vector128<short> b = Vector128.Create(current.Slice(i, 8));
-                // 16-bit signed addition saturates to [INT16_MIN, INT16_MAX]
                 Vector128<int> lo = Vector128.WidenLower(a) + Vector128.WidenLower(b);
                 Vector128<int> hi = Vector128.WidenUpper(a) + Vector128.WidenUpper(b);
                 lo = Vector128.Min(Vector128.Max(lo, Vector128.Create((int)short.MinValue)), Vector128.Create((int)short.MaxValue));
                 hi = Vector128.Min(Vector128.Max(hi, Vector128.Create((int)short.MinValue)), Vector128.Create((int)short.MaxValue));
                 Vector128<short> res = Vector128.Narrow(lo, hi);
                 res.CopyTo(dst.Slice(i, 8));
-                res.CopyTo(System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(current), current.Length).Slice(i, 8));
+                res.CopyTo(cur.Slice(i, 8));
             }
         }
-
-        // Note: AddInPlace updates BOTH buffer and current in progressive_rfx_dwt_2d_decode!
-        // Handled explicitly via AddInPlaceDual below.
+        for (; i < dst.Length; i++)
+        {
+            short sum = (short)Math.Clamp(dst[i] + cur[i], short.MinValue, short.MaxValue);
+            dst[i] = sum;
+            cur[i] = sum;
+        }
     }
 
     public static void AddInPlaceDual(Span<short> buffer, Span<short> current)

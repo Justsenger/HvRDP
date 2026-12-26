@@ -60,16 +60,19 @@ internal static class ServerCertificate
 
                 if (keyLen <= 8 || keyLen > 2056 || 20UL + keyLen > (ulong)rsaBlob.Length)
                     return false;
-                if (bitLen < 512 || bitLen > 16384 || keyLen != (bitLen / 8u) + 8u || dataLen != (bitLen / 8u) - 1u)
+                if (bitLen < 512 || bitLen > 16384 || (bitLen & 7u) != 0 || keyLen != (bitLen / 8u) + 8u || dataLen != (bitLen / 8u) - 1u)
                     return false;
 
                 int modLen = (int)(keyLen - 8u);
                 ReadOnlySpan<byte> modLe = rsaBlob.Slice(20, modLen);
+                // Two (k/2)-bit primes yield a modulus >= 2^(k-2) (e.g. xrdp 0.9.24's 512-bit RSA1 cert has top byte 0x70).
+                if ((modLe[^1] & 0xC0) == 0)
+                    return false;
 
                 modulus = new BigInteger(modLe, isUnsigned: true, isBigEndian: false);
                 exponent = new BigInteger(pubExpLe, isUnsigned: true, isBigEndian: false);
                 modulusByteLength = modLen;
-                return modulus.Sign > 0 && exponent.Sign > 0 && !modulus.IsEven;
+                return modulus.Sign > 0 && !modulus.IsEven && exponent >= 3 && !exponent.IsEven;
             }
 
             case CertChainVersion2:

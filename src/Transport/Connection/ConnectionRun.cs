@@ -23,6 +23,7 @@ internal sealed class ConnectionRun : IAsyncDisposable
     internal int InputFlags;
     // 0 = idle, 1 = login awaiting dispatch, 2 = a frame was also presented before dispatch.
     internal int LoginPending;
+    internal int LoginDispatched;
     internal int ClassicWidth, ClassicHeight;
     internal uint Bandwidth, AverageRtt, BaseRtt;
     internal uint GraphicsVersion, ObservedCodecs;
@@ -75,10 +76,10 @@ internal sealed class ConnectionRun : IAsyncDisposable
             })) { EnqueueSmall = EnqueueSmall };
         Dynamic = new(Channels, options.PacketTap)
         {
-            EnqueueMessage = (id, dynamicId, bytes) => Enqueue(new()
+            EnqueueMessage = (id, dynamicId, bindingToken, bytes) => Enqueue(new()
             {
                 Kind = OutboundItem.Operation.DynamicChannelWrite, ChannelId = id,
-                DynamicId = dynamicId, Payload = bytes
+                DynamicId = dynamicId, DynamicBinding = bindingToken, Payload = bytes
             })
         };
         Channels.Register(Dynamic);
@@ -131,6 +132,11 @@ internal sealed class ConnectionRun : IAsyncDisposable
 
     private void Enqueue(OutboundItem item)
     {
+        if (item.DynamicBinding == 0 && DrdynvcMux.CurrentDynamicWrite is { Token: not 0 } dyn)
+        {
+            item.DynamicId = dyn.Id;
+            item.DynamicBinding = dyn.Token;
+        }
         if (!Outbound.TryEnqueue(item) && Volatile.Read(ref _disposed) == 0 && !Lifetime.IsCancellationRequested)
             throw new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, "Channel send queue is full.");
     }
@@ -138,7 +144,8 @@ internal sealed class ConnectionRun : IAsyncDisposable
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask WriteChannelAsync(OutboundItem item, CancellationToken token)
     {
-        if (item.ChannelId == 0) return;
+        if (item.ChannelId == 0 || (item.DynamicBinding != 0 && !Dynamic.IsBindingActive(item.DynamicId, item.DynamicBinding)))
+            return;
         if (item.InlineLength != 0)
         {
             item.Inline[..item.InlineLength].CopyTo(_chunk);
@@ -152,6 +159,8 @@ internal sealed class ConnectionRun : IAsyncDisposable
             int offset = 0;
             while (offset < bytes.Length)
             {
+                if (item.DynamicBinding != 0 && !Dynamic.IsBindingActive(item.DynamicId, item.DynamicBinding))
+                    return;
                 int length = DrdynvcMux.WriteFragment(item.DynamicId, bytes, ref offset, _chunk.AsSpan(8));
                 int count = StaticChannelMux.WriteChunk(_chunk.AsSpan(8, length), 0, false, _chunk);
                 await Write(_chunk.AsMemory(0, count)).ConfigureAwait(false);

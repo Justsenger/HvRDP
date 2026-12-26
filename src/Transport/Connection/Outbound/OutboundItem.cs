@@ -10,6 +10,7 @@ internal struct OutboundItem
     public int Height;
     public uint Scale;
     public uint DynamicId;
+    public ulong DynamicBinding;
     public bool Fragment;
     public bool ShowProtocol;
     public ushort ChannelId;

@@ -153,6 +153,20 @@ internal sealed partial class CliprdrChannel
             op.Tcs.TrySetException(new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Remote returned {data.Length} bytes for FILECONTENTS_SIZE."));
             return;
         }
+        if (op.Flags == FileContentsSize)
+        {
+            ulong reportedSize = BinaryPrimitives.ReadUInt64LittleEndian(data);
+            if (reportedSize > long.MaxValue)
+            {
+                op.Tcs.TrySetException(new HvRdpProtocolException(HvRdpErrorCode.QuotaExceeded, "Remote file size exceeds Int64.MaxValue."));
+                return;
+            }
+            if (op.DeclaredSize is long declared && (long)reportedSize > declared)
+            {
+                op.Tcs.TrySetException(new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Remote FILECONTENTS_SIZE ({reportedSize}) exceeds declared size ({declared})."));
+                return;
+            }
+        }
 
         op.Tcs.TrySetResult(data.ToArray());
     }
@@ -203,7 +217,7 @@ internal sealed partial class CliprdrChannel
 
             binding = _staticMux;
             generation = _connectionGeneration;
-            _pendingRemoteStreams[streamId] = new(epoch, dwFlags, lockId, requestedCount, tcs);
+            _pendingRemoteStreams[streamId] = new(epoch, dwFlags, lockId, requestedCount, _remoteFiles[fileIndex].FileSize, tcs);
             chId = _channelId;
 
             Span<byte> body = stackalloc byte[pin ? 28 : 24];

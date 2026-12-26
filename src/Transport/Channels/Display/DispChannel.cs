@@ -31,31 +31,18 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
     private readonly Func<(uint Version, bool ActiveHevc, bool Fallback2k)>? _graphicsMode;
 
     private Action<ReadOnlySpan<byte>>? _sendCallback;
-    private bool _isOpen;
-    private bool _capsReceived;
-    private bool _invalidCaps;
-    private uint _maxNumMonitors;
-    private uint _maxAreaFactorA;
-    private uint _maxAreaFactorB;
-
-    private bool _hasSentOnce;
-    private ulong _lastSendTickMs;
+    private bool _isOpen, _capsReceived, _invalidCaps, _hasSentOnce, _targetSent;
+    private uint _maxNumMonitors, _maxAreaFactorA, _maxAreaFactorB;
+    private ulong _lastSendTickMs, _bindGen, _emitGen, _maxCompletedGen;
     private enum Pending { None, Normal, NotReady }
     private Pending _pending;
-    private bool _replayed;
-    private bool _resetReplayed;
-    private bool _monitorReadyReplayed;
-    private bool _unconfirmedReplayed;
-    private bool _newBindingReady;
-    private bool _loggedIn;
-    private bool _desktopFrame;
-    private bool _implicitLayout;
-    private uint _lastScale;
-    private uint _confirmedScale;
+    private bool _replayed, _resetReplayed, _monitorReadyReplayed, _unconfirmedReplayed, _newBindingReady;
+    private bool _loggedIn, _desktopFrame, _implicitLayout;
+    private uint _lastScale, _confirmedScale;
     private (int Width, int Height, uint Scale)? _target;
-    private (int Width, int Height)? _lastSent;
-    private (int Width, int Height)? _lastResetSize;
-    private (int Width, int Height)? _confirmedSize;
+    private (int Width, int Height)? _lastSent, _lastResetSize, _confirmedSize;
+
+    internal bool HasImplicitTarget { get { lock (_gate) return _implicitLayout; } }
 
     internal ((int Width, int Height, uint Scale)? Target, (int Width, int Height)? LastSent) GetDesktopState()
     {
@@ -69,18 +56,16 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         {
             _pendingRejections.Clear();
             _target = (width, height, scale);
-            _lastSent = null;
-            _lastResetSize = null;
-            _confirmedSize = null;
+            _lastSent = _lastResetSize = _confirmedSize = null;
             _confirmedScale = 0;
             _pending = Pending.Normal;
             // The fitted activation size need not be the user's original request.
             _implicitLayout = true;
             _loggedIn = _desktopFrame = _replayed = _resetReplayed = _monitorReadyReplayed = _unconfirmedReplayed = _newBindingReady = false;
-            _isOpen = _capsReceived = false;
+            _isOpen = _capsReceived = _hasSentOnce = _targetSent = _invalidCaps = false;
             _sendCallback = null;
-            _hasSentOnce = _invalidCaps = false;
-            _lastSendTickMs = 0;
+            _lastSendTickMs = _emitGen = _maxCompletedGen = 0;
+            _bindGen++;
             _maxNumMonitors = _maxAreaFactorA = _maxAreaFactorB = 0;
         }
     }
@@ -104,6 +89,8 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         {
             _sendCallback = sendCallback;
             _newBindingReady = _invalidCaps = _hasSentOnce = _isOpen = _capsReceived = false;
+            _emitGen = _maxCompletedGen = 0;
+            _bindGen++;
         }
         return this;
     }
@@ -252,7 +239,13 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
 
     internal void RejectResize(uint errorCode)
     {
-        lock (_gate) RejectLocked(errorCode);
+        lock (_gate)
+        {
+            if (errorCode != ErrorNotReady && _lastSent is not null && !_targetSent && _target is not null)
+                _pendingRejections.Enqueue(errorCode);
+            else
+                RejectLocked(errorCode);
+        }
         _signalDispatcher();
     }
 
@@ -267,7 +260,11 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         else
         {
             _pending = Pending.None;
-            if (errorCode != ErrorNotReady) _target = null;
+            if (errorCode != ErrorNotReady)
+            {
+                _target = null;
+                _targetSent = false;
+            }
         }
     }
 
@@ -309,6 +306,7 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             }
             _implicitLayout = false;
             _target = requested;
+            _targetSent = false;
             _replayed = false;
             if (targetChanged)
                 _resetReplayed = _monitorReadyReplayed = _unconfirmedReplayed = false;
@@ -332,10 +330,11 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         Action<ReadOnlySpan<byte>>? sender;
         (int Width, int Height) size;
         uint scale;
+        ulong bindGen, gen;
         bool armWatchdog;
         lock (_gate)
         {
-            if (_pending == Pending.None && _loggedIn && _isOpen && _capsReceived && _hasSentOnce &&
+            if (_pending == Pending.None && _loggedIn && _isOpen && _capsReceived && _lastSent is not null &&
                 !_unconfirmedReplayed && _lastResetSize is not null && _target is { } unconfirmed)
             {
                 var expected = FitLocked(unconfirmed.Width, unconfirmed.Height);
@@ -367,6 +366,8 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             size = FitLocked(pending.Width, pending.Height);
             scale = pending.Scale;
             sender = _sendCallback;
+            bindGen = _bindGen;
+            gen = ++_emitGen;
             _lastSent = size;
             _lastScale = scale;
             if (_lastResetSize is null || _lastResetSize == size)
@@ -377,13 +378,30 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             armWatchdog = _loggedIn && !_unconfirmedReplayed && _lastResetSize is not null && _confirmedSize != size;
             _replayed = _pending == Pending.NotReady;
             _pending = Pending.None;
-            _hasSentOnce = true;
+            _hasSentOnce = _targetSent = true;
             _lastSendTickMs = nowTickMs;
         }
 
         Span<byte> layout = stackalloc byte[56];
         WriteMonitorLayout(size.Width, size.Height, scale, layout);
         sender(layout);
+        bool rewake = false;
+        lock (_gate)
+        {
+            if (bindGen == _bindGen)
+            {
+                if (gen < _maxCompletedGen)
+                {
+                    if (_target is not null && _pending == Pending.None)
+                    {
+                        _pending = _isOpen ? Pending.Normal : Pending.NotReady;
+                        rewake = _isOpen;
+                    }
+                }
+                else _maxCompletedGen = gen;
+            }
+        }
+        if (rewake) _signalDispatcher();
         return armWatchdog ? (int)UnconfirmedReplayDelayMs : Timeout.Infinite;
     }
 
@@ -447,27 +465,21 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         int clampedHeight = Math.Clamp(height, HvRdpLimits.MinDesktopDimension, HvRdpLimits.MaxSurfaceDimension);
         uint clampedScale = Math.Clamp(desktopScale, HvRdpLimits.MinDesktopScale, HvRdpLimits.MaxDesktopScale);
         const uint deviceScale = 100u; // Windows 10/11 desktop DPI scaling rules
-
         uint physWidthMm = (uint)Math.Clamp((long)((ulong)evenWidth * 2540UL / (96UL * clampedScale)), 10L, 10000L);
         uint physHeightMm = (uint)Math.Clamp((long)((ulong)clampedHeight * 2540UL / (96UL * clampedScale)), 10L, 10000L);
-
-        // DISPLAY_CONTROL_HEADER (8 bytes): Type (4), Length (4)
+        // DISPLAY_CONTROL_HEADER (8 bytes) + MONITOR_LAYOUT_PDU header (8 bytes) + MONITOR_LAYOUT (40 bytes)
         BinaryPrimitives.WriteUInt32LittleEndian(s[0..4], PduTypeMonitorLayout);
         BinaryPrimitives.WriteUInt32LittleEndian(s[4..8], 56u);
-
-        // DISPLAY_CONTROL_MONITOR_LAYOUT_PDU header: MonitorLayoutSize = 40 (4), NumMonitors = 1 (4)
         BinaryPrimitives.WriteUInt32LittleEndian(s[8..12], MonitorLayoutEntryBytes);
         BinaryPrimitives.WriteUInt32LittleEndian(s[12..16], 1u);
-
-        // DISPLAY_CONTROL_MONITOR_LAYOUT (40 bytes)
         BinaryPrimitives.WriteUInt32LittleEndian(s[16..20], MonitorPrimary);
-        BinaryPrimitives.WriteInt32LittleEndian(s[20..24], 0); // Left
-        BinaryPrimitives.WriteInt32LittleEndian(s[24..28], 0); // Top
+        BinaryPrimitives.WriteInt32LittleEndian(s[20..24], 0);
+        BinaryPrimitives.WriteInt32LittleEndian(s[24..28], 0);
         BinaryPrimitives.WriteUInt32LittleEndian(s[28..32], (uint)evenWidth);
         BinaryPrimitives.WriteUInt32LittleEndian(s[32..36], (uint)clampedHeight);
         BinaryPrimitives.WriteUInt32LittleEndian(s[36..40], physWidthMm);
         BinaryPrimitives.WriteUInt32LittleEndian(s[40..44], physHeightMm);
-        BinaryPrimitives.WriteUInt32LittleEndian(s[44..48], 0u); // ORIENTATION_LANDSCAPE
+        BinaryPrimitives.WriteUInt32LittleEndian(s[44..48], 0u);
         BinaryPrimitives.WriteUInt32LittleEndian(s[48..52], clampedScale);
         BinaryPrimitives.WriteUInt32LittleEndian(s[52..56], deviceScale);
     }

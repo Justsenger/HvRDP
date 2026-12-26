@@ -118,7 +118,10 @@ internal sealed partial class StandardRdpSecurity
     public byte[] WrapFastPathInput(byte numEvents, ReadOnlySpan<byte> clearEvents)
     {
         int body = 8 + (numEvents > 15 ? 1 : 0) + clearEvents.Length;
-        byte[] buffer = new byte[body + (2 + body <= 0x7F ? 2 : 3)];
+        int total = body + (2 + body <= 0x7F ? 2 : 3);
+        if (total > 0x7FFF)
+            throw new ArgumentOutOfRangeException(nameof(clearEvents), total, "Fast-Path frame length cannot exceed 32767 bytes.");
+        byte[] buffer = new byte[total];
         WrapFastPathInput(numEvents, clearEvents, buffer);
         return buffer;
     }
@@ -132,6 +135,8 @@ internal sealed partial class StandardRdpSecurity
         int bodyAfterLen = 8 + extraNumEventsByte + clearEvents.Length;
         int hdrLen = (2 + bodyAfterLen <= 0x7F) ? 2 : 3;
         int totalLen = hdrLen + bodyAfterLen;
+        if (totalLen > 0x7FFF)
+            throw new ArgumentOutOfRangeException(nameof(clearEvents), totalLen, "Fast-Path frame length cannot exceed 32767 bytes.");
 
         var pdu = destination[..totalLen];
         pdu[0] = (byte)((fpFlags << 6) | (headerEventsField << 2));
@@ -165,7 +170,7 @@ internal sealed partial class StandardRdpSecurity
 
     public bool TryReadFastPath(byte flags, ref ReadOnlyMemory<byte> packet)
     {
-        if ((flags & 2) == 0) return true;
+        if ((flags & 2) == 0) return _encryptionLevel < EncryptionLevelClientCompatible;
         var span = packet.Span;
         var scratch = ReceiveBuffer(span.Length);
         if (!UnwrapFast(flags, ref span, scratch)) return false;
@@ -179,7 +184,7 @@ internal sealed partial class StandardRdpSecurity
     private bool UnwrapFast(byte encryptionFlags, ref ReadOnlySpan<byte> payload, Memory<byte> scratch)
     {
         if ((encryptionFlags & 0x02) == 0)
-            return true;
+            return _encryptionLevel < EncryptionLevelClientCompatible;
 
         if (payload.Length < 8)
             return false;

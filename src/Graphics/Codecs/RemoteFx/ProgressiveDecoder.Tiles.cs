@@ -278,7 +278,8 @@ internal sealed partial class ProgressiveDecoder
                 var signs = state.NonLL ? Vector64.LoadUnsafe(ref sign[i]) : Vector64.Create((short)1);
                 if (!Vector64.EqualsAny(signs, Vector64<short>.Zero))
                 {
-                    if (!RefineFour(ref state.Raw, current[i..], signs, numBits, shift)) return false;
+                    if (state.Raw.RemainingBits < (uint)(numBits * 4) ||
+                        !RefineFour(ref state.Raw, current[i..], signs, numBits, shift)) return false;
                     i += 3;
                     continue;
                 }
@@ -292,10 +293,12 @@ internal sealed partial class ProgressiveDecoder
             int input;
             if (!state.NonLL || sign[i] > 0)
             {
+                if (state.Raw.RemainingBits < numBits) return false;
                 input = state.Raw.ReadBitsInt16(numBits);
             }
             else if (sign[i] < 0)
             {
+                if (state.Raw.RemainingBits < numBits) return false;
                 input = -state.Raw.ReadBitsInt16(numBits);
             }
             else

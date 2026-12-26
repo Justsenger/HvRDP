@@ -61,7 +61,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
     private bool _gpuReadyForTake;
     private int _openCount;
     private bool _cpuForced;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public SharedTexturePool(long adapterLuid)
     {
@@ -182,7 +182,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
 
     public bool Resize(void* d3dDevice, int width, int height)
     {
-        if (d3dDevice == null || width <= 0 || height <= 0)
+        if (d3dDevice == null || width <= 0 || height <= 0 || _disposed)
             return false;
 
         PoolSlot[] replacement = new PoolSlot[HvRdpLimits.GpuTexturePoolSlots];
@@ -232,21 +232,30 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         }
 
         PoolSlot[] retired = new PoolSlot[HvRdpLimits.GpuTexturePoolSlots];
+        bool aborted = false;
         lock (_poolLock)
         {
-            Array.Copy(_slots, retired, HvRdpLimits.GpuTexturePoolSlots);
-            Array.Copy(replacement, _slots, HvRdpLimits.GpuTexturePoolSlots);
-            _replace = false;
-            _blockedSince = null;
-            _poolWidth = width;
-            _poolHeight = height;
-            _latestSlot = -1;
-            _gpuReadyForTake = false;
-            _epoch++;
+            if (_disposed)
+            {
+                aborted = true;
+                Array.Copy(replacement, retired, HvRdpLimits.GpuTexturePoolSlots);
+            }
+            else
+            {
+                Array.Copy(_slots, retired, HvRdpLimits.GpuTexturePoolSlots);
+                Array.Copy(replacement, _slots, HvRdpLimits.GpuTexturePoolSlots);
+                _replace = false;
+                _blockedSince = null;
+                _poolWidth = width;
+                _poolHeight = height;
+                _latestSlot = -1;
+                _gpuReadyForTake = false;
+                _epoch++;
+            }
         }
 
         ReleaseSlotArray(retired);
-        return true;
+        return !aborted;
     }
 
     /// <summary>

@@ -99,11 +99,11 @@ internal static class RlgrDecoder
 
                 bs.Shift(vk % 32u);
                 if (bs.RemainingBits < 1)
-                    break;
+                    return false;
                 bs.Shift(1);
 
                 if (bs.RemainingBits < kr)
-                    break;
+                    return false;
 
                 ushort code = 0;
                 if (kr > 0)
@@ -170,11 +170,19 @@ internal static class RlgrDecoder
 
                 bs.Shift(vk % 32u);
                 if (bs.RemainingBits < 1)
+                {
+                    if (vk != 0) return false;
                     break;
+                }
                 bs.Shift(1);
 
                 if (bs.RemainingBits < kr)
+                {
+                    if (vk != 0) return false;
+                    if (bs.RemainingBits > 0 && (bs.Accumulator >> (int)(32u - bs.RemainingBits)) != 0)
+                        return false;
                     break;
+                }
 
                 ushort code = 0;
                 if (kr > 0)
@@ -239,7 +247,7 @@ internal static class RlgrDecoder
                     }
 
                     if (bs.RemainingBits < nIdx)
-                        break;
+                        return false;
 
                     uint val1 = 0;
                     if (nIdx > 0)

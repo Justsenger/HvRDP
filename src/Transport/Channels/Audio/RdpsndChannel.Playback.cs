@@ -155,6 +155,8 @@ internal sealed partial class RdpsndChannel
         bool signal = false;
         lock (_gate)
         {
+            if (ctx.IsDynamic && !ReferenceEquals(_activeDynamic?.Context, ctx))
+                return;
             // Ignore static channel duplicates if dynamic channel is active.
             if (!ctx.IsDynamic && _activeDynamic is not null && _activeDynamic.Context.Ready)
                 return;

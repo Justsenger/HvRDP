@@ -5,7 +5,7 @@ namespace HvRDP.Memory;
 /// Avoids .NET GC Large Object Heap allocations for 1080p/4K/8K frames and guarantees
 /// retained frames remain immutable and valid even after session disposal.
 /// </summary>
-internal sealed class FrameLeasePool
+internal sealed class FrameLeasePool(Action? onSlotAvailable = null)
 {
     internal static long ActiveLeases;
     private static long s_activeAllocations;
@@ -13,14 +13,16 @@ internal sealed class FrameLeasePool
 
     private readonly object _gate = new();
     private readonly FrameBufferSlot?[] _slots = new FrameBufferSlot?[HvRdpLimits.FramePoolSlots];
-    private readonly AutoResetEvent _slotAvailableEvent = new(false);
+    private readonly Action? _onSlotAvailable = onSlotAvailable;
+    private AutoResetEvent? _slotAvailableEvent;
     private int _poolReferences = 1;
     private bool _closed;
 
     internal static long ActiveUnmanagedAllocations => Interlocked.Read(ref s_activeAllocations);
     internal static long TotalAllocatedUnmanagedBytes => Interlocked.Read(ref s_totalAllocatedBytes);
 
-    internal WaitHandle AvailableWaitHandle => _slotAvailableEvent;
+    internal WaitHandle AvailableWaitHandle =>
+        LazyInitializer.EnsureInitialized(ref _slotAvailableEvent, static () => new AutoResetEvent(false));
 
     internal static void RecordAlloc(int bytes)
     {
@@ -69,6 +71,7 @@ internal sealed class FrameLeasePool
     internal void ReleaseSlot(FrameBufferSlot slot, ref int slotRefCount)
     {
         bool destroySlot = false;
+        bool notifyAvailable = false;
         lock (_gate)
         {
             int remaining = Interlocked.Decrement(ref slotRefCount);
@@ -86,13 +89,18 @@ internal sealed class FrameLeasePool
                 else
                 {
                     SafeSetAvailable();
+                    notifyAvailable = true;
                 }
             }
             else if (remaining == 1 && !_closed)
             {
                 SafeSetAvailable();
+                notifyAvailable = true;
             }
         }
+
+        if (notifyAvailable)
+            _onSlotAvailable?.Invoke();
 
         if (destroySlot)
         {
@@ -135,7 +143,7 @@ internal sealed class FrameLeasePool
     {
         try
         {
-            _slotAvailableEvent.Set();
+            Volatile.Read(ref _slotAvailableEvent)?.Set();
         }
         catch (ObjectDisposedException)
         {
@@ -146,7 +154,7 @@ internal sealed class FrameLeasePool
     {
         if (Interlocked.Decrement(ref _poolReferences) == 0)
         {
-            _slotAvailableEvent.Dispose();
+            Interlocked.Exchange(ref _slotAvailableEvent, null)?.Dispose();
         }
     }
 }

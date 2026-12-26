@@ -58,21 +58,28 @@ internal sealed class StaticChannelMux
         return defs;
     }
 
+    private readonly List<ushort> _boundOrder = new(8);
+
     public void BindServerChannelIds(ReadOnlySpan<ushort> serverChannelIds)
     {
         _byId.Clear();
+        _boundOrder.Clear();
         int count = Math.Min(_registered.Count, serverChannelIds.Length);
         for (int i = 0; i < count; i++)
         {
             ushort id = serverChannelIds[i];
-            if (id == 0)
+            if (id == 0 || _byId.ContainsKey(id))
                 continue;
 
             var handler = _registered[i];
             _byId[id] = new BoundChannel(handler, id);
+            _boundOrder.Add(id);
             handler.OnConnected(id);
         }
     }
+
+    internal ReadOnlySpan<ushort> BoundChannelIds => System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_boundOrder);
+    internal bool IsChannelBound(ushort channelId) => _byId.ContainsKey(channelId);
 
     public bool TryProcessChannelData(ushort channelId, ReadOnlySpan<byte> mcsChannelPayload, IRdpSecurityLayer? securityLayer)
     {

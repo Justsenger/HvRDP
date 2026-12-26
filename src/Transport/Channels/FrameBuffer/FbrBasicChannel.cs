@@ -50,6 +50,9 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
     private int _width;
     private int _height;
     private bool _bottomUp;
+    private readonly object _stopGate = new();
+    private long _openGeneration;
+    private Thread? _activeWaitThread;
     private Thread? _waitThread;
     private Action<ReadOnlySpan<byte>>? _sendDvc;
     private bool _disposed;
@@ -115,7 +118,12 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
         }
 
         StopMapping();
-        _channelStop.Reset();
+        long gen;
+        lock (_stopGate)
+        {
+            _channelStop.Reset();
+            gen = ++_openGeneration;
+        }
 
         _vmmsEvent = OpenEventW(SynchronizeAccess, false, eventName);
         _vmmsMutex = OpenMutexW(SynchronizeAccess, false, mutexName);
@@ -209,13 +217,19 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
 
         _notifyFrameReady();
 
-        var worker = new Thread(FrameEventLoop)
+        lock (_stopGate)
         {
-            IsBackground = true,
-            Name = "HvRDP.FbrEventWait",
-        };
-        worker.Start();
-        _waitThread = worker;
+            if (_disposed || Volatile.Read(ref _openGeneration) != gen || _vmmsEvent == 0)
+                return;
+
+            var worker = new Thread(() => FrameEventLoop(gen))
+            {
+                IsBackground = true,
+                Name = "HvRDP.FbrEventWait",
+            };
+            _waitThread = _activeWaitThread = worker;
+            worker.Start();
+        }
 
         ReadOnlySpan<byte> ack = [9, 0, 0, 0, 3, 0, 0, 0, 0];
         _sendDvc?.Invoke(ack);

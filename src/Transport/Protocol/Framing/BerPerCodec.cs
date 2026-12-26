@@ -276,10 +276,10 @@ internal static class BerPerCodec
             return true;
         }
 
-        if (span.Length < 2)
+        if (span.Length < 2 || (b0 & 0xC0) == 0xC0)
             return false;
 
-        length = (ushort)(((b0 & 0x7F) << 8) | span[1]);
+        length = (ushort)(((b0 & 0x3F) << 8) | span[1]);
         span = span[2..];
         return true;
     }

@@ -107,7 +107,7 @@ internal ref struct Asn1DerReader
         else
         {
             int count = lenByte & 0x7F;
-            if (count is 0 or > 4 || _span.Length < 2 + count)
+            if (count is 0 or > 4 || _span.Length < 2 + count || _span[2] == 0)
                 return false;
 
             uint acc = 0;
@@ -116,7 +116,7 @@ internal ref struct Asn1DerReader
                 acc = (acc << 8) | _span[2 + i];
             }
 
-            if (acc > int.MaxValue - (2 + count))
+            if (acc < 128 || acc > int.MaxValue - (2 + count))
                 return false;
 
             headerLen = 2 + count;
@@ -176,6 +176,8 @@ internal ref struct Asn1DerReader
     {
         value = 0;
         if (!TryReadExpectedTag(0x02, out var bytes) || bytes.IsEmpty || bytes.Length > 4)
+            return false;
+        if (bytes.Length > 1 && ((bytes[0] == 0x00 && (bytes[1] & 0x80) == 0) || (bytes[0] == 0xFF && (bytes[1] & 0x80) != 0)))
             return false;
 
         int acc = (bytes[0] & 0x80) != 0 ? -1 : 0;

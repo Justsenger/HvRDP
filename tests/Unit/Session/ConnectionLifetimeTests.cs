@@ -104,9 +104,13 @@ public sealed class ConnectionLifetimeTests
             var serverTask = Task.Run(async () =>
             {
                 using var srvSock = await listener.AcceptSocketAsync();
-                using var srvNet = new NetworkStream(srvSock, ownsSocket: false);
-                using var srvSsl = new SslStream(srvNet, leaveInnerStreamOpen: false);
-                await srvSsl.AuthenticateAsServerAsync(pfx);
+                await using var srvNet = new NetworkStream(srvSock, ownsSocket: false);
+                await using var srvSsl = new SslStream(srvNet, leaveInnerStreamOpen: false);
+                await srvSsl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = pfx,
+                    AllowTlsResume = false,
+                });
                 byte[] buf = new byte[1];
                 try { _ = await srvSsl.ReadAsync(buf); } catch { }
             });

@@ -111,63 +111,93 @@ internal sealed unsafe partial class FbrBasicChannel
         return valid ? ErrorSuccess : ErrorInvalidData;
     }
 
-    private void FrameEventLoop()
+    private void FrameEventLoop(long gen)
     {
-        nint* waits = stackalloc nint[3] { ChannelStopHandle, _sessionStopEvent, _vmmsEvent };
-        while (true)
+        try
         {
-            uint wake = WaitForMultipleObjects(3, waits, false, InfiniteTimeout);
-            if (wake == WaitObject0 || wake == WaitObject0 + 1)
-                break;
-
-            if (wake != WaitObject0 + 2)
+            nint* waits = stackalloc nint[3] { ChannelStopHandle, _sessionStopEvent, _vmmsEvent };
+            while (Volatile.Read(ref _openGeneration) == gen)
             {
-                int err = Marshal.GetLastWin32Error();
-                _notifyFatalError(new HvRdpProtocolException(
-                    HvRdpErrorCode.FbrSharedMemoryFailed,
-                    $"WaitForMultipleObjects on FBR event failed (Win32 error {err})."));
-                break;
+                uint wake = WaitForMultipleObjects(3, waits, false, InfiniteTimeout);
+                if (wake == WaitObject0 || wake == WaitObject0 + 1 || Volatile.Read(ref _openGeneration) != gen)
+                    break;
+
+                if (wake != WaitObject0 + 2)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (Volatile.Read(ref _openGeneration) == gen)
+                    {
+                        _notifyFatalError(new HvRdpProtocolException(
+                            HvRdpErrorCode.FbrSharedMemoryFailed,
+                            $"WaitForMultipleObjects on FBR event failed (Win32 error {err})."));
+                    }
+                    break;
+                }
+
+                uint status = CaptureFrameCore(
+                    _compositor,
+                    ChannelStopHandle,
+                    _sessionStopEvent,
+                    _vmmsMutex,
+                    _mappedHeader,
+                    _mappedPixels,
+                    _width,
+                    _height,
+                    _bottomUp,
+                    firstFrame: false,
+                    out bool copied);
+
+                if (status == ErrorCancelled || Volatile.Read(ref _openGeneration) != gen)
+                    break;
+
+                if (status != ErrorSuccess)
+                {
+                    _notifyFatalError(new HvRdpProtocolException(
+                        HvRdpErrorCode.FbrSharedMemoryFailed,
+                        $"Incremental FBR capture failed with status {status}."));
+                    break;
+                }
+
+                if (copied)
+                    _notifyFrameReady();
             }
-
-            uint status = CaptureFrameCore(
-                _compositor,
-                ChannelStopHandle,
-                _sessionStopEvent,
-                _vmmsMutex,
-                _mappedHeader,
-                _mappedPixels,
-                _width,
-                _height,
-                _bottomUp,
-                firstFrame: false,
-                out bool copied);
-
-            if (status == ErrorCancelled)
-                break;
-
-            if (status != ErrorSuccess)
+        }
+        finally
+        {
+            if (Volatile.Read(ref _openGeneration) != gen)
             {
-                _notifyFatalError(new HvRdpProtocolException(
-                    HvRdpErrorCode.FbrSharedMemoryFailed,
-                    $"Incremental FBR capture failed with status {status}."));
-                break;
+                lock (_stopGate)
+                    ReleaseNativeMappingLocked();
             }
-
-            if (copied)
-                _notifyFrameReady();
         }
     }
 
     private void StopMapping()
     {
-        _channelStop.Set();
-
-        if (_waitThread is not null)
+        Thread? toJoin;
+        lock (_stopGate)
         {
-            if (Thread.CurrentThread != _waitThread)
-                _waitThread.Join();
-            _waitThread = null;
+            _openGeneration++;
+            _channelStop.Set();
+            toJoin = _activeWaitThread;
+            if (toJoin is not null && Thread.CurrentThread == toJoin)
+            {
+                _waitThread = null;
+                return;
+            }
         }
+
+        if (toJoin is not null)
+            toJoin.Join();
+
+        lock (_stopGate)
+            ReleaseNativeMappingLocked();
+    }
+
+    private void ReleaseNativeMappingLocked()
+    {
+        _waitThread = null;
+        _activeWaitThread = null;
 
         if (_mappedPixels != null)
         {

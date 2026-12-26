@@ -372,8 +372,7 @@ internal sealed partial class ProgressiveDecoder
                     if (xIdx >= surface.GridWidth || yIdx >= surface.GridHeight)
                         return false;
 
-                    int zIdx = yIdx * surface.GridWidth + xIdx;
-                    ProgressiveTile tile = surface.GetOrCreateTile(zIdx, (flags & RfxTileDifference) != 0);
+                    ProgressiveTile tile = new();
                     tile.BlockType = tBlockType;
                     tile.QuantIdxY = qY;
                     tile.QuantIdxCb = qCb;
@@ -425,8 +424,7 @@ internal sealed partial class ProgressiveDecoder
                     if (xIdx >= surface.GridWidth || yIdx >= surface.GridHeight)
                         return false;
 
-                    int zIdx = yIdx * surface.GridWidth + xIdx;
-                    ProgressiveTile tile = surface.GetOrCreateTile(zIdx);
+                    ProgressiveTile tile = new();
                     tile.BlockType = tBlockType;
                     tile.QuantIdxY = qY;
                     tile.QuantIdxCb = qCb;
@@ -468,6 +466,8 @@ internal sealed partial class ProgressiveDecoder
         for (int i = 0; i < _regionTiles.Count; i++)
         {
             ProgressiveTile tile = _regionTiles[i];
+            int zIdx = tile.YIdx * surface.GridWidth + tile.XIdx;
+            surface.AttachTile(zIdx, tile, tile.BlockType != WbtTileUpgrade && (tile.Flags & RfxTileDifference) != 0);
             bool ok = tile.BlockType == WbtTileUpgrade
                 ? DecompressTileUpgrade(fullStream, tile)
                 : DecompressTileFirst(fullStream, tile);

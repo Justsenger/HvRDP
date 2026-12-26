@@ -31,8 +31,11 @@ internal sealed class DesktopState(HvRdpSessionOptions options)
     // Called under Gate once all three loops have stopped, before swapping the queue.
     internal HvRdpSessionOptions? Prepare(ConnectionRun run, DispChannel display, ReconnectReason reason)
     {
+        bool implicitTarget = display.HasImplicitTarget;
         var (requested, sent) = display.GetDesktopState();
-        requested = run.Outbound.ResetForReconnect() ?? requested;
+        var queued = run.Outbound.ResetForReconnect();
+        if (queued is not null && (requested is null || implicitTarget))
+            requested = queued;
         bool active = Volatile.Read(ref Ready) != 0;
         bool reduce = reason == ReconnectReason.DesktopBudgetFallback;
         if (reduce)

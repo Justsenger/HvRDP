@@ -192,10 +192,15 @@ internal sealed partial class RdpsndChannel : IStaticChannelHandler, IDynamicCha
 
     private void OnDynamicOpen(DynamicInstance inst)
     {
+        bool signal;
         lock (_gate)
         {
             _activeDynamic = inst;
+            signal = UpdateAvailabilityLocked();
         }
+
+        if (signal)
+            _signalDispatcher();
     }
 
     private void OnDynamicClose(DynamicInstance inst)
@@ -220,8 +225,9 @@ internal sealed partial class RdpsndChannel : IStaticChannelHandler, IDynamicCha
         if (ctx.ExpectingWaveBody)
         {
             ctx.ExpectingWaveBody = false;
-            if (pdu.Length < 4 || pdu.Length < ctx.PendingWaveDataSize)
-                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Truncated RDPSND WaveData PDU.");
+            if (pdu.Length < 4 || pdu.Length < ctx.PendingWaveDataSize ||
+                pdu[0] != 0 || pdu[1] != 0 || pdu[2] != 0 || pdu[3] != 0)
+                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Truncated or malformed RDPSND WaveData PDU.");
 
             byte[] fullWave = new byte[ctx.PendingWaveDataSize];
             if (ctx.PendingWaveDataSize > 0)

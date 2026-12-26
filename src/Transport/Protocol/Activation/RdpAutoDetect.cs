@@ -162,8 +162,7 @@ internal sealed class RdpAutoDetect
 
                 _bandwidthMeasureStartTickMs = nowTickMs;
                 _bandwidthMeasureByteCount = 0u;
-                if (requestType == BwStartContinuous)
-                    _bandwidthMeasureStarted = true;
+                _bandwidthMeasureStarted = requestType == BwStartContinuous;
                 return true;
             }
 

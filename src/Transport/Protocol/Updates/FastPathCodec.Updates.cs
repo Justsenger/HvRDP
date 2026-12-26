@@ -14,7 +14,7 @@ internal sealed partial class FastPathCodec
         byte encryptionFlags = (byte)((span[0] >> 6) & 0x03);
         ReadOnlyMemory<byte> bodyMem = frame[headerLength..];
 
-        if ((encryptionFlags & 0x02) != 0)
+        if ((encryptionFlags & 0x02) != 0 || securityLayer is { IsEncrypted: true })
         {
             if (securityLayer is not { IsEncrypted: true })
                 throw new HvRdpProtocolException(HvRdpErrorCode.SecurityLayerFailed, "Received encrypted FastPath output without active Standard RDP Security layer.");

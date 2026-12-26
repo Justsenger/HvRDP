@@ -199,14 +199,12 @@ internal sealed partial class ProgressiveDecoder
 
         public byte ContextFlags;
         public readonly Dictionary<int, ProgressiveTile> Pending = [];
-        public ProgressiveTile GetOrCreateTile(int zIdx, bool delta = false)
+        public void AttachTile(int zIdx, ProgressiveTile tile, bool delta = false)
         {
             var local = Pending.GetValueOrDefault(zIdx) ?? Tiles[zIdx];
             var previous = delta ? Pending.GetValueOrDefault(zIdx) ?? Latest[zIdx] : local;
-            var tile = new ProgressiveTile();
             if (previous != null) tile.Inherit(previous);
             Pending[zIdx] = tile;
-            return tile;
         }
     }
 

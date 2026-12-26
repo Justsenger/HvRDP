@@ -7,20 +7,13 @@ internal sealed partial class SessionRuntime
 {
     internal async Task RunDispatcherLoopAsync(CancellationToken cancellationToken)
     {
-        // The final pending frame may be the only work left when a retained lease is returned.
-        var slotWake = ThreadPool.RegisterWaitForSingleObject(_compositor.SlotAvailableWaitHandle,
-            static (state, _) => ((SessionRuntime)state!).SignalDispatcher(), this, Timeout.Infinite, false);
-        try
+        while (!cancellationToken.IsCancellationRequested)
         {
-            while (!cancellationToken.IsCancellationRequested)
-            {
-                int waitMs = await DispatcherDelayAsync().ConfigureAwait(false);
-                _ = await _dispatcherSignal.WaitAsync(waitMs, cancellationToken).ConfigureAwait(false);
-                _ = await DispatcherDelayAsync().ConfigureAwait(false);
-                DrainPendingCallbacksOutsideLocks();
-            }
+            int waitMs = await DispatcherDelayAsync().ConfigureAwait(false);
+            _ = await _dispatcherSignal.WaitAsync(waitMs, cancellationToken).ConfigureAwait(false);
+            _ = await DispatcherDelayAsync().ConfigureAwait(false);
+            DrainPendingCallbacksOutsideLocks();
         }
-        finally { slotWake.Unregister(null); }
     }
 
     private async ValueTask<int> DispatcherDelayAsync()

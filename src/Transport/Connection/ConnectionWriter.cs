@@ -5,16 +5,59 @@ using HvRDP.Protocol;
 namespace HvRDP.Transport;
 
 // Every stateful packet encoder shares this gate with raw and fast-path writes.
-internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable
+internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable, IAsyncDisposable
 {
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly TaskCompletionSource _disposedGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _disposed;
     // Spans are filled only under the gate. Memory remains owned until WriteAsync completes.
     private readonly byte[] _packet = new byte[0x3FFF + 15];
+
+    private async ValueTask EnterWriteLockAsync(CancellationToken callerToken)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            await _disposedGate.Task.ConfigureAwait(false);
+            throw new ObjectDisposedException(nameof(ConnectionWriter));
+        }
+        CancellationTokenSource? linked = null;
+        CancellationToken effective = _disposeCts.Token;
+        if (callerToken.CanBeCanceled)
+        {
+            linked = CancellationTokenSource.CreateLinkedTokenSource(callerToken, _disposeCts.Token);
+            effective = linked.Token;
+        }
+        try
+        {
+            await _writeLock.WaitAsync(effective).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (callerToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(callerToken);
+        }
+        catch (OperationCanceledException) when (Volatile.Read(ref _disposed) != 0)
+        {
+            await _disposedGate.Task.ConfigureAwait(false);
+            throw new ObjectDisposedException(nameof(ConnectionWriter));
+        }
+        finally
+        {
+            linked?.Dispose();
+        }
+
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            _writeLock.Release();
+            await _disposedGate.Task.ConfigureAwait(false);
+            throw new ObjectDisposedException(nameof(ConnectionWriter));
+        }
+    }
 
     internal async ValueTask WriteClientInfoAsync(ushort user, ushort io, HvRdpSessionOptions options,
         IRdpSecurityLayer? security, CancellationToken token)
     {
-        await _writeLock.WaitAsync(token).ConfigureAwait(false);
+        await EnterWriteLockAsync(token).ConfigureAwait(false);
         try
         {
             var stream = getStream();
@@ -29,7 +72,7 @@ internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable
     public async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         Stream active = getStream();
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await EnterWriteLockAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             await active.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
@@ -55,7 +98,7 @@ internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable
         CancellationToken cancellationToken)
     {
         Stream active = getStream();
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await EnterWriteLockAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             // Reserve the longest header. Span.CopyTo also handles a one-byte left shift.
@@ -93,7 +136,7 @@ internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable
         CancellationToken cancellationToken)
     {
         Stream active = getStream();
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await EnterWriteLockAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             int length = FastPathCodec.EncodeInputCommand(in cmd, _packet.AsSpan(0, FastPathCodec.MaxInputBytes), securityLayer);
@@ -110,9 +153,33 @@ internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable
         }
     }
 
-    public void Dispose()
+    public async ValueTask DisposeAsync()
     {
-        Array.Clear(_packet);
-        _writeLock.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            await _disposedGate.Task.ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            try { _disposeCts.Cancel(); } catch (AggregateException) { }
+            await _writeLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                Array.Clear(_packet);
+            }
+            finally
+            {
+                _writeLock.Dispose();
+                _disposeCts.Dispose();
+            }
+        }
+        finally
+        {
+            _disposedGate.TrySetResult();
+        }
     }
+
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 }
