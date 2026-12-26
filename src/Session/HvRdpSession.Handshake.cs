@@ -110,7 +110,6 @@ public sealed partial class HvRdpSession
                     ioChannelId = gccResp.IoChannelId;
                     messageChannelId = gccResp.MessageChannelId;
                     _activeIoChannelId = ioChannelId;
-                    _activeMessageChannelId = messageChannelId;
                     staticMux.BindServerChannelIds(gccResp.StaticChannelIds);
 
                     // MCS Erect Domain + Attach User
@@ -177,7 +176,6 @@ public sealed partial class HvRdpSession
 
                     shareId = demandInfo.ShareId;
                     Volatile.Write(ref _activeShareId, shareId);
-                    _activeSecurityLayer = securityLayer;
                     await SendActivationFinalizationAsync(transport, demandInfo, userChannelId, ioChannelId, securityLayer, hsToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (handshakeTimeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
@@ -279,9 +277,9 @@ public sealed partial class HvRdpSession
 
     private void EnqueueStaticWrite(ushort channelId, byte[] packet, uint fragmentation)
     {
-        if (!_inputQueue.TryEnqueue(new OutboundCommand
+        if (!_inputQueue.TryEnqueue(new OutboundItem
         {
-            Kind = OutboundCommandKind.RawChannelWrite,
+            Kind = OutboundItem.Operation.RawChannelWrite,
             ChannelId = channelId,
             Payload = packet,
             AuxA = fragmentation,

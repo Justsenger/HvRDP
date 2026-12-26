@@ -1,3 +1,5 @@
+using static HvRDP.Protocol.InputRules;
+
 namespace HvRDP.Memory;
 
 /// <summary>
@@ -8,7 +10,7 @@ namespace HvRDP.Memory;
 internal sealed class BoundedInputQueue : IDisposable
 {
     private readonly object _gate = new();
-    private readonly OutboundCommand[] _ring = new OutboundCommand[HvRdpLimits.InputQueueCapacity];
+    private readonly OutboundItem[] _ring = new OutboundItem[HvRdpLimits.InputQueueCapacity];
     private readonly SemaphoreSlim _signal = new(0, 1);
     internal int PendingWakeups => _signal.CurrentCount;
     private int _head;
@@ -19,64 +21,6 @@ internal sealed class BoundedInputQueue : IDisposable
     public int Count
     {
         get { lock (_gate) return _count; }
-    }
-
-    /// <summary>
-    /// Normalizes PC AT scan codes before transmission:
-    /// Right Shift (<c>0x36</c>) and NumLock (<c>0x45</c>) MUST NOT set <c>KBDFLAGS_EXTENDED</c>,
-    /// because Windows virtual machines ignore <c>0xE036</c> and <c>0xE045</c>.
-    /// </summary>
-    public static void NormalizeScanCode(ushort scanCode, ref bool extended)
-    {
-        if (scanCode is 0x36 or 0x45)
-            extended = false;
-    }
-
-    public static bool ValidateAndClampPointer(
-        ref ushort x,
-        ref ushort y,
-        HvRdpPointerButton button,
-        bool down,
-        short wheel,
-        int desktopWidth,
-        int desktopHeight,
-        short horizontalWheel = 0)
-    {
-        if (!ValidateRelativePointer(button, down, wheel, desktopWidth, desktopHeight, horizontalWheel))
-            return false;
-
-        bool isButtonRelease = button != HvRdpPointerButton.None && !down;
-        if (!isButtonRelease && (x >= desktopWidth || y >= desktopHeight))
-            return false;
-
-        // button-UP releases outside current dimensions after a window shrink are allowed and clamped.
-        if (x >= desktopWidth)
-            x = (ushort)(desktopWidth - 1);
-        if (y >= desktopHeight)
-            y = (ushort)(desktopHeight - 1);
-        return true;
-    }
-
-    public static bool ValidateRelativePointer(
-        HvRdpPointerButton button,
-        bool down,
-        short wheel,
-        int desktopWidth,
-        int desktopHeight,
-        short horizontalWheel = 0)
-    {
-        if (desktopWidth <= 0 || desktopHeight <= 0)
-            return false;
-        if (button is not (HvRdpPointerButton.None or HvRdpPointerButton.Left or HvRdpPointerButton.Right or HvRdpPointerButton.Middle
-            or HvRdpPointerButton.XButton1 or HvRdpPointerButton.XButton2))
-            return false;
-        if (wheel is < -255 or > 255 || horizontalWheel is < -255 or > 255 || (wheel != 0 && horizontalWheel != 0))
-            return false;
-        if ((wheel != 0 || horizontalWheel != 0) && button != HvRdpPointerButton.None)
-            return false;
-        if (down && button == HvRdpPointerButton.None)
-            return false;
-        return true;
     }
 
     public bool TryEnqueueScanCode(ushort scanCode, bool extended, bool down)
@@ -179,7 +123,7 @@ internal sealed class BoundedInputQueue : IDisposable
         });
     }
 
-    public bool TryEnqueue(in OutboundCommand command)
+    public bool TryEnqueue(in OutboundItem command)
     {
         int payloadLen = command.Payload?.Length ?? 0;
 
@@ -191,17 +135,17 @@ internal sealed class BoundedInputQueue : IDisposable
             if (_count > 0)
             {
                 int tailIdx = (_head + _count - 1) % HvRdpLimits.InputQueueCapacity;
-                ref var tail = ref _ring[tailIdx];
-                if (command.IsPureAbsoluteMove && tail.IsPureAbsoluteMove)
+                ref var tail = ref _ring[tailIdx].Input;
+                if (command.Input.IsPureAbsoluteMove && tail.IsPureAbsoluteMove)
                 {
-                    tail.X = command.X;
-                    tail.Y = command.Y;
+                    tail.X = command.Input.X;
+                    tail.Y = command.Input.Y;
                     return true;
                 }
-                if (command.IsPureRelativeMove && tail.IsPureRelativeMove)
+                if (command.Input.IsPureRelativeMove && tail.IsPureRelativeMove)
                 {
-                    tail.DeltaX = (short)Math.Clamp(tail.DeltaX + command.DeltaX, short.MinValue, short.MaxValue);
-                    tail.DeltaY = (short)Math.Clamp(tail.DeltaY + command.DeltaY, short.MinValue, short.MaxValue);
+                    tail.DeltaX = (short)Math.Clamp(tail.DeltaX + command.Input.DeltaX, short.MinValue, short.MaxValue);
+                    tail.DeltaY = (short)Math.Clamp(tail.DeltaY + command.Input.DeltaY, short.MinValue, short.MaxValue);
                     return true;
                 }
             }
@@ -220,7 +164,7 @@ internal sealed class BoundedInputQueue : IDisposable
         return true;
     }
 
-    public bool TryDequeue(out OutboundCommand command)
+    public bool TryDequeue(out OutboundItem command)
     {
         lock (_gate)
         {
@@ -267,7 +211,7 @@ internal sealed class BoundedInputQueue : IDisposable
             for (int i = _count - 1; i >= 0; i--)
             {
                 ref var cmd = ref _ring[(_head + i) % _ring.Length];
-                if (cmd.Kind == OutboundCommandKind.DisplayResize)
+                if (cmd.Kind == OutboundItem.Operation.DisplayResize)
                 {
                     latest = ((int)(cmd.AuxA & 0xffff), (int)(cmd.AuxA >> 16), cmd.AuxB);
                     break;

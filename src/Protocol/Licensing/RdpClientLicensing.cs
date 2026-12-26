@@ -14,17 +14,17 @@ namespace HvRDP.Protocol;
 /// </summary>
 internal sealed partial class RdpClientLicensing
 {
-    public const byte MsgLicenseRequest = 0x01;
-    public const byte MsgPlatformChallenge = 0x02;
-    public const byte MsgNewLicense = 0x03;
-    public const byte MsgUpgradeLicense = 0x04;
-    public const byte MsgNewLicenseRequest = 0x13;
-    public const byte MsgPlatformChallengeResponse = 0x15;
-    public const byte MsgErrorAlert = 0xFF;
+    public const byte MsgLicenseRequest = LicensePreamble.MsgLicenseRequest;
+    public const byte MsgPlatformChallenge = LicensePreamble.MsgPlatformChallenge;
+    public const byte MsgNewLicense = LicensePreamble.MsgNewLicense;
+    public const byte MsgUpgradeLicense = LicensePreamble.MsgUpgradeLicense;
+    public const byte MsgNewLicenseRequest = LicensePreamble.MsgNewLicenseRequest;
+    public const byte MsgPlatformChallengeResponse = LicensePreamble.MsgPlatformChallengeResponse;
+    public const byte MsgErrorAlert = LicensePreamble.MsgErrorAlert;
 
-    public const byte PreambleVersion20 = 0x02;
-    public const byte PreambleVersion30 = 0x03;
-    public const byte ExtendedErrorMsgSupported = 0x80;
+    public const byte PreambleVersion20 = LicensePreamble.PreambleVersion20;
+    public const byte PreambleVersion30 = LicensePreamble.PreambleVersion30;
+    public const byte ExtendedErrorMsgSupported = LicensePreamble.ExtendedErrorMsgSupported;
 
     public const ushort BbAnyBlob = 0x0000;
     public const ushort BbDataBlob = 0x0001;
@@ -120,21 +120,7 @@ internal sealed partial class RdpClientLicensing
     /// <c>LICENSE_PREAMBLE</c> .
     /// </summary>
     public static bool IsValidServerLicensingPreamble(ReadOnlySpan<byte> body)
-    {
-        if (body.Length < 4)
-            return false;
-
-        byte msgType = body[0];
-        if (msgType is not (MsgLicenseRequest or MsgPlatformChallenge or MsgNewLicense or MsgUpgradeLicense or MsgErrorAlert))
-            return false;
-
-        byte version = (byte)(body[1] & 0x0F);
-        if (version is not (PreambleVersion20 or PreambleVersion30))
-            return false;
-
-        ushort msgSize = BinaryPrimitives.ReadUInt16LittleEndian(body[2..4]);
-        return msgSize >= 4 && msgSize <= body.Length;
-    }
+        => LicensePreamble.IsValidServerLicensingPreamble(body);
 
     /// <summary>
     /// Processes an unwrapped Server-to-Client licensing PDU and optionally produces a Client-to-Server licensing PDU

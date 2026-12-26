@@ -196,17 +196,13 @@ public sealed partial class HvRdpSession
 
         while (!cancellationToken.IsCancellationRequested && await _inputQueue.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            while (!cancellationToken.IsCancellationRequested && _inputQueue.TryDequeue(out OutboundCommand cmd))
+            while (!cancellationToken.IsCancellationRequested && _inputQueue.TryDequeue(out OutboundItem item))
             {
-                switch (cmd.Kind)
+                switch (item.Kind)
                 {
-                    case OutboundCommandKind.ScanCode:
-                    case OutboundCommandKind.PauseKey:
-                    case OutboundCommandKind.UnicodeKey:
-                    case OutboundCommandKind.KeyboardSync:
-                    case OutboundCommandKind.AbsolutePointer:
-                    case OutboundCommandKind.RelativePointer:
+                    case OutboundItem.Operation.Input:
                     {
+                        var cmd = item.Input;
                         if (!AllowsFastInput(cmd)) break;
                         await transport.WriteFastPathInputAsync(cmd, securityLayer, _options.PacketTap, cancellationToken).ConfigureAwait(false);
                         if (cmd.Button != HvRdpPointerButton.None)
@@ -217,11 +213,11 @@ public sealed partial class HvRdpSession
                         break;
                     }
 
-                    case OutboundCommandKind.ReleasePointers:
+                    case OutboundItem.Operation.ReleasePointers:
                         await ReleaseAsync().ConfigureAwait(false);
                         _released.TrySetResult();
                         break;
-                    case OutboundCommandKind.ChangeQuality:
+                    case OutboundItem.Operation.ChangeQuality:
                     {
                         // A second offer can be acknowledged without replacing the encoder.
                         // Coalesce pending requests and negotiate once on a new connection.
@@ -234,26 +230,26 @@ public sealed partial class HvRdpSession
                         Volatile.Write(ref _rehandshake, 1);
                         return;
                     }
-                    case OutboundCommandKind.DisplayResize:
+                    case OutboundItem.Operation.DisplayResize:
                     {
-                        int reqWidth = (int)(cmd.AuxA & 0xFFFFu);
-                        int reqHeight = (int)(cmd.AuxA >> 16);
-                        uint reqScale = cmd.AuxB;
+                        int reqWidth = (int)(item.AuxA & 0xFFFFu);
+                        int reqHeight = (int)(item.AuxA >> 16);
+                        uint reqScale = item.AuxB;
                         _dispChannel?.RequestResize(reqWidth, reqHeight, reqScale, (ulong)Environment.TickCount64);
                         break;
                     }
 
-                    case OutboundCommandKind.RawChannelWrite:
+                    case OutboundItem.Operation.RawChannelWrite:
                     {
-                        if (cmd.Payload is { Length: > 0 } payload && cmd.ChannelId != 0)
+                        if (item.Payload is { Length: > 0 } payload && item.ChannelId != 0)
                         {
-                            if (cmd.AuxA == 0)
-                                await transport.WriteMcsSendDataAsync(userChannelId, cmd.ChannelId, 0, payload, securityLayer, cancellationToken).ConfigureAwait(false);
+                            if (item.AuxA == 0)
+                                await transport.WriteMcsSendDataAsync(userChannelId, item.ChannelId, 0, payload, securityLayer, cancellationToken).ConfigureAwait(false);
                             else
                                 for (int offset = 0; offset < payload.Length; offset += StaticChannelMux.ChannelChunkLength)
                                 {
-                                    byte[] part = StaticChannelMux.MakeChunk(payload, offset, cmd.AuxA == 2);
-                                    await transport.WriteMcsSendDataAsync(userChannelId, cmd.ChannelId, 0, part, securityLayer, cancellationToken).ConfigureAwait(false);
+                                    byte[] part = StaticChannelMux.MakeChunk(payload, offset, item.AuxA == 2);
+                                    await transport.WriteMcsSendDataAsync(userChannelId, item.ChannelId, 0, part, securityLayer, cancellationToken).ConfigureAwait(false);
                                 }
                         }
                         break;
@@ -347,11 +343,11 @@ public sealed partial class HvRdpSession
             if (localScale != _lastDispatchedLocalDesktopScale)
             {
                 _lastDispatchedLocalDesktopScale = localScale;
-                RaiseEventSafely(DesktopScaleModeChanged);
+                EventDispatch.Raise(DesktopScaleModeChanged);
             }
 
             if (item.IsConfirm)
-                RaiseEventSafely(GfxCapsConfirmed, item.Version);
+                EventDispatch.Raise(GfxCapsConfirmed, item.Version);
         }
     }
 
@@ -374,9 +370,7 @@ public sealed partial class HvRdpSession
         _activeTransport = transport;
         _activeUserChannelId = userChannelId;
         _activeIoChannelId = ioChannelId;
-        _activeMessageChannelId = messageChannelId;
         Volatile.Write(ref _activeShareId, shareId);
-        _activeSecurityLayer = securityLayer;
 
         var staticMux = _staticMux ?? new StaticChannelMux(EnqueueRawStaticChannelWrite, _options.PacketTap);
         staticMux.BindServerChannelIds(staticChannelIds.Span);
@@ -431,7 +425,7 @@ public sealed partial class HvRdpSession
         }
 
         disconnectInfo = ClassifyDisconnect(disconnectInfo);
-        RaiseEventSafely(Disconnected, disconnectInfo);
+        EventDispatch.Raise(Disconnected, disconnectInfo);
         return disconnectInfo;
     }
 }

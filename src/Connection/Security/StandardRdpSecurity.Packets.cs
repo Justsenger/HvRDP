@@ -8,7 +8,7 @@ internal sealed partial class StandardRdpSecurity
 {
     public byte[] WrapSlowPathPayload(ushort secFlags, ReadOnlySpan<byte> clearPayload)
     {
-        ushort flags = (ushort)(secFlags | RdpActivationAndPdu.SecEncrypt | (_useSaltedChecksum ? RdpActivationAndPdu.SecSecureChecksum : 0));
+        ushort flags = (ushort)(secFlags | SecurityHeader.SecEncrypt | (_useSaltedChecksum ? SecurityHeader.SecSecureChecksum : 0));
         byte[] packet = new byte[12 + clearPayload.Length];
         BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(0, 2), flags);
         BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(2, 2), 0);
@@ -39,15 +39,15 @@ internal sealed partial class StandardRdpSecurity
             return false;
 
         secFlags = BinaryPrimitives.ReadUInt16LittleEndian(payload[0..2]);
-        if ((secFlags & RdpActivationAndPdu.SecEncrypt) == 0)
+        if ((secFlags & SecurityHeader.SecEncrypt) == 0)
         {
             // Unencrypted licensing or message-channel control packet (e.g. ERROR_ALERT / SEC_HEARTBEAT)
             // is permitted when an explicit security header is expected.
             ushort allowedUnencryptedFlags = (ushort)(
-                RdpActivationAndPdu.SecLicensePkt |
-                RdpActivationAndPdu.SecLicenseEncryptCs |
+                SecurityHeader.SecLicensePkt |
+                SecurityHeader.SecLicenseEncryptCs |
                 (expectSecurityHeader
-                    ? (RdpActivationAndPdu.SecHeartbeat | RdpActivationAndPdu.SecAutodetectReq | RdpActivationAndPdu.SecAutodetectRsp)
+                    ? (SecurityHeader.SecHeartbeat | SecurityHeader.SecAutodetectReq | SecurityHeader.SecAutodetectRsp)
                     : 0));
             if (_encryptionLevel >= EncryptionLevelClientCompatible &&
                 (secFlags & allowedUnencryptedFlags) == 0)
@@ -71,7 +71,7 @@ internal sealed partial class StandardRdpSecurity
             uint checksumCount = _decryptChecksumUseCount;
             DecryptInPlaceLocked(clearCopy);
 
-            if ((secFlags & RdpActivationAndPdu.SecSecureChecksum) != 0)
+            if ((secFlags & SecurityHeader.SecSecureChecksum) != 0)
                 ComputeSaltedMacSignature(clearCopy, checksumCount, expectedMac);
             else
                 ComputeMacSignature(clearCopy, expectedMac);

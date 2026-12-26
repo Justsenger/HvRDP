@@ -26,7 +26,7 @@ internal static partial class RdpActivationAndPdu
 
             if ((secFlags & (SecLicensePkt | SecLicenseEncryptCs)) != 0)
             {
-                isLicensingValid = RdpClientLicensing.IsValidServerLicensingPreamble(unwrapped);
+                isLicensingValid = LicensePreamble.IsValidServerLicensingPreamble(unwrapped);
                 if (isLicensingValid)
                     results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.Licensing, default, 0, 0, unwrapped.ToArray()));
                 return isLicensingValid;
@@ -58,7 +58,7 @@ internal static partial class RdpActivationAndPdu
             ushort secFlags = BinaryPrimitives.ReadUInt16LittleEndian(s[0..2]);
             if ((secFlags & (SecLicensePkt | SecLicenseEncryptCs)) != 0 &&
                 (secFlags & ~(SecLicensePkt | SecLicenseEncryptCs)) == 0 &&
-                RdpClientLicensing.IsValidServerLicensingPreamble(s[4..]))
+                LicensePreamble.IsValidServerLicensingPreamble(s[4..]))
             {
                 isLicensingValid = true;
                 results.Add(new ParsedSlowPathPdu(SlowPathDataPduKind.Licensing, default, 0, 0, mcsPayload[4..]));

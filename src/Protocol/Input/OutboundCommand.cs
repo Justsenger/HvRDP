@@ -13,10 +13,7 @@ internal struct OutboundCommand
     public HvRdpPointerButton Button;
     public bool Extended;
     public bool Down;
-    public uint AuxA;
-    public uint AuxB;
-    public ushort ChannelId;
-    public byte[]? Payload;
+    public uint Toggles;
 
     public readonly bool IsPureAbsoluteMove =>
         Kind == OutboundCommandKind.AbsolutePointer &&

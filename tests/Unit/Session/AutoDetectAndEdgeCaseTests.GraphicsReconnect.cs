@@ -210,12 +210,12 @@ public sealed partial class AutoDetectAndEdgeCaseTests
     public void ReconnectDiscardsRawWritesAndPreservesOnlyTheLatestQueuedResize()
     {
         using var queue = new BoundedInputQueue();
-        Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundCommandKind.DisplayResize, AuxA = 3840 | (2160u << 16), AuxB = 100 }));
-        Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundCommandKind.DisplayResize, AuxA = 5120 | (1440u << 16), AuxB = 175 }));
-        Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundCommandKind.RawChannelWrite, ChannelId = 1004, Payload = [1] }));
+        Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundItem.Operation.DisplayResize, AuxA = 3840 | (2160u << 16), AuxB = 100 }));
+        Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundItem.Operation.DisplayResize, AuxA = 5120 | (1440u << 16), AuxB = 175 }));
+        Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundItem.Operation.RawChannelWrite, ChannelId = 1004, Payload = [1] }));
         Assert.AreEqual((5120, 1440, 175u), queue.ResetForReconnect());
         Assert.IsFalse(queue.TryDequeue(out _));
-        Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundCommandKind.RawChannelWrite, ChannelId = 1009, Payload = [2] }));
+        Assert.IsTrue(queue.TryEnqueue(new() { Kind = OutboundItem.Operation.RawChannelWrite, ChannelId = 1009, Payload = [2] }));
         Assert.IsTrue(queue.TryDequeue(out var fresh));
         Assert.AreEqual((ushort)1009, fresh.ChannelId);
 

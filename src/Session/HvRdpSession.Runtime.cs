@@ -369,7 +369,7 @@ public sealed partial class HvRdpSession
             try { DrainChannelEventsOutsideLocks(); } catch { }
         }
 
-        RaiseEventSafely(Disconnected, ClassifyDisconnect(disconnectInfo));
+        EventDispatch.Raise(Disconnected, ClassifyDisconnect(disconnectInfo));
     }
 
     private HvRdpDisconnectInfo ClassifyDisconnect(HvRdpDisconnectInfo result)
@@ -431,8 +431,7 @@ public sealed partial class HvRdpSession
         _loginCompletedPending = 0;
         _lastServerErrorInfo = 0;
         _activeShareId = 0;
-        _activeUserChannelId = _activeIoChannelId = _activeMessageChannelId = 0;
-        _activeSecurityLayer = null;
+        _activeUserChannelId = _activeIoChannelId = 0;
         return true;
     }
 }

@@ -67,7 +67,7 @@ public sealed partial class HvRdpSession
             return owner._inputQueue.TryEnqueue(new OutboundCommand
             {
                 Kind = OutboundCommandKind.KeyboardSync,
-                AuxA = (uint)toggles,
+                Toggles = (uint)toggles,
             });
         }
 
@@ -126,9 +126,9 @@ public sealed partial class HvRdpSession
                 if (owner._fallback2kLatched && owner._dispChannel!.TryUpdateReconnectTarget(evenWidth, height, desktopScale))
                     return true;
 
-                return owner._inputQueue.TryEnqueue(new OutboundCommand
+                return owner._inputQueue.TryEnqueue(new OutboundItem
                 {
-                    Kind = OutboundCommandKind.DisplayResize,
+                    Kind = OutboundItem.Operation.DisplayResize,
                     AuxA = (uint)evenWidth | ((uint)height << 16),
                     AuxB = desktopScale,
                 });

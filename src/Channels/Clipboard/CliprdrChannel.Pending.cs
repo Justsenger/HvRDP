@@ -106,17 +106,17 @@ internal sealed partial class CliprdrChannel
             switch (evt.Kind)
             {
                 case PendingUiEventKind.Availability:
-                    HvRdpSession.RaiseEventSafely(AvailabilityChanged, evt.Available);
+                    EventDispatch.Raise(AvailabilityChanged, evt.Available);
                     break;
                 case PendingUiEventKind.Clipboard:
                     if (evt.Snapshot is not null)
-                        HvRdpSession.RaiseEventSafely(ClipboardReceived, evt.Snapshot);
+                        EventDispatch.Raise(ClipboardReceived, evt.Snapshot);
                     break;
                 case PendingUiEventKind.Reset:
-                    HvRdpSession.RaiseEventSafely(RemoteClipboardReset, evt.Epoch);
+                    EventDispatch.Raise(RemoteClipboardReset, evt.Epoch);
                     break;
                 case PendingUiEventKind.Files:
-                    HvRdpSession.RaiseEventSafely(FilesReceived, evt.RemoteFiles);
+                    EventDispatch.Raise(FilesReceived, evt.RemoteFiles);
                     break;
             }
         }

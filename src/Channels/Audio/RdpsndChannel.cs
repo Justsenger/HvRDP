@@ -291,9 +291,9 @@ internal sealed partial class RdpsndChannel : IStaticChannelHandler, IDynamicCha
             }
 
             if (evt.Kind == PendingEventKind.Availability)
-                HvRdpSession.RaiseEventSafely(AvailabilityChanged, evt.Available);
+                EventDispatch.Raise(AvailabilityChanged, evt.Available);
             else if (evt.Packet is not null)
-                HvRdpSession.RaiseEventSafely(AudioReceived, evt.Packet);
+                EventDispatch.Raise(AudioReceived, evt.Packet);
         }
     }
 

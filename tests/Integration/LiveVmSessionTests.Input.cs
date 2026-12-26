@@ -36,10 +36,10 @@ public sealed partial class LiveVmSessionTests
 
         // Out-of-bounds move rejected, out-of-bounds button-UP allowed & clamped!
         ushort xMove = 1500, yMove = 950;
-        Assert.IsFalse(BoundedInputQueue.ValidateAndClampPointer(ref xMove, ref yMove, HvRdpPointerButton.None, down: false, wheel: 0, 1024, 768));
+        Assert.IsFalse(HvRDP.Protocol.InputRules.ValidateAndClampPointer(ref xMove, ref yMove, HvRdpPointerButton.None, down: false, wheel: 0, 1024, 768));
 
         ushort xUp = 1500, yUp = 950;
-        Assert.IsTrue(BoundedInputQueue.ValidateAndClampPointer(ref xUp, ref yUp, HvRdpPointerButton.Left, down: false, wheel: 0, 1024, 768));
+        Assert.IsTrue(HvRDP.Protocol.InputRules.ValidateAndClampPointer(ref xUp, ref yUp, HvRdpPointerButton.Left, down: false, wheel: 0, 1024, 768));
         Assert.AreEqual((ushort)1023, xUp);
         Assert.AreEqual((ushort)767, yUp);
 

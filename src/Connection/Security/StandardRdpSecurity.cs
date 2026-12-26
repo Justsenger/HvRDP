@@ -27,13 +27,6 @@ internal sealed partial class StandardRdpSecurity : IRdpSecurityLayer
     public const ushort SecExchangePkt = 0x0001;
     public const ushort SecLicenseEncryptSc = 0x0200;
 
-    private const uint CertChainVersionMask = 0x7FFFFFFFu;
-    private const uint CertChainVersion1 = 0x00000001u;
-    private const uint CertChainVersion2 = 0x00000002u;
-    private const uint SignatureAlgRsa = 0x00000001u;
-    private const uint KeyExchangeAlgRsa = 0x00000001u;
-    private const ushort BbRsaKeyBlob = 0x0006;
-
     private static ReadOnlySpan<byte> Pad1 =>
     [
         0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36,

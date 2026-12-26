@@ -151,15 +151,15 @@ public sealed class FrameAndInputPrimitivesTests
         Assert.IsTrue(queue.TryEnqueueScanCode(0x45, extended: true, down: true));
         Assert.IsTrue(queue.TryEnqueueScanCode(0x4D, extended: true, down: true)); // Right Arrow keeps Extended=true
 
-        Assert.IsTrue(queue.TryDequeue(out var c1) && c1.Code == 0x36 && !c1.Extended);
-        Assert.IsTrue(queue.TryDequeue(out var c2) && c2.Code == 0x45 && !c2.Extended);
-        Assert.IsTrue(queue.TryDequeue(out var c3) && c3.Code == 0x4D && c3.Extended);
+        Assert.IsTrue(queue.TryDequeue(out var c1) && c1.Input.Code == 0x36 && !c1.Input.Extended);
+        Assert.IsTrue(queue.TryDequeue(out var c2) && c2.Input.Code == 0x45 && !c2.Input.Extended);
+        Assert.IsTrue(queue.TryDequeue(out var c3) && c3.Input.Code == 0x4D && c3.Input.Extended);
 
         // Out-of-bounds move/down rejected, out-of-bounds button-UP accepted and clamped
         Assert.IsFalse(queue.TryEnqueueAbsolutePointer(1200, 900, HvRdpPointerButton.None, down: false, wheel: 0, 1024, 768));
         Assert.IsFalse(queue.TryEnqueueAbsolutePointer(1200, 900, HvRdpPointerButton.Left, down: true, wheel: 0, 1024, 768));
         Assert.IsTrue(queue.TryEnqueueAbsolutePointer(1200, 900, HvRdpPointerButton.Left, down: false, wheel: 0, 1024, 768));
-        Assert.IsTrue(queue.TryDequeue(out var upCmd) && upCmd.X == 1023 && upCmd.Y == 767 && !upCmd.Down);
+        Assert.IsTrue(queue.TryDequeue(out var upCmd) && upCmd.Input.X == 1023 && upCmd.Input.Y == 767 && !upCmd.Input.Down);
 
         // Pure move coalescing never overwrites key events
         Assert.IsTrue(queue.TryEnqueueAbsolutePointer(10, 20, HvRdpPointerButton.None, false, 0, 1024, 768));
@@ -170,9 +170,9 @@ public sealed class FrameAndInputPrimitivesTests
         Assert.IsTrue(queue.TryEnqueueRelativePointer(10000, -10000, HvRdpPointerButton.None, false, 0, 1024, 768));
         Assert.AreEqual(3, queue.Count);
 
-        Assert.IsTrue(queue.TryDequeue(out var absMove) && absMove.X == 50 && absMove.Y == 60);
-        Assert.IsTrue(queue.TryDequeue(out var keyCmd) && keyCmd.Code == 0x1E);
-        Assert.IsTrue(queue.TryDequeue(out var relMove) && relMove.DeltaX == short.MaxValue && relMove.DeltaY == short.MinValue);
+        Assert.IsTrue(queue.TryDequeue(out var absMove) && absMove.Input.X == 50 && absMove.Input.Y == 60);
+        Assert.IsTrue(queue.TryDequeue(out var keyCmd) && keyCmd.Input.Code == 0x1E);
+        Assert.IsTrue(queue.TryDequeue(out var relMove) && relMove.Input.DeltaX == short.MaxValue && relMove.Input.DeltaY == short.MinValue);
     }
 
     [TestMethod]

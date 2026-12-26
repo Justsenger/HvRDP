@@ -234,7 +234,7 @@ internal sealed class AudinChannel : ISingleInstanceChannel, IDynamicChannelInst
                 avail = _pendingAvailabilityEvents.Dequeue();
             }
 
-            HvRdpSession.RaiseEventSafely(AvailabilityChanged, avail);
+            EventDispatch.Raise(AvailabilityChanged, avail);
         }
     }
 

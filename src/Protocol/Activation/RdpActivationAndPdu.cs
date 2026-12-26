@@ -11,14 +11,14 @@ namespace HvRDP.Protocol;
 /// </summary>
 internal static partial class RdpActivationAndPdu
 {
-    public const ushort SecEncrypt = 0x0008;
-    public const ushort SecInfoPkt = 0x0040;
-    public const ushort SecLicensePkt = 0x0080;
-    public const ushort SecLicenseEncryptCs = 0x0200;
-    public const ushort SecSecureChecksum = 0x0800;
-    public const ushort SecAutodetectReq = 0x1000;
-    public const ushort SecAutodetectRsp = 0x2000;
-    public const ushort SecHeartbeat = 0x4000;
+    public const ushort SecEncrypt = SecurityHeader.SecEncrypt;
+    public const ushort SecInfoPkt = SecurityHeader.SecInfoPkt;
+    public const ushort SecLicensePkt = SecurityHeader.SecLicensePkt;
+    public const ushort SecLicenseEncryptCs = SecurityHeader.SecLicenseEncryptCs;
+    public const ushort SecSecureChecksum = SecurityHeader.SecSecureChecksum;
+    public const ushort SecAutodetectReq = SecurityHeader.SecAutodetectReq;
+    public const ushort SecAutodetectRsp = SecurityHeader.SecAutodetectRsp;
+    public const ushort SecHeartbeat = SecurityHeader.SecHeartbeat;
 
     private const ushort PduTypeDemandActive = 0x0001;
     private const ushort PduTypeConfirmActive = 0x0003;
@@ -370,5 +370,5 @@ internal static partial class RdpActivationAndPdu
     }
 
     private static bool ValidateLicenseBody(ReadOnlySpan<byte> body)
-        => RdpClientLicensing.IsValidServerLicensingPreamble(body);
+        => LicensePreamble.IsValidServerLicensingPreamble(body);
 }

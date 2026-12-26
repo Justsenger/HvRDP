@@ -94,7 +94,7 @@ public sealed partial class HvRdpSession : IAsyncDisposable
         {
             if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _connected) == 0) return false;
             if (quality == QualityMode) return true;
-            if (!_inputQueue.TryEnqueue(new() { Kind = OutboundCommandKind.ChangeQuality })) return false;
+            if (!_inputQueue.TryEnqueue(new() { Kind = OutboundItem.Operation.ChangeQuality })) return false;
             Volatile.Write(ref _quality, (int)quality);
             return true;
         }
@@ -151,8 +151,6 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     private uint _activeShareId;
     private ushort _activeUserChannelId;
     private ushort _activeIoChannelId;
-    private ushort _activeMessageChannelId;
-    private IRdpSecurityLayer? _activeSecurityLayer;
 
     /// <summary>Subscribes to shared Direct3D 11 GPU frame notifications in enhanced mode.</summary>
     public IDisposable SubscribeGpuFrames(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader)
@@ -219,7 +217,7 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     private async Task StopAndDisposeAsync()
     {
         if (Volatile.Read(ref _pointerActivity) != 0 && Volatile.Read(ref _connected) != 0 &&
-            _inputQueue.TryEnqueue(new() { Kind = OutboundCommandKind.ReleasePointers }))
+            _inputQueue.TryEnqueue(new() { Kind = OutboundItem.Operation.ReleasePointers }))
         {
             try { await _released.Task.WaitAsync(TimeSpan.FromMilliseconds(150)).ConfigureAwait(false); }
             catch (TimeoutException) { }
@@ -259,28 +257,6 @@ public sealed partial class HvRdpSession : IAsyncDisposable
 
     private partial IDisposable SubscribeGpuFramesCore(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader);
 
-    internal static void RaiseEventSafely(Action? handler)
-    {
-        if (handler is null)
-            return;
-        foreach (Action single in handler.GetInvocationList())
-        {
-            try { single(); }
-            catch { }
-        }
-    }
-
-    internal static void RaiseEventSafely<T>(Action<T>? handler, T arg)
-    {
-        if (handler is null)
-            return;
-        foreach (Action<T> single in handler.GetInvocationList())
-        {
-            try { single(arg); }
-            catch { }
-        }
-    }
-
     internal void DeliverFrameToSubscribers(HvRdpFrame frame)
     {
         Volatile.Write(ref _desktopWidth, frame.Width);
@@ -317,20 +293,20 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     internal void OnConnectedInternal(HvRdpConnectedInfo info)
     {
         if (Interlocked.Exchange(ref _connected, 1) == 0)
-            RaiseEventSafely(Connected, info);
+            EventDispatch.Raise(Connected, info);
     }
 
     internal void OnLoginCompletedInternal()
     {
         if (Volatile.Read(ref _connected) != 0)
-            RaiseEventSafely(LoginCompleted);
+            EventDispatch.Raise(LoginCompleted);
     }
 
     internal void OnCursorChangedInternal(HvRdpCursorUpdate update)
-        => RaiseEventSafely(CursorChanged, update);
+        => EventDispatch.Raise(CursorChanged, update);
 
     internal void OnResizeRejectedInternal(uint errorCode)
-        => RaiseEventSafely(ResizeRejected, errorCode);
+        => EventDispatch.Raise(ResizeRejected, errorCode);
 
     internal void SetAutoDetectMetricsInternal(uint bandwidthKbps, uint averageRttMs, uint baseRttMs)
     {

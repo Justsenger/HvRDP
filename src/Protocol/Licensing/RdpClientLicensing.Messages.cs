@@ -1,7 +1,6 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Security.Cryptography;
-using HvRDP.Security;
 
 namespace HvRDP.Protocol;
 
@@ -60,7 +59,7 @@ internal sealed partial class RdpClientLicensing
             return false;
 
         ReadOnlySpan<byte> effectiveCert = certBlobData.IsEmpty ? _fallbackServerCertBlob : certBlobData;
-        if (!StandardRdpSecurity.TryExtractServerRsaPublicKey(effectiveCert, out BigInteger modulus, out BigInteger exponent, out int modulusBytes))
+        if (!ServerCertificate.TryExtractServerRsaPublicKey(effectiveCert, out BigInteger modulus, out BigInteger exponent, out int modulusBytes))
             return false;
 
         // 5. ScopeList: dwScopeCount(4) + ScopeArray[dwScopeCount]

@@ -75,7 +75,7 @@ internal sealed partial class FastPathCodec
             case OutboundCommandKind.ScanCode:
             {
                 bool ext = cmd.Extended;
-                BoundedInputQueue.NormalizeScanCode(cmd.Code, ref ext);
+                InputRules.NormalizeScanCode(cmd.Code, ref ext);
                 byte flags = 0;
                 if (!cmd.Down)
                     flags |= FastPathKbdRelease;
@@ -117,7 +117,7 @@ internal sealed partial class FastPathCodec
 
             case OutboundCommandKind.KeyboardSync:
             {
-                byte toggleFlags = (byte)(cmd.AuxA & 0x0Fu);
+                byte toggleFlags = (byte)(cmd.Toggles & 0x0Fu);
                 events[0] = (byte)((FastPathInputEventSync << 5) | toggleFlags);
                 numEvents = 1;
                 len = 1;
@@ -128,7 +128,7 @@ internal sealed partial class FastPathCodec
             case OutboundCommandKind.RelativePointer:
             {
                 bool relative = cmd.Kind == OutboundCommandKind.RelativePointer;
-                if (!BoundedInputQueue.ValidateRelativePointer(cmd.Button, cmd.Down, cmd.Wheel, 1, 1, cmd.HorizontalWheel))
+                if (!InputRules.ValidateRelativePointer(cmd.Button, cmd.Down, cmd.Wheel, 1, 1, cmd.HorizontalWheel))
                     return [];
                 bool extended = cmd.Button is HvRdpPointerButton.XButton1 or HvRdpPointerButton.XButton2;
                 bool scroll = cmd.Wheel != 0 || cmd.HorizontalWheel != 0;
