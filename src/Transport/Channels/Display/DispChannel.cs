@@ -25,6 +25,7 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
     private readonly object _gate = new();
     private readonly Action _signalDispatcher;
     private readonly Action<uint>? _onResizeRejected;
+    private readonly Queue<uint> _pendingRejections = new(2);
 
     private readonly Func<(uint Version, bool ActiveHevc, bool Fallback2k)>? _graphicsMode;
 
@@ -38,7 +39,14 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
 
     private bool _hasSentOnce;
     private ulong _lastSendTickMs;
-    private bool _hasPendingResize;
+    private enum Pending { None, Normal, NotReady }
+    private Pending _pending;
+    private bool _replayed;
+    private bool _newBindingReady;
+    private bool _loggedIn;
+    private bool _desktopFrame;
+    private bool _implicitLayout;
+    private uint _lastScale;
     private (int Width, int Height, uint Scale)? _target;
     private (int Width, int Height)? _lastSent;
 
@@ -48,17 +56,6 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             return (_target, _lastSent);
     }
 
-    internal bool TryUpdateReconnectTarget(int width, int height, uint scale)
-    {
-        lock (_gate)
-        {
-            if (!_hasPendingResize || _capsReceived || _invalidCaps)
-                return false;
-            _target = (width, height, scale);
-            return true;
-        }
-    }
-
     internal void PrepareReconnect(int width, int height, uint scale)
     {
         lock (_gate)
@@ -66,13 +63,17 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
             _pendingRejections.Clear();
             _target = (width, height, scale);
             _lastSent = null;
-            _hasPendingResize = true;
+            _pending = Pending.Normal;
+            // The fitted activation size need not be the user's original request.
+            _implicitLayout = true;
+            _loggedIn = _desktopFrame = _replayed = _newBindingReady = false;
+            _isOpen = _capsReceived = false;
+            _sendCallback = null;
             _hasSentOnce = _invalidCaps = false;
             _lastSendTickMs = 0;
             _maxNumMonitors = _maxAreaFactorA = _maxAreaFactorB = 0;
         }
     }
-    private readonly Queue<uint> _pendingRejections = new(2);
 
     public DispChannel(Action signalDispatcher, Action<uint>? onResizeRejected = null,
         Func<(uint Version, bool ActiveHevc, bool Fallback2k)>? graphicsMode = null)
@@ -99,6 +100,7 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         lock (_gate)
         {
             _sendCallback = sendCallback;
+            _newBindingReady = false;
             _invalidCaps = false;
             _hasSentOnce = false;
             _isOpen = false;
@@ -121,12 +123,11 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         lock (_gate)
         {
             _isOpen = false;
-            _capsReceived = false;
+            _hasSentOnce = _invalidCaps = _capsReceived = false;
             _sendCallback = null;
-            if (_hasPendingResize)
+            if (_pending == Pending.Normal)
             {
-                _hasPendingResize = false;
-                _pendingRejections.Enqueue(ErrorNotReady);
+                RejectLocked(ErrorNotReady);
                 hadPending = true;
             }
         }
@@ -155,134 +156,147 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         uint factorA = BinaryPrimitives.ReadUInt32LittleEndian(completePdu[12..16]);
         uint factorB = BinaryPrimitives.ReadUInt32LittleEndian(completePdu[16..20]);
 
-        byte[]? immediateLayout = null;
-        Action<ReadOnlySpan<byte>>? sender = null;
-        bool rejected = false;
-
         lock (_gate)
         {
+            bool wasReady = _capsReceived;
             _maxNumMonitors = maxMon;
             _maxAreaFactorA = factorA;
             _maxAreaFactorB = factorB;
             _capsReceived = _maxNumMonitors >= 1 && factorA != 0 && factorB != 0;
             _invalidCaps = !_capsReceived;
-
-            if (_hasPendingResize && _target is { } pending)
-            {
-                if (!_capsReceived || !IsWithinServerAreaLimitLocked(pending.Width, pending.Height))
-                {
-                    _hasPendingResize = false;
-                    _pendingRejections.Enqueue(ErrorInvalidParameter);
-                    rejected = true;
-                }
-                else if (_isOpen && _sendCallback is not null)
-                {
-                    ulong now = (ulong)Environment.TickCount64;
-                    if (!_hasSentOnce || now - _lastSendTickMs >= HvRdpLimits.DispThrottleIntervalMs)
-                    {
-                        immediateLayout = BuildSafeLayoutLocked(pending.Width, pending.Height, pending.Scale);
-                        sender = _sendCallback;
-                        _hasPendingResize = false;
-                        _hasSentOnce = true;
-                        _lastSendTickMs = now;
-                    }
-                }
-            }
+            if (!wasReady && _capsReceived) _newBindingReady = true;
         }
+        FlushOrSchedule((ulong)Environment.TickCount64);
+    }
 
-        if (immediateLayout is not null && sender is not null)
-            sender(immediateLayout);
+    internal void OnLoginCompleted()
+    {
+        lock (_gate) _loggedIn = true;
+    }
 
-        if (rejected || _hasPendingResize)
-            _signalDispatcher();
+    internal void OnDesktopFrame()
+    {
+        if (!Volatile.Read(ref _loggedIn) || Volatile.Read(ref _desktopFrame)) return;
+        lock (_gate)
+        {
+            if (!_loggedIn || _desktopFrame) return;
+            _desktopFrame = true;
+            if (_pending != Pending.NotReady) return;
+        }
+        // A GPU frame may arrive on the graphics worker. Only wake the dispatcher here.
+        _signalDispatcher();
+    }
+
+    internal void RejectResize(uint errorCode)
+    {
+        lock (_gate) RejectLocked(errorCode);
+        _signalDispatcher();
+    }
+
+    // Record the transition before publishing the event. Late event delivery must never
+    // re-arm a retry for a different request or for an already replaced DVC.
+    private void RejectLocked(uint errorCode)
+    {
+        _pendingRejections.Enqueue(errorCode);
+        _newBindingReady = false;
+        if (errorCode == ErrorNotReady && _target.HasValue && !_replayed)
+            _pending = Pending.NotReady;
+        else
+        {
+            _pending = Pending.None;
+            if (errorCode != ErrorNotReady) _target = null;
+        }
+    }
+
+    // Store the intent synchronously. An older queued resize must never overwrite a newer
+    // target when login, CAPS and UI input race. Only the dispatcher or DVC can emit a layout.
+    internal void QueueResize(int width, int height, uint desktopScale)
+    {
+        if (StageResize(width, height, desktopScale)) _signalDispatcher();
     }
 
     public void RequestResize(int width, int height, uint desktopScale, ulong nowTickMs)
     {
+        if (StageResize(width, height, desktopScale)) FlushOrSchedule(nowTickMs);
+    }
+
+    private bool StageResize(int width, int height, uint desktopScale)
+    {
         int evenWidth = width & ~1;
-        if (evenWidth < HvRdpLimits.MinDesktopDimension || evenWidth > HvRdpLimits.MaxSurfaceDimension ||
-            height < HvRdpLimits.MinDesktopDimension || height > HvRdpLimits.MaxSurfaceDimension ||
-            desktopScale < HvRdpLimits.MinDesktopScale || desktopScale > HvRdpLimits.MaxDesktopScale)
-        {
-            EnqueueRejection(ErrorInvalidParameter);
-            return;
-        }
-
-        byte[]? layoutToSend = null;
-        Action<ReadOnlySpan<byte>>? sender = null;
-        bool scheduleTimer = false;
-        bool rejected = false;
-
         lock (_gate)
         {
-            if (!_isOpen && !_hasPendingResize)
+            if (evenWidth < HvRdpLimits.MinDesktopDimension || evenWidth > HvRdpLimits.MaxSurfaceDimension ||
+                height < HvRdpLimits.MinDesktopDimension || height > HvRdpLimits.MaxSurfaceDimension ||
+                desktopScale < HvRdpLimits.MinDesktopScale || desktopScale > HvRdpLimits.MaxDesktopScale ||
+                _invalidCaps || (_capsReceived && !IsWithinServerAreaLimitLocked(evenWidth, height)))
             {
-                // Keep the latest intent even if the first connection is still at LogonUI.
-                _target = (evenWidth, height, desktopScale);
-                _pendingRejections.Enqueue(ErrorNotReady);
-                rejected = true;
+                RejectLocked(ErrorInvalidParameter);
+                return true;
             }
-            else if (_invalidCaps || (_capsReceived && !IsWithinServerAreaLimitLocked(evenWidth, height)))
+
+            var requested = (evenWidth, height, desktopScale);
+            if (_target == requested && (_pending != Pending.None ||
+                (!_implicitLayout && _hasSentOnce && _lastScale == desktopScale && _lastSent == FitLocked(evenWidth, height))))
             {
-                _pendingRejections.Enqueue(ErrorInvalidParameter);
-                rejected = true;
+                _implicitLayout = false;
+                return false;
             }
-            else
-            {
-                _target = (evenWidth, height, desktopScale);
-                if (_capsReceived && (!_hasSentOnce || nowTickMs - _lastSendTickMs >= HvRdpLimits.DispThrottleIntervalMs))
-                {
-                    layoutToSend = BuildSafeLayoutLocked(evenWidth, height, desktopScale);
-                    sender = _sendCallback;
-                    _hasPendingResize = false;
-                    _hasSentOnce = true;
-                    _lastSendTickMs = nowTickMs;
-                }
-                else
-                {
-                    _hasPendingResize = true;
-                    scheduleTimer = _capsReceived;
-                }
-            }
+            _implicitLayout = false;
+            _target = requested;
+            _replayed = false;
+            if (_pending != Pending.None) return false;
+            if (!_isOpen) RejectLocked(ErrorNotReady);
+            else _pending = Pending.Normal;
+            return true;
         }
+    }
 
-        if (layoutToSend is not null && sender is not null)
-            sender(layoutToSend);
-
-        if (scheduleTimer || rejected)
-            _signalDispatcher();
+    private void FlushOrSchedule(ulong now)
+    {
+        int wait = GetWaitTimeoutMs(now);
+        lock (_gate)
+            if (wait == Timeout.Infinite && _pendingRejections.Count == 0) return;
+        _signalDispatcher();
     }
 
     public int GetWaitTimeoutMs(ulong nowTickMs)
     {
-        byte[]? dueLayout = null;
-        Action<ReadOnlySpan<byte>>? sender = null;
-        int waitMs = Timeout.Infinite;
-
+        Action<ReadOnlySpan<byte>>? sender;
+        (int Width, int Height) size;
+        uint scale;
         lock (_gate)
         {
-            if (_hasPendingResize && _target is { } pending && _isOpen && _capsReceived && _sendCallback is not null)
+            if (_pending == Pending.None || _target is not { } pending || !_isOpen || _sendCallback is null)
+                return Timeout.Infinite;
+            if (_invalidCaps || (_capsReceived && !IsWithinServerAreaLimitLocked(pending.Width, pending.Height)))
             {
-                ulong elapsed = _hasSentOnce && nowTickMs >= _lastSendTickMs ? nowTickMs - _lastSendTickMs : HvRdpLimits.DispThrottleIntervalMs;
-                if (elapsed >= HvRdpLimits.DispThrottleIntervalMs)
-                {
-                    dueLayout = BuildSafeLayoutLocked(pending.Width, pending.Height, pending.Scale);
-                    sender = _sendCallback;
-                    _hasPendingResize = false;
-                    _hasSentOnce = true;
-                    _lastSendTickMs = nowTickMs;
-                }
-                else
-                {
-                    waitMs = Math.Max(1, (int)(HvRdpLimits.DispThrottleIntervalMs - elapsed));
-                }
+                RejectLocked(ErrorInvalidParameter);
+                return Timeout.Infinite;
             }
+            if (!_capsReceived || (_pending == Pending.NotReady && !_newBindingReady && !_desktopFrame))
+                return Timeout.Infinite;
+
+            ulong elapsed = _hasSentOnce && nowTickMs >= _lastSendTickMs
+                ? nowTickMs - _lastSendTickMs : HvRdpLimits.DispThrottleIntervalMs;
+            if (elapsed < HvRdpLimits.DispThrottleIntervalMs)
+                return (int)(HvRdpLimits.DispThrottleIntervalMs - elapsed);
+
+            // Re-evaluate at send time. Negotiation may have changed during coalescing.
+            size = FitLocked(pending.Width, pending.Height);
+            scale = pending.Scale;
+            sender = _sendCallback;
+            _lastSent = size;
+            _lastScale = scale;
+            _replayed = _pending == Pending.NotReady;
+            _pending = Pending.None;
+            _hasSentOnce = true;
+            _lastSendTickMs = nowTickMs;
         }
 
-        if (dueLayout is not null && sender is not null)
-            sender(dueLayout);
-
-        return waitMs;
+        Span<byte> layout = stackalloc byte[56];
+        WriteMonitorLayout(size.Width, size.Height, scale, layout);
+        sender(layout);
+        return Timeout.Infinite;
     }
 
     public void DrainPendingEventsOutsideLocks()
@@ -301,13 +315,10 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         }
     }
 
-    private byte[] BuildSafeLayoutLocked(int width, int height, uint scale)
+    private (int Width, int Height) FitLocked(int width, int height)
     {
-        // Re-evaluate at send time. Negotiation may have changed during coalescing.
         var (version, activeHevc, fallback2k) = _graphicsMode?.Invoke() ?? default;
-        var size = FitDesktop(version, width, height, activeHevc, fallback2k);
-        _lastSent = size;
-        return BuildMonitorLayoutPdu(size.Width, size.Height, scale);
+        return FitDesktop(version, width, height, activeHevc, fallback2k);
     }
 
     private const int FallbackEdge = 2560;
@@ -337,6 +348,13 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
 
     public static byte[] BuildMonitorLayoutPdu(int width, int height, uint desktopScale)
     {
+        byte[] pdu = new byte[56];
+        WriteMonitorLayout(width, height, desktopScale, pdu);
+        return pdu;
+    }
+
+    private static void WriteMonitorLayout(int width, int height, uint desktopScale, Span<byte> s)
+    {
         int evenWidth = Math.Clamp(width & ~1, HvRdpLimits.MinDesktopDimension, HvRdpLimits.MaxSurfaceDimension);
         int clampedHeight = Math.Clamp(height, HvRdpLimits.MinDesktopDimension, HvRdpLimits.MaxSurfaceDimension);
         uint clampedScale = Math.Clamp(desktopScale, HvRdpLimits.MinDesktopScale, HvRdpLimits.MaxDesktopScale);
@@ -344,9 +362,6 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
 
         uint physWidthMm = (uint)Math.Clamp((long)((ulong)evenWidth * 2540UL / (96UL * clampedScale)), 10L, 10000L);
         uint physHeightMm = (uint)Math.Clamp((long)((ulong)clampedHeight * 2540UL / (96UL * clampedScale)), 10L, 10000L);
-
-        byte[] pdu = new byte[56];
-        Span<byte> s = pdu;
 
         // DISPLAY_CONTROL_HEADER (8 bytes): Type (4), Length (4)
         BinaryPrimitives.WriteUInt32LittleEndian(s[0..4], PduTypeMonitorLayout);
@@ -367,8 +382,6 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         BinaryPrimitives.WriteUInt32LittleEndian(s[44..48], 0u); // ORIENTATION_LANDSCAPE
         BinaryPrimitives.WriteUInt32LittleEndian(s[48..52], clampedScale);
         BinaryPrimitives.WriteUInt32LittleEndian(s[52..56], deviceScale);
-
-        return pdu;
     }
 
     private bool IsWithinServerAreaLimitLocked(int width, int height)
@@ -380,14 +393,5 @@ internal sealed class DispChannel : ISingleInstanceChannel, IDynamicChannelInsta
         ulong area = (ulong)width * (ulong)height;
         return _maxNumMonitors != 0 &&
             (area + _maxNumMonitors - 1) / _maxNumMonitors <= (ulong)_maxAreaFactorA * _maxAreaFactorB;
-    }
-
-    private void EnqueueRejection(uint errorCode)
-    {
-        lock (_gate)
-        {
-            _pendingRejections.Enqueue(errorCode);
-        }
-        _signalDispatcher();
     }
 }

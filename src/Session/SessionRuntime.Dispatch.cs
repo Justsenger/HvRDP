@@ -60,9 +60,11 @@ internal sealed partial class SessionRuntime
 
         DrainChannelEventsOutsideLocks();
 
-        if (Interlocked.Exchange(ref _run.LoginPending, 0) != 0)
+        if (Volatile.Read(ref _run.LoginPending) != 0)
         {
             OnLoginCompletedInternal();
+            if (Interlocked.Exchange(ref _run.LoginPending, 0) == 2)
+                _dispChannel?.OnDesktopFrame();
         }
     }
 

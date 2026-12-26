@@ -30,7 +30,7 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         _quality = (int)options.Quality;
         _compositor = new FrameCompositor(options.NativeCursorMode);
         _inputSink = new InputSinkImpl(this);
-        Graphics = new(options, _compositor, SignalDispatcher, RecordObservedCodecMaskInternal, _desktop.Present);
+        Graphics = new(options, _compositor, SignalDispatcher, RecordObservedCodecMaskInternal, PresentDesktop);
         InitializeEndpoints();
     }
 
@@ -188,9 +188,21 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         }
     }
 
+    internal void PresentDesktop(int width, int height)
+    {
+        if (width <= 0 || height <= 0) return;
+        _desktop.Present(width, height);
+        if (_dispChannel is null) return;
+        // A frame can be published between receiving the login notification and draining it.
+        var run = _run;
+        if (Volatile.Read(ref run.LoginPending) == 1)
+            Interlocked.CompareExchange(ref run.LoginPending, 2, 1);
+        _dispChannel.OnDesktopFrame();
+    }
+
     internal void DeliverFrameToSubscribers(HvRdpFrame frame)
     {
-        _desktop.Present(frame.Width, frame.Height);
+        PresentDesktop(frame.Width, frame.Height);
 
         var handlers = FrameReceived;
         if (handlers is null)
@@ -217,15 +229,16 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
 
     internal void OnLoginCompletedInternal()
     {
-        if (Volatile.Read(ref _connected) != 0)
-            EventDispatch.Raise(LoginCompleted);
+        if (Volatile.Read(ref _connected) == 0) return;
+        _dispChannel?.OnLoginCompleted();
+        EventDispatch.Raise(LoginCompleted);
     }
 
     internal void OnCursorChangedInternal(HvRdpCursorUpdate update)
         => EventDispatch.Raise(CursorChanged, update);
 
     internal void OnResizeRejectedInternal(uint errorCode)
-        => EventDispatch.Raise(ResizeRejected, errorCode);
+        => _dispChannel?.RejectResize(errorCode);
 
     internal void RecordObservedCodecMaskInternal(uint maskBit)
         => Interlocked.Or(ref _run.ObservedCodecs, maskBit);

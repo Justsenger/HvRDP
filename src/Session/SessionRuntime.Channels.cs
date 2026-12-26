@@ -29,7 +29,7 @@ internal sealed partial class SessionRuntime
     private void InitializeEndpoints()
     {
         if (!_options.EnhancedMode) return;
-        _dispChannel = new(SignalDispatcher, OnResizeRejectedInternal,
+        _dispChannel = new(SignalDispatcher, error => EventDispatch.Raise(ResizeRejected, error),
             () => (NegotiatedGfxVersion, Graphics.Current?.ActiveHevc == true, _desktop.BudgetLimited));
         if (_options.RedirectClipboard)
             _cliprdrChannel = new(_run.Channels, SignalDispatcher, InjectPasteCtrlV, _options.RedirectFileClipboard);

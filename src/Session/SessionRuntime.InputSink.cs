@@ -122,17 +122,8 @@ internal sealed partial class SessionRuntime
 
             lock (owner._desktop.Gate)
             {
-                // CAPS may arrive before the outbound loop resumes after a reconnect.
-                if (owner._desktop.BudgetLimited && owner._dispChannel!.TryUpdateReconnectTarget(evenWidth, height, desktopScale))
-                    return true;
-
-                return owner._run.Outbound.TryEnqueue(new OutboundItem
-                {
-                    Kind = OutboundItem.Operation.DisplayResize,
-                    Width = evenWidth,
-                    Height = height,
-                    Scale = desktopScale,
-                });
+                owner._dispChannel!.QueueResize(evenWidth, height, desktopScale);
+                return true;
             }
         }
     }

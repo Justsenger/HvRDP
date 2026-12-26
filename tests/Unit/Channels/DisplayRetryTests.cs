@@ -1,0 +1,161 @@
+using HvRDP.Channels;
+
+namespace HvRDP.Tests;
+
+[TestClass]
+public sealed class DisplayRetryTests
+{
+    private static ReadOnlySpan<byte> Caps => [5,0,0,0, 20,0,0,0, 1,0,0,0, 0,16,0,0, 112,8,0,0];
+
+    private static void Bind(DispChannel display, List<byte[]> sent)
+    {
+        var channel = display.AcceptChannel(7, bytes => sent.Add(bytes.ToArray()))!;
+        channel.OnOpen();
+        channel.OnDataReceived(Caps);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void TemporaryRejectionWaitsForLoginAndFrameAndUsesLatestIntent(bool changed)
+    {
+        List<byte[]> sent = [];
+        List<uint> errors = [];
+        var display = new DispChannel(static () => { }, errors.Add);
+        Bind(display, sent);
+        display.RequestResize(1280, 720, 100, 1000);
+        display.RejectResize(0x15);
+        if (changed)
+        {
+            display.RequestResize(1440, 900, 125, 1300);
+            display.RequestResize(1921, 1080, 175, 1400);
+        }
+        display.OnDesktopFrame();
+        display.OnDataReceived(Caps);
+        display.DrainPendingEventsOutsideLocks();
+        CollectionAssert.AreEqual(new uint[] { 0x15 }, errors);
+        Assert.AreEqual(Timeout.Infinite, display.GetWaitTimeoutMs(1500));
+        display.OnLoginCompleted();
+        Assert.AreEqual(Timeout.Infinite, display.GetWaitTimeoutMs(1700));
+        Assert.HasCount(1, sent);
+
+        display.OnDesktopFrame();
+        Assert.AreEqual(Timeout.Infinite, display.GetWaitTimeoutMs(2000));
+        var target = changed ? (1920, 1080, 175u) : (1280, 720, 100u);
+        CollectionAssert.AreEqual(DispChannel.BuildMonitorLayoutPdu(target.Item1, target.Item2, target.Item3), sent[1]);
+        display.OnLoginCompleted();
+        display.OnDesktopFrame();
+        display.RejectResize(0x15);
+        display.GetWaitTimeoutMs(3000);
+        Assert.HasCount(2, sent);
+    }
+
+    [TestMethod]
+    public void MissingChannelReplaysOnceOnValidCapsAndDeduplicatesWidthHeightAndDpi()
+    {
+        List<byte[]> sent = [];
+        List<uint> errors = [];
+        var display = new DispChannel(static () => { }, errors.Add);
+        display.RequestResize(1280, 720, 125, 100);
+        display.RequestResize(1601, 900, 175, 200);
+        display.OnLoginCompleted();
+        display.OnDesktopFrame();
+        display.GetWaitTimeoutMs(1000);
+        Assert.IsEmpty(sent);
+        Bind(display, sent);
+        // A delayed notification must not cause another attempt.
+        display.DrainPendingEventsOutsideLocks();
+        CollectionAssert.AreEqual(new uint[] { 0x15 }, errors);
+        CollectionAssert.AreEqual(DispChannel.BuildMonitorLayoutPdu(1600, 900, 175), sent.Single());
+        ulong tick = (ulong)Environment.TickCount64;
+        display.RequestResize(1600, 900, 175, tick + 5);
+        display.RequestResize(1601, 900, 175, tick + 500);
+        display.OnDataReceived(Caps);
+        display.GetWaitTimeoutMs(tick + 1000);
+        Assert.HasCount(1, sent);
+        display.RequestResize(1600, 900, 200, tick + 1500);
+        Assert.HasCount(2, sent);
+        CollectionAssert.AreEqual(DispChannel.BuildMonitorLayoutPdu(1600, 900, 200), sent[1]);
+    }
+
+    [TestMethod]
+    public void InterleavedInputAndRejectionCannotRestoreAnOlderLayout()
+    {
+        List<byte[]> sent = [];
+        var display = new DispChannel(static () => { });
+        Bind(display, sent);
+        display.RequestResize(1280, 720, 100, 1000);
+        display.QueueResize(1400, 800, 125);
+        display.RejectResize(0x15);
+        for (int i = 0; i < 512; i++)
+            display.QueueResize(1600 + i, 900, 175);
+        Assert.HasCount(1, sent);
+        display.OnLoginCompleted();
+        display.OnDesktopFrame();
+        display.GetWaitTimeoutMs(2000);
+        display.QueueResize(2110, 900, 175);
+        display.GetWaitTimeoutMs(3000);
+        Assert.HasCount(2, sent);
+        CollectionAssert.AreEqual(DispChannel.BuildMonitorLayoutPdu(2110, 900, 175), sent[1]);
+    }
+
+    [TestMethod]
+    public void ClosingDuringThrottleTransfersOnlyThePendingLayoutToTheNewChannel()
+    {
+        List<byte[]> old = [], fresh = [];
+        var display = new DispChannel(static () => { });
+        Bind(display, old);
+        display.RequestResize(1280, 720, 100, 1000);
+        display.RequestResize(1600, 900, 125, 1010);
+        display.OnClose();
+        Bind(display, fresh);
+        display.OnLoginCompleted();
+        display.OnDesktopFrame();
+        display.GetWaitTimeoutMs(9999);
+        Assert.HasCount(1, old);
+        CollectionAssert.AreEqual(DispChannel.BuildMonitorLayoutPdu(1600, 900, 125), fresh.Single());
+    }
+
+    [TestMethod]
+    [DataRow(0x57)]
+    [DataRow(5)]
+    public void PermanentFailureCancelsRetryAcrossDesktopAndChannelTransitions(int error)
+    {
+        List<byte[]> sent = [];
+        var display = new DispChannel(static () => { });
+        Bind(display, sent);
+        display.RequestResize(1280, 720, 100, 100);
+        display.RejectResize(0x15);
+        display.RejectResize((uint)error);
+        display.OnLoginCompleted();
+        display.OnDesktopFrame();
+        display.OnClose();
+        Bind(display, sent);
+        display.GetWaitTimeoutMs(5000);
+        Assert.HasCount(1, sent);
+        Assert.IsNull(display.GetDesktopState().Target);
+        display.RequestResize(1280, 720, 125, 5500);
+        Assert.HasCount(2, sent);
+    }
+
+    [TestMethod]
+    public void CapsCanInvalidateDeferredIntentAndThrottleStillAppliesToRetry()
+    {
+        List<uint> errors = [];
+        List<byte[]> sent = [];
+        var display = new DispChannel(static () => { }, errors.Add);
+        display.RequestResize(4096, 3000, 100, 100);
+        Bind(display, sent);
+        display.DrainPendingEventsOutsideLocks();
+        CollectionAssert.AreEqual(new uint[] { 0x15, 0x57 }, errors);
+        Assert.IsEmpty(sent);
+        display.RequestResize(1600, 900, 125, 1000);
+        display.RejectResize(0x15);
+        display.OnLoginCompleted();
+        display.OnDesktopFrame();
+        Assert.AreEqual(150, display.GetWaitTimeoutMs(1050));
+        Assert.HasCount(1, sent);
+        Assert.AreEqual(Timeout.Infinite, display.GetWaitTimeoutMs(1200));
+        Assert.HasCount(2, sent);
+    }
+}
