@@ -86,17 +86,24 @@ internal sealed partial class RdpgfxChannel : ISingleInstanceChannel
         return new ChannelInstance(this, sendCallback);
     }
 
+    private readonly record struct OfferSnapshot(HvRdpQualityMode Mode, bool H264, bool Hevc);
+
+    private OfferSnapshot CaptureOffer() => _qualityMode == HvRdpQualityMode.Quality
+        ? new(_qualityMode, false, false)
+        : new(_qualityMode, _pipeline.CanDecodeH264, _pipeline.CanDecodeHevc);
+
     internal byte[] BuildCapsAdvertisePdu(out List<AdvertisedCapSet> advertised)
-        => BuildCapsAdvertisePdu(_qualityMode, _pipeline.CanDecodeH264, _pipeline.CanDecodeHevc, out advertised);
+    {
+        // Freeze both eligibility decisions before building any version of this offer.
+        OfferSnapshot offer = CaptureOffer();
+        return BuildCapsAdvertisePdu(offer.Mode, offer.H264, offer.Hevc, out advertised);
+    }
 
     internal static byte[] BuildCapsAdvertisePdu(HvRdpQualityMode mode, bool canH264, bool canHevc,
         out List<AdvertisedCapSet> advertised)
     {
         bool thinClient = mode == HvRdpQualityMode.FrameRate;
         bool enableAvc = mode != HvRdpQualityMode.Quality && canH264;
-        // Windows 26100+ rdpserverbase.dll CheckCodecSupport caps H.264 at 4096x2304 (9,437,184 px) and disables
-        // hardware video above that threshold unless HEVC_ENABLE (up to 8192x8192) is advertised on V112+.
-        // Advertise HevcEnable in both Balanced and FrameRate modes while keeping AvcMmEnable on V113+ in Balanced.
         bool enableHevc = mode != HvRdpQualityMode.Quality && canHevc;
         bool enableAvcMm = mode == HvRdpQualityMode.Balanced && enableAvc;
 

@@ -27,9 +27,11 @@ internal sealed partial class RdpgfxChannel
         private readonly object _negotiation = new();
         public void OnOpen()
         {
-            _owner._pipeline.DropAllSurfacesAndCache();
-            Volatile.Write(ref _owner._active, this);
-            AdvertiseCapabilities();
+            lock (_negotiation)
+            {
+                Volatile.Write(ref _owner._active, this);
+                AdvertiseCapabilities(reset: false);
+            }
         }
 
         public void OnClose()
@@ -38,8 +40,7 @@ internal sealed partial class RdpgfxChannel
             {
                 if (Interlocked.CompareExchange(ref _owner._active, null, this) == this)
                     _owner._pipeline.DropAllSurfacesAndCache();
-                _capsConfirmed = false;
-                Array.Clear(_allowedCodecs);
+                ClearNegotiation();
             }
         }
 
@@ -75,11 +76,25 @@ internal sealed partial class RdpgfxChannel
             }
         }
 
-        private void AdvertiseCapabilities()
+        private void ClearNegotiation()
         {
             _capsConfirmed = false;
+            _confirmedVersion = _confirmedFlags = 0;
+            _frameStartTickMs = 0;
             Array.Clear(_allowedCodecs);
-            byte[] pdu = _owner.BuildCapsAdvertisePdu(out _lastAdvertised);
+            _lastAdvertised = [];
+        }
+
+        private void AdvertiseCapabilities(bool reset)
+        {
+            ClearNegotiation();
+            _owner._pipeline.DropAllSurfacesAndCache();
+            if (reset) _owner._onCapsUpdated(0u, false);
+
+            // Only this instance owns the generated list. Replace it as a unit before
+            // sending, since a synchronous callback can already deliver the confirmation.
+            byte[] pdu = _owner.BuildCapsAdvertisePdu(out var advertised);
+            _lastAdvertised = advertised;
             _send(pdu);
         }
 
@@ -92,12 +107,7 @@ internal sealed partial class RdpgfxChannel
                     break;
 
                 case CmdCapsReset:
-                    _confirmedVersion = 0u;
-                    _confirmedFlags = 0u;
-                    _frameStartTickMs = 0;
-                    _owner._pipeline.DropAllSurfacesAndCache();
-                    _owner._onCapsUpdated(0u, false);
-                    AdvertiseCapabilities();
+                    AdvertiseCapabilities(reset: true);
                     break;
 
                 case CmdResetGraphics:
@@ -204,8 +214,6 @@ internal sealed partial class RdpgfxChannel
             if (dataLen != (uint)(body.Length - 8))
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "RDPGFX_CAPS_CONFIRM_PDU capsDataLength mismatch.");
 
-            uint flags = dataLen >= 4 ? BinaryPrimitives.ReadUInt32LittleEndian(body[8..12]) : 0u;
-
             AdvertisedCapSet? matched = null;
             for (int i = 0; i < _lastAdvertised.Count; i++)
             {
@@ -219,6 +227,10 @@ internal sealed partial class RdpgfxChannel
             if (matched is null)
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Server confirmed unadvertised RDPGFX version 0x{version:X8}.");
 
+            if (dataLen < matched.Value.DataLength)
+                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Truncated capability data for version 0x{version:X8}.");
+
+            uint flags = BinaryPrimitives.ReadUInt32LittleEndian(body[8..12]);
             uint mandatoryMask = matched.Value.Flags & (RdpgfxCapsFlags.SmallCache | RdpgfxCapsFlags.AvcThinClient);
             if (mandatoryMask != 0 && (flags & (RdpgfxCapsFlags.SmallCache | RdpgfxCapsFlags.AvcThinClient)) != mandatoryMask)
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Server failed to confirm mandatory RDPGFX flags 0x{mandatoryMask:X8} on version 0x{version:X8}.");
@@ -226,18 +238,22 @@ internal sealed partial class RdpgfxChannel
             // A peer can confirm before its restarted encoder has exited the old profile.
             bool avc = AllowsAvc(matched.Value, flags);
 
-            Array.Fill(_allowedCodecs, true);
-            _allowedCodecs[RdpgfxCodecIds.Avc420] = avc;
-            _allowedCodecs[RdpgfxCodecIds.Avc444] = avc && version >= RdpgfxCapVersions.V100;
-            _allowedCodecs[RdpgfxCodecIds.Avc444V2] = avc && version >= RdpgfxCapVersions.V103;
-
-            _allowedCodecs[RdpgfxCodecIds.Hevc420] = version >= RdpgfxCapVersions.V112 &&
+            bool hevc = version >= RdpgfxCapVersions.V112 &&
                 (flags & matched.Value.Flags & RdpgfxCapsFlags.HevcEnable) != 0;
+            Span<bool> allowed = stackalloc bool[_allowedCodecs.Length];
+            allowed.Fill(true);
+            allowed[RdpgfxCodecIds.Avc420] = avc;
+            allowed[RdpgfxCodecIds.Avc444] = avc && version >= RdpgfxCapVersions.V100;
+            allowed[RdpgfxCodecIds.Avc444V2] = avc && version >= RdpgfxCapVersions.V103;
+            allowed[RdpgfxCodecIds.Hevc420] = hevc;
 
+            // Commit only after validation. Keep the peer's flags for diagnostics,
+            // but never let its HEVC bit expand the local offer.
+            _owner._pipeline.SetConfirmedCaps(version, hevc ? flags : flags & ~RdpgfxCapsFlags.HevcEnable);
+            allowed.CopyTo(_allowedCodecs);
             _confirmedVersion = version;
             _confirmedFlags = flags;
             _capsConfirmed = true;
-            _owner._pipeline.SetConfirmedCaps(version, flags);
             IHvRdpDiagnosticSink.Report(
                 _owner._diagnostics,
                 HvRdpDiagnosticKind.GfxCapabilitiesConfirmed,
