@@ -85,37 +85,52 @@ internal sealed partial class SessionRuntime
             ? new(error.ErrorCode, Volatile.Read(ref _run.LastError), error.Message, CancelledByCaller: false)
             : result;
 
+    private int _reconnectHResult;
+
     private async Task<ReconnectReason?> RunAttemptAsync(CancellationToken token,
         Func<(Stream Read, Stream Write)>? testStreams)
     {
-        bool graphicsFailure;
+        var run = _run;
+        long? generation = Graphics.Current?.DeviceGeneration;
+        _reconnectHResult = 0;
         try
         {
-            try
+            return await RunConnectionAsync(token, testStreams).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested && Volatile.Read(ref _disposed) == 0 &&
+            Volatile.Read(ref _backgroundFatalException) is null && Graphics.Current is { } gfx)
+        {
+            var failure = (ex as HvRdpProtocolException)?.InnerException as DxgiVideoMftDecoder.VideoDecodeFailure;
+            if (failure?.Status is < 0 and int hr) Interlocked.CompareExchange(ref _firstVideoError, hr, 0);
+
+            generation ??= gfx.DeviceGeneration;
+            if (Graphics.NeedsWorker) await Graphics.GetWorker();
+            if (token.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) throw;
+
+            int status = SessionGraphics.DeviceFailureStatus(ex, gfx);
+            if (GfxSurfacePipeline.IsDeviceLoss(status))
             {
-                graphicsFailure = await RunConnectionAsync(token, testStreams).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (!token.IsCancellationRequested && Volatile.Read(ref _disposed) == 0 &&
-                Graphics.Current is { IsHardwareD3D11: true } gfx)
-            {
-                await Graphics.GetWorker();
-                int status = SessionGraphics.DeviceFailureStatus(ex, gfx);
-                if (!GfxSurfacePipeline.IsDeviceLoss(status) || !gfx.RecoverDevice(status)) throw;
+                if (!gfx.RecoverDevice(status, generation.Value)) throw;
+                _reconnectHResult = status;
                 return ReconnectReason.GraphicsDeviceLost;
             }
-        }
-        catch (HvRdpProtocolException ex) when (ex.InnerException is DxgiVideoMftDecoder.VideoDecodeFailure failure)
-        {
-            if (failure.Status is int hr) Interlocked.CompareExchange(ref _firstVideoError, hr, 0);
-            if (token.IsCancellationRequested || Volatile.Read(ref _disposed) != 0 ||
-                Graphics.Current?.DisableFailedVideoDecoders() != true) throw;
+
+            if (failure is null) throw;
+            // VerifyDecodeResult already reported the codec, size and native HRESULT.
+            // Unknown codecs and failed H.264 have no lower hardware tier.
+            var mask = failure.Codec == VideoCodecMask.Hevc ? VideoCodecMask.Hevc : VideoCodecMask.All;
+            if (!gfx.DisableFailedVideoDecoders(mask)) throw;
+            _reconnectHResult = failure.Status ?? 0;
+            if (!gfx.IsInFrame) Graphics.SyncGpuToCpuIfNeeded();
             return ReconnectReason.VideoDecoderFailed;
         }
-
-        if (_run.QualityChanged) return ReconnectReason.QualityChanged;
-        if (graphicsFailure && _options.EnhancedMode && !_desktop.BudgetLimited)
-            return ReconnectReason.DesktopBudgetFallback;
-        return null;
+        finally
+        {
+            // Closing a graphics channel drops mappings, decoder state and caps.
+            // First classify/recover the stopped run, then close on its owner.
+            if (Graphics.NeedsWorker) await Graphics.GetWorker();
+            run.CloseChannels();
+        }
     }
 
     internal async ValueTask<bool> PrepareNextAsync(ReconnectReason reason)
@@ -137,8 +152,8 @@ internal sealed partial class SessionRuntime
                 : HvRdpDiagnosticSeverity.Warning,
             state: (long)reason,
             value: ((long)plan.Width << 32) | (uint)plan.Height,
-            hresult: reason == ReconnectReason.VideoDecoderFailed
-                ? Volatile.Read(ref _firstVideoError)
+            hresult: reason is ReconnectReason.VideoDecoderFailed or ReconnectReason.GraphicsDeviceLost
+                ? _reconnectHResult
                 : unchecked((int)Volatile.Read(ref previous.LastError)));
 
         bool hadLiveWorkers = previous.Transport?.HasLiveIoWorkers == true;
@@ -153,7 +168,8 @@ internal sealed partial class SessionRuntime
                 GC.Collect();
             }).ConfigureAwait(false);
         }
-        if (Graphics.Current is { IsHardwareD3D11: true }) await Graphics.GetWorker();
+        if (Graphics.NeedsWorker) await Graphics.GetWorker();
+        if (_stopCts.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return false;
         bool keepFrame = reason != ReconnectReason.DesktopBudgetFallback;
         Graphics.Current?.ResetConnection(keepFrame);
         if (!keepFrame) _compositor.ResetConnection();
