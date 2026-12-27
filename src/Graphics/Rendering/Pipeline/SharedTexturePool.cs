@@ -21,7 +21,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         nint hSourceProcessHandle,
         nint hSourceHandle,
         nint hTargetProcessHandle,
-        out nint lpTargetHandle,
+        out SafeFileHandle lpTargetHandle,
         uint dwDesiredAccess,
         [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
         uint dwOptions);
@@ -56,6 +56,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
     private uint _lastPublishedSlot;
     private int _latestSlot = -1;
     private ulong _epoch = 1;
+    private int _deviceGeneration;
     private long _gpuSequence;
     private ulong _nextMutexKey;
     private bool _gpuReadyForTake;
@@ -161,22 +162,25 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
                 return null;
 
             nint curProc = GetCurrentProcess();
-            if (!DuplicateKernelHandle(curProc, slot.SharedHandle, curProc, out nint dup, 0, false, DUPLICATE_SAME_ACCESS) || dup == 0)
-                return null;
+            bool duplicated = DuplicateKernelHandle(curProc, slot.SharedHandle, curProc,
+                out SafeFileHandle handle, 0, false, DUPLICATE_SAME_ACCESS);
+            bool transferred = false;
+            try
+            {
+                if (!duplicated || handle.IsInvalid)
+                    return null;
 
-            slot.HandedOut = true;
-            _gpuReadyForTake = false;
-
-            return new HvRdpGpuFrame(
-                adapterLuid: _adapterLuid,
-                epoch: _epoch,
-                sequence: _gpuSequence,
-                slot: _latestSlot,
-                width: _poolWidth,
-                height: _poolHeight,
-                textureHandle: new SafeFileHandle(dup, ownsHandle: true),
-                readKey: slot.ReadKey,
-                returnKey: slot.ReturnKey);
+                var frame = new HvRdpGpuFrame(_adapterLuid, _epoch, _gpuSequence, _latestSlot,
+                    _poolWidth, _poolHeight, handle, slot.ReadKey, slot.ReturnKey);
+                slot.HandedOut = true;
+                _gpuReadyForTake = false;
+                transferred = true;
+                return frame;
+            }
+            finally
+            {
+                if (!transferred) handle.Dispose();
+            }
         }
     }
 
@@ -185,7 +189,9 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         if (d3dDevice == null || width <= 0 || height <= 0 || _disposed)
             return false;
 
-        PoolSlot[] replacement = new PoolSlot[HvRdpLimits.GpuTexturePoolSlots];
+        int generation = Volatile.Read(ref _deviceGeneration);
+        PoolSlot[] replacement = new PoolSlot[_slots.Length];
+        PoolSlot[] retired = new PoolSlot[_slots.Length];
         D3D11_TEXTURE2D_DESC td = new()
         {
             Width = (uint)width,
@@ -200,50 +206,39 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
             MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
         };
 
-        for (int i = 0; i < HvRdpLimits.GpuTexturePoolSlots; i++)
+        bool committed = false;
+        try
         {
-            ref PoolSlot s = ref replacement[i];
-            if (Failed(Device_CreateTexture2D(d3dDevice, in td, out s.Texture)) || s.Texture == null)
+            for (int i = 0; i < replacement.Length; i++)
             {
-                ReleaseSlotArray(replacement);
-                return false;
+                ref PoolSlot s = ref replacement[i];
+                int hr = Device_CreateTexture2D(d3dDevice, in td, out s.Texture);
+                if (s.Texture != null) Interlocked.Increment(ref LiveSlots);
+                if (Failed(hr) || s.Texture == null ||
+                    Failed(QueryInterface(s.Texture, IID_IDXGIKeyedMutex, out s.KeyedMutex)) || s.KeyedMutex == null)
+                    return false;
+
+                void* res1 = null;
+                try
+                {
+                    if (Failed(QueryInterface(s.Texture, IID_IDXGIResource1, out res1)) || res1 == null ||
+                        Failed(Resource1_CreateSharedHandle(res1, GENERIC_ALL, out s.SharedHandle)) || s.SharedHandle == 0)
+                        return false;
+                }
+                finally
+                {
+                    SafeRelease(ref res1);
+                }
             }
 
-            Interlocked.Increment(ref LiveSlots);
-            if (Failed(QueryInterface(s.Texture, IID_IDXGIKeyedMutex, out s.KeyedMutex)) || s.KeyedMutex == null)
+            lock (_poolLock)
             {
-                ReleaseSlotArray(replacement);
-                return false;
-            }
+                if (_disposed || generation != _deviceGeneration)
+                    return false;
 
-            if (Failed(QueryInterface(s.Texture, IID_IDXGIResource1, out void* res1)) || res1 == null)
-            {
-                ReleaseSlotArray(replacement);
-                return false;
-            }
-
-            int hr = Resource1_CreateSharedHandle(res1, GENERIC_ALL, out s.SharedHandle);
-            SafeRelease(ref res1);
-            if (Failed(hr) || s.SharedHandle == 0)
-            {
-                ReleaseSlotArray(replacement);
-                return false;
-            }
-        }
-
-        PoolSlot[] retired = new PoolSlot[HvRdpLimits.GpuTexturePoolSlots];
-        bool aborted = false;
-        lock (_poolLock)
-        {
-            if (_disposed)
-            {
-                aborted = true;
-                Array.Copy(replacement, retired, HvRdpLimits.GpuTexturePoolSlots);
-            }
-            else
-            {
-                Array.Copy(_slots, retired, HvRdpLimits.GpuTexturePoolSlots);
-                Array.Copy(replacement, _slots, HvRdpLimits.GpuTexturePoolSlots);
+                Array.Copy(_slots, retired, _slots.Length);
+                Array.Copy(replacement, _slots, _slots.Length);
+                committed = true;
                 _replace = false;
                 _blockedSince = null;
                 _poolWidth = width;
@@ -252,10 +247,12 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
                 _gpuReadyForTake = false;
                 _epoch++;
             }
+            return true;
         }
-
-        ReleaseSlotArray(retired);
-        return !aborted;
+        finally
+        {
+            ReleaseSlotArray(committed ? retired : replacement);
+        }
     }
 
     /// <summary>
@@ -276,47 +273,39 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         out Action[]? callbacksToInvoke)
     {
         callbacksToInvoke = null;
-        int chosen = AcquireSlot(nowMs);
+        // 映射和缩放已由画布完成。局部写入轮换槽会把上一帧的边角一并发布。
+        if (d3dContext == null || srcTexBgra == null || originX != 0 || originY != 0 ||
+            surfWidth != outWidth || surfHeight != outHeight || outWidth != _poolWidth || outHeight != _poolHeight)
+            return false;
+        Texture2D_GetDesc(srcTexBgra, out var desc);
+        if (desc.Width != outWidth || desc.Height != outHeight || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+            desc.MipLevels != 1 || desc.ArraySize != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0)
+            return false;
+
+        int chosen = AcquireSlot(nowMs, srcTexBgra);
         if (chosen < 0)
             return false;
 
         void* dstTex = _slots[chosen].Texture;
         void* dstMutex = _slots[chosen].KeyedMutex;
-        if (dstTex == null || dstMutex == null)
-            return false;
-
-        if (originX == 0 && originY == 0 && surfWidth == outWidth && surfHeight == outHeight)
-        {
-            Context_CopyResource(d3dContext, dstTex, srcTexBgra);
-        }
-        else
-        {
-            int dx = Math.Max(0, originX);
-            int dy = Math.Max(0, originY);
-            int maxW = Math.Min(surfWidth, outWidth - dx);
-            int maxH = Math.Min(surfHeight, outHeight - dy);
-            if (maxW > 0 && maxH > 0)
-            {
-                D3D11_BOX srcBox = new()
-                {
-                    Left = 0,
-                    Top = 0,
-                    Front = 0,
-                    Right = (uint)maxW,
-                    Bottom = (uint)maxH,
-                    Back = 1,
-                };
-                Context_CopySubresourceRegion(d3dContext, dstTex, 0, (uint)dx, (uint)dy, 0, srcTexBgra, 0, &srcBox);
-            }
-        }
-
         ulong rk = ++_nextMutexKey;
         ulong retk = ++_nextMutexKey;
-        if (KeyedMutex_ReleaseSync(dstMutex, rk) != S_OK)
+        bool copied = false;
+        bool released;
+        try
         {
-            lock (_poolLock) InvalidateLocked();
-            return false;
+            Context_CopyResource(d3dContext, dstTex, srcTexBgra);
+            copied = true;
         }
+        finally
+        {
+            released = KeyedMutex_ReleaseSync(dstMutex, rk) == S_OK;
+            if (!copied || !released)
+            {
+                lock (_poolLock) InvalidateLocked();
+            }
+        }
+        if (!released) return false;
 
         lock (_poolLock)
         {
@@ -349,27 +338,35 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
 
     internal void ResetDevice(long adapter)
     {
+        PoolSlot[] retired = new PoolSlot[_slots.Length];
         lock (_poolLock)
         {
             InvalidateLocked();
-            ReleaseSlotArray(_slots);
+            Array.Copy(_slots, retired, _slots.Length);
             Array.Clear(_slots);
+            _blockedSince = null;
             _poolWidth = _poolHeight = 0;
             _adapterLuid = adapter;
+            _deviceGeneration++;
             _epoch++;
         }
+        ReleaseSlotArray(retired);
     }
 
-    private int AcquireSlot(ulong now)
+    private int AcquireSlot(ulong now, void* source)
     {
         lock (_poolLock)
         {
             if (_replace || _disposed) return -1;
+            // 不能绕过读键把池内纹理当作发布源，即使本次写入另一个槽。
+            foreach (ref readonly var candidate in _slots.AsSpan())
+                if (candidate.Texture == source) return -1;
+
             for (uint step = 0; step < _slots.Length; step++)
             {
                 int idx = (int)((_lastPublishedSlot + 1u + step) % _slots.Length);
                 ref PoolSlot slot = ref _slots[idx];
-                if (slot.KeyedMutex == null) continue;
+                if (slot.KeyedMutex == null || slot.Texture == null) continue;
                 ulong key = slot.HandedOut ? slot.ReturnKey : slot.ExpectedAcquireKey;
                 int hr = KeyedMutex_AcquireSync(slot.KeyedMutex, key, 0);
                 if (hr == S_OK)
@@ -379,7 +376,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
                 }
                 if (Abandoned(hr) || Failed(hr))
                 {
-                    if (Abandoned(hr)) _ = KeyedMutex_ReleaseSync(slot.KeyedMutex, slot.ReturnKey);
+                    // 只有 S_OK 才确认取得所有权。遗弃的互斥量随整代退役。
                     InvalidateLocked();
                     return -1;
                 }

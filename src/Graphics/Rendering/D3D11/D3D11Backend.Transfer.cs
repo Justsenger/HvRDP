@@ -7,7 +7,8 @@ internal sealed unsafe partial class D3D11Backend
 {
     internal bool SurfaceLooksTransitionalBlackLocked(GfxSurface s)
     {
-        if (s.Width < 8 || s.Height < 8)
+        if (s.Width < 8 || s.Height < 8 || s.Width > HvRdpLimits.MaxSurfaceDimension ||
+            s.Height > HvRdpLimits.MaxSurfaceDimension)
             return false;
 
         Span<int> xs =
@@ -26,6 +27,7 @@ internal sealed unsafe partial class D3D11Backend
         ];
 
         Span<bool> qLit = stackalloc bool[4];
+        qLit.Clear();
 
         if (_isHardwareD3D11)
         {
@@ -48,8 +50,14 @@ internal sealed unsafe partial class D3D11Backend
                     MiscFlags = 0,
                 };
                 if (Failed(Device_CreateTexture2D(_dev, in td, out _probeTex)) || _probeTex == null)
+                {
+                    SafeRelease(ref _probeTex);
                     return false;
+                }
             }
+
+            if (_probeTex == s.TexBgra)
+                return false;
 
             for (int i = 0; i < 8; i++)
             {
@@ -68,17 +76,28 @@ internal sealed unsafe partial class D3D11Backend
             if (Failed(Context_Map(_ctx, _probeTex, 0, D3D11_MAP_READ, 0, out D3D11_MAPPED_SUBRESOURCE map)))
                 return false;
 
-            byte* p = (byte*)map.pData;
-            for (int i = 0; i < 8; i++)
+            try
             {
-                byte* px = p + i * 4;
-                if (px[0] > 4 || px[1] > 4 || px[2] > 4)
-                    qLit[i / 2] = true;
+                if (!CanReadMappedRows(map, 32, 1))
+                    return false;
+                for (int i = 0; i < 8; i++)
+                {
+                    byte* px = (byte*)map.pData + i * 4;
+                    if (px[0] > 4 || px[1] > 4 || px[2] > 4)
+                        qLit[i / 2] = true;
+                }
             }
-            Context_Unmap(_ctx, _probeTex, 0);
+            finally
+            {
+                Context_Unmap(_ctx, _probeTex, 0);
+            }
         }
         else if (s.CpuMirror is not null)
         {
+            if (!CheckedRect.TryComputeBufferWindow(0, 0, s.Width, s.Height, s.CpuStride,
+                s.CpuMirror.Length, out _, out _))
+                return false;
+
             for (int i = 0; i < 8; i++)
             {
                 int off = ys[i] * s.CpuStride + xs[i] * 4;
@@ -104,9 +123,15 @@ internal sealed unsafe partial class D3D11Backend
     {
         if (s.CpuMirror is null)
         {
-            s.CpuStride = s.Width * 4;
-            s.CpuMirror = new byte[s.CpuStride * s.Height];
+            if (!CheckedRect.TryValidateSurface(s.Width, s.Height, HvRdpLimits.MaxFrameBufferBytes,
+                out int stride, out int bytes))
+                return false;
+            s.CpuStride = stride;
+            s.CpuMirror = new byte[bytes];
         }
+        else if (!CheckedRect.TryComputeBufferWindow(0, 0, s.Width, s.Height, s.CpuStride,
+            s.CpuMirror.Length, out _, out _))
+            return false;
 
         if (!_isHardwareD3D11 || !syncExisting || !s.GpuAheadValid)
             return true;
@@ -123,6 +148,14 @@ internal sealed unsafe partial class D3D11Backend
         return true;
     }
 
+    internal static bool CanReadMappedRows(in D3D11_MAPPED_SUBRESOURCE map, int rowBytes, int rows)
+    {
+        if (map.pData == null || rowBytes <= 0 || rows <= 0 || map.RowPitch < (uint)rowBytes)
+            return false;
+        ulong lastByte = (ulong)(rows - 1) * map.RowPitch + (uint)rowBytes - 1;
+        return lastByte <= nuint.MaxValue - (nuint)map.pData;
+    }
+
     internal bool ReadbackRectToCpuLocked(GfxSurface s, HvRdpRect rect)
     {
         if (!_isHardwareD3D11)
@@ -135,7 +168,8 @@ internal sealed unsafe partial class D3D11Backend
 
         int rw = r.Width;
         int rh = r.Height;
-        if (!EnsureStagingLocked(rw, rh))
+        if (!CheckedRect.TryComputeBufferWindow(r.Left, r.Top, rw, rh, s.CpuStride, s.CpuMirror.Length,
+            out int start, out int rowBytes) || _stagingTex == s.TexBgra || !EnsureStagingLocked(rw, rh))
             return false;
 
         D3D11_BOX box = new()
@@ -152,29 +186,34 @@ internal sealed unsafe partial class D3D11Backend
         if (Failed(Context_Map(_ctx, _stagingTex, 0, D3D11_MAP_READ, 0, out D3D11_MAPPED_SUBRESOURCE map)))
             return false;
 
-        byte* sp = (byte*)map.pData;
-        int rowBytes = rw * 4;
-        fixed (byte* dstBase = s.CpuMirror)
+        try
         {
-            for (int y = 0; y < rh; y++)
-            {
-                Buffer.MemoryCopy(
-                    sp + (long)y * map.RowPitch,
-                    dstBase + (long)(r.Top + y) * s.CpuStride + (long)r.Left * 4,
-                    rowBytes,
-                    rowBytes);
-            }
-        }
+            if (!CanReadMappedRows(map, rowBytes, rh))
+                return false;
 
-        Context_Unmap(_ctx, _stagingTex, 0);
-        return true;
+            fixed (byte* dstBase = s.CpuMirror)
+            {
+                for (int y = 0; y < rh; y++)
+                {
+                    Buffer.MemoryCopy((byte*)map.pData + (long)y * map.RowPitch,
+                        dstBase + start + (long)y * s.CpuStride, rowBytes, rowBytes);
+                }
+            }
+            return true;
+        }
+        finally
+        {
+            Context_Unmap(_ctx, _stagingTex, 0);
+        }
     }
 
     internal void UploadCpuRectLocked(GfxSurface s, HvRdpRect rect)
     {
         if (s.CpuMirror is null)
             return;
-        if (!CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, s.Width, s.Height, out HvRdpRect r))
+        if (!CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, s.Width, s.Height, out HvRdpRect r) ||
+            !CheckedRect.TryComputeBufferWindow(r.Left, r.Top, r.Width, r.Height, s.CpuStride,
+                s.CpuMirror.Length, out int start, out _))
             return;
 
         if (s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888)
@@ -195,14 +234,16 @@ internal sealed unsafe partial class D3D11Backend
 
         fixed (byte* basePtr = s.CpuMirror)
         {
-            byte* src = basePtr + (long)r.Top * s.CpuStride + (long)r.Left * 4;
+            byte* src = basePtr + start;
             Context_UpdateSubresource(_ctx, s.TexBgra, 0, &box, src, (uint)s.CpuStride, 0);
         }
     }
 
     internal static void ForceOpaqueAlpha(byte[] buffer, int stride, HvRdpRect rect)
     {
-        if (rect.IsEmpty)
+        if (rect.IsEmpty || rect.Left < 0 || rect.Top < 0 ||
+            !CheckedRect.TryComputeBufferWindow(rect.Left, rect.Top, rect.Width, rect.Height,
+                stride, buffer.Length, out _, out _))
             return;
 
         fixed (byte* basePtr = buffer)

@@ -36,25 +36,37 @@ internal sealed unsafe partial class D3D11Backend
     internal void Fill(GfxSurface s, uint packed, ReadOnlySpan<HvRdpRect> rects)
     {
         void* rtv = s.RtvBgra;
-        DrawShaderBegin(_psSolidFill, 1, &rtv, 0, null, (uint)s.Width, (uint)s.Height);
-        for (int i = 0; i < rects.Length; i++)
+        try
         {
-            if (!CheckedRect.TryClamp(rects[i].Left, rects[i].Top, rects[i].Right, rects[i].Bottom, s.Width, s.Height, out HvRdpRect cr))
-                continue;
+            DrawShaderBegin(_psSolidFill, 1, &rtv, 0, null, (uint)s.Width, (uint)s.Height);
+            for (int i = 0; i < rects.Length; i++)
+            {
+                if (!CheckedRect.TryClamp(rects[i].Left, rects[i].Top, rects[i].Right, rects[i].Bottom, s.Width, s.Height, out HvRdpRect cr))
+                    continue;
 
-            DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, packed);
-            s.MarkGpuAhead(cr);
-            s.RecordDirty(cr);
+                DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, packed);
+                s.MarkGpuAhead(cr);
+                s.RecordDirty(cr);
+            }
         }
-        DrawShaderEnd();
+        finally
+        {
+            DrawShaderEnd();
+        }
     }
 
     internal bool TryCopy(GfxSurface src, GfxSurface dst, HvRdpRect clampedSrc,
         ReadOnlySpan<(int X, int Y)> destPoints, bool anyOverlap)
     {
-        int sl = clampedSrc.Left, st = clampedSrc.Top, sr = clampedSrc.Right, sb = clampedSrc.Bottom;
-        int copyW = clampedSrc.Width, copyH = clampedSrc.Height;
-        if (anyOverlap && dst.TexMoveScratch == null)
+        if (src.TexBgra == null || dst.TexBgra == null || !clampedSrc.IsWithin(src.Width, src.Height))
+            throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, "Invalid surface copy.");
+
+        int sl = clampedSrc.Left, st = clampedSrc.Top;
+        int copyW = Math.Min(clampedSrc.Width, dst.Width), copyH = Math.Min(clampedSrc.Height, dst.Height);
+        if (copyW <= 0 || copyH <= 0) return true;
+        // 同一子资源即使矩形不相交，也先保存一次源快照。
+        bool useScratch = anyOverlap || src.TexBgra == dst.TexBgra;
+        if (useScratch && dst.TexMoveScratch == null)
         {
             D3D11_TEXTURE2D_DESC td = new()
             {
@@ -69,19 +81,23 @@ internal sealed unsafe partial class D3D11Backend
                 CPUAccessFlags = 0,
                 MiscFlags = 0,
             };
-            _ = Device_CreateTexture2D(_dev, in td, out dst.TexMoveScratch);
+            if (Failed(Device_CreateTexture2D(_dev, in td, out dst.TexMoveScratch)))
+                SafeRelease(ref dst.TexMoveScratch);
         }
 
-        if (anyOverlap && dst.TexMoveScratch == null)
+        if (useScratch && dst.TexMoveScratch == null)
         {
             if (!EnsureCpuMirrorLocked(src, clampedSrc, syncExisting: true))
                 throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, "Unable to stage overlapping surface copy.");
             return false;
         }
-        bool useScratch = anyOverlap;
         if (useScratch)
         {
-            D3D11_BOX fullBox = new() { Left = (uint)sl, Top = (uint)st, Front = 0, Right = (uint)sr, Bottom = (uint)sb, Back = 1 };
+            D3D11_BOX fullBox = new()
+            {
+                Left = (uint)sl, Top = (uint)st, Front = 0,
+                Right = (uint)(sl + copyW), Bottom = (uint)(st + copyH), Back = 1,
+            };
             Context_CopySubresourceRegion(_ctx, dst.TexMoveScratch, 0, 0, 0, 0, src.TexBgra, 0, &fullBox);
         }
 
@@ -115,36 +131,55 @@ internal sealed unsafe partial class D3D11Backend
 
     internal void* RenderCanvas(GfxSurface canvas, GfxSurface active, List<GfxSurface> mappings, int w, int h)
     {
-        if (canvas.TexBgra == null)
+        List<GfxSurface>? newViews = null;
+        bool complete = false;
+        try
         {
-            D3D11_TEXTURE2D_DESC desc = new()
+            if (canvas.TexBgra == null)
             {
-                Width = (uint)w, Height = (uint)h, MipLevels = 1, ArraySize = 1,
-                Format = DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc = new DXGI_SAMPLE_DESC { Count = 1 },
-                Usage = D3D11_USAGE_DEFAULT, BindFlags = D3D11_BIND_RENDER_TARGET,
-            };
-            if (Failed(Device_CreateTexture2D(_dev, in desc, out canvas.TexBgra)) ||
-                Failed(Device_CreateRenderTargetView(_dev, canvas.TexBgra, out canvas.RtvBgra)))
+                D3D11_TEXTURE2D_DESC desc = new()
+                {
+                    Width = (uint)w, Height = (uint)h, MipLevels = 1, ArraySize = 1,
+                    Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc = new DXGI_SAMPLE_DESC { Count = 1 },
+                    Usage = D3D11_USAGE_DEFAULT, BindFlags = D3D11_BIND_RENDER_TARGET,
+                };
+                if (Failed(Device_CreateTexture2D(_dev, in desc, out canvas.TexBgra)) || canvas.TexBgra == null ||
+                    Failed(Device_CreateRenderTargetView(_dev, canvas.TexBgra, out canvas.RtvBgra)))
+                    return null;
+            }
+
+            void* rtv = canvas.RtvBgra;
+            if (rtv == null) return null;
+            Context_ClearRenderTargetView(_ctx, rtv, 0, 0, 0, 1);
+            foreach (var s in mappings)
             {
+                if (!s.HasContent || s.WindowId != active.WindowId || s.OriginX >= w || s.OriginY >= h)
+                    continue;
+                if (s.TexBgra == null || s.TexBgra == canvas.TexBgra)
+                    return null;
+                if (s.SrvBgra == null)
+                {
+                    (newViews ??= []).Add(s);
+                    if (Failed(Device_CreateShaderResourceView(_dev, s.TexBgra, null, out s.SrvBgra)) || s.SrvBgra == null)
+                        return null;
+                }
+                void* srv = s.SrvBgra;
+                var target = new HvRdpRect(s.OriginX, s.OriginY, s.OriginX + s.TargetWidth, s.OriginY + s.TargetHeight);
+                DrawShaderRect(_psScaleBgra, 1, &rtv, 1, &srv, target, (uint)w, (uint)h, (uint)s.SourceWidth, (uint)s.SourceHeight);
+            }
+            complete = true;
+            return canvas.TexBgra;
+        }
+        finally
+        {
+            if (!complete)
+            {
+                if (newViews != null)
+                    foreach (var s in newViews) SafeRelease(ref s.SrvBgra);
                 canvas.Dispose();
-                return null;
             }
         }
-
-        void* rtv = canvas.RtvBgra;
-        Context_ClearRenderTargetView(_ctx, rtv, 0, 0, 0, 1);
-        foreach (var s in mappings)
-        {
-            if (!s.HasContent || s.WindowId != active.WindowId || s.OriginX >= w || s.OriginY >= h)
-                continue;
-            if (s.SrvBgra == null && Failed(Device_CreateShaderResourceView(_dev, s.TexBgra, null, out s.SrvBgra)))
-                return null;
-            void* srv = s.SrvBgra;
-            var target = new HvRdpRect(s.OriginX, s.OriginY, s.OriginX + s.TargetWidth, s.OriginY + s.TargetHeight);
-            DrawShaderRect(_psScaleBgra, 1, &rtv, 1, &srv, target, (uint)w, (uint)h, (uint)s.SourceWidth, (uint)s.SourceHeight);
-        }
-        return canvas.TexBgra;
     }
 
     internal bool TryCreateCacheTexture(int w, int h, out void* texture)
@@ -163,11 +198,23 @@ internal sealed unsafe partial class D3D11Backend
             MiscFlags = 0,
         };
 
-        return Succeeded(Device_CreateTexture2D(_dev, in td, out texture)) && texture != null;
+        if (Succeeded(Device_CreateTexture2D(_dev, in td, out texture)) && texture != null)
+            return true;
+        SafeRelease(ref texture);
+        return false;
     }
 
     internal void CopyRegion(void* destination, int dx, int dy, void* source, HvRdpRect sourceRect)
     {
+        if (source == null || destination == null || destination == source)
+            throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, "Invalid cache copy resources.");
+
+        Texture2D_GetDesc(source, out var src);
+        Texture2D_GetDesc(destination, out var dst);
+        if (!sourceRect.IsWithin((int)src.Width, (int)src.Height) ||
+            !CheckedRect.TryValidate(dx, dy, sourceRect.Width, sourceRect.Height, (int)dst.Width, (int)dst.Height, out _))
+            throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, "Invalid cache copy bounds.");
+
         D3D11_BOX box = new()
         {
             Left = (uint)sourceRect.Left, Top = (uint)sourceRect.Top, Front = 0,

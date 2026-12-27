@@ -9,6 +9,34 @@ namespace HvRDP.Tests.GpuMemory;
 public sealed class SharedTextureTests : TrackResources
 {
     [TestMethod]
+    public async Task ResetDuringResizeCannotCommitTexturesFromPreviousDevice()
+    {
+        using var rig = new TextureRig();
+        var pool = rig.Pool;
+        int current = Volatile.Read(ref SharedTexturePool.LiveSlots);
+        unsafe bool Replace() => pool.Resize(rig.Backend.Device, 32, 24);
+        Task<bool> pending;
+        bool ready;
+        // 拦住换代提交，等四张新纹理分配后再重置。同一适配器也可能重建设备。
+        lock (Read<object>(pool, "_poolLock"))
+        {
+            pending = Task.Run(Replace);
+            ready = SpinWait.SpinUntil(() => Volatile.Read(ref SharedTexturePool.LiveSlots) == current + 4,
+                TimeSpan.FromSeconds(3));
+            pool.ResetDevice(rig.Backend.AdapterLuid);
+        }
+        bool committed = await pending.WaitAsync(TimeSpan.FromSeconds(8));
+        Assert.IsTrue(ready);
+        Assert.IsFalse(committed);
+        Assert.IsTrue(rig.NeedsResize());
+        Assert.AreEqual(current - 4, Volatile.Read(ref SharedTexturePool.LiveSlots));
+        rig.Resize();
+        using var next = rig.Next(1);
+        using var reader = rig.Open(next);
+        rig.VerifyPixels(reader);
+    }
+
+    [TestMethod]
     [DataRow(0, false)]
     [DataRow(99, false)]
     [DataRow(100, true)]
@@ -187,7 +215,8 @@ public sealed class SharedTextureTests : TrackResources
     {
         internal void** Methods;
         internal int Status;
-        internal ulong Attempted, Released;
+        internal ulong Attempted;
+        internal int ReleaseCalls;
         internal uint Timeout;
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
@@ -201,7 +230,7 @@ public sealed class SharedTextureTests : TrackResources
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
         internal static int Release(Fault* self, ulong key)
         {
-            self->Released = key;
+            self->ReleaseCalls++;
             return 0;
         }
     }
@@ -209,7 +238,7 @@ public sealed class SharedTextureTests : TrackResources
     // The driver does not guarantee abandonment on managed thread exit.
     // Inject the driver result for just one call, restoring the real COM pointer
     // before any teardown. The reader and all four pool slots are real.
-    private static unsafe void InjectResult(TextureRig rig, HvRdpGpuFrame frame, int status)
+    internal static unsafe void InjectResult(TextureRig rig, HvRdpGpuFrame frame, int status)
     {
         void** methods = stackalloc void*[10];
         methods[8] = (delegate* unmanaged[Stdcall]<Fault*, ulong, uint, int>)&Fault.Acquire;
@@ -225,7 +254,7 @@ public sealed class SharedTextureTests : TrackResources
             Assert.IsFalse(rig.Publish(20));
             Assert.AreEqual(frame.ReturnKey, fault.Attempted);
             Assert.AreEqual(0u, fault.Timeout);
-            Assert.AreEqual(status == 0x80 ? frame.ReturnKey : 0UL, fault.Released);
+            Assert.AreEqual(0, fault.ReleaseCalls, "AcquireSync did not confirm ownership.");
         }
         finally
         {
