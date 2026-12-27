@@ -1,16 +1,16 @@
+using HvRDP.Memory;
 using static HvRDP.Graphics.D3D11ComInterop;
 
 namespace HvRDP.Graphics;
 
 /// <summary>
 /// Hardware-accelerated zero-copy Media Foundation DXGI MFT decoder for H.264 (<c>AVC420</c>/<c>AVC444</c>)
-/// and H.265 (<c>HEVC420</c>) with strict 0-frame buffering lag and isolated background COM probing.
+/// and H.265 (<c>HEVC420</c>) with isolated background COM probing.
 /// </summary>
 internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
 {
-    private static readonly object s_probeGate = new();
-    private static int s_h264Probed; // 0 = unknown, 1 = yes, -1 = no
-    private static int s_hevcProbed; // 0 = unknown, 1 = yes, -1 = no
+    private static readonly ProbeCache s_h264Probe = new("HvRDP-H264Probe", static () => ProbeMft(false));
+    private static readonly ProbeCache s_hevcProbe = new("HvRDP-HEVCProbe", static () => ProbeMft(true));
 
     private static ReadOnlySpan<byte> HevcTrailingAud => [0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50];
 
@@ -18,12 +18,29 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
     private void* _allocOutSample;
     private bool _initialized;
     private bool _failed;
+    private int? _firstSetupFailure;
     internal int? FirstFailureHResult { get; private set; }
 
     internal int ObserveResult(int result)
     {
-        if (Failed(result)) FirstFailureHResult ??= result;
+        if (Failed(result))
+        {
+            FirstFailureHResult ??= result;
+            if (!_initialized) _firstSetupFailure ??= result;
+        }
         return result;
+    }
+
+    private void CompleteInitialization(bool configured)
+    {
+        // HEVC enumeration clears candidate-local errors before trying the next
+        // transform. Restore the first observed failure only if none worked.
+        if (!configured)
+        {
+            _failed = true;
+            FirstFailureHResult = _firstSetupFailure ?? FirstFailureHResult;
+        }
+        _firstSetupFailure = null;
     }
 
     internal void CheckDecodeResult(int result)
@@ -49,100 +66,125 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
     private ulong _ptsCounter;
     private ulong _outputCount;
 
-    /// <summary>
-    /// Probes <c>CMSH264DecoderMFT</c> availability on an isolated background MTA thread
-    /// so the caller thread's STA/MTA/uninitialized COM apartment is never mutated.
-    /// </summary>
-    public static bool IsH264MftAvailable()
+    public static bool IsH264MftAvailable() => s_h264Probe.Get();
+    public static bool IsHevcMftAvailable() => s_hevcProbe.Get();
+
+    internal static void InvalidateProbeCache()
     {
-        int cached = Volatile.Read(ref s_h264Probed);
-        if (cached != 0)
-            return cached > 0;
+        s_h264Probe.Invalidate();
+        s_hevcProbe.Invalidate();
+    }
 
-        lock (s_probeGate)
+    // One background MTA per outstanding activation. Callers share its deadline, even
+    // if the native call stalls. Never queue a wait for a stalled MFT on the reaper.
+    internal sealed class ProbeCache(string name, Func<bool> probe, int timeoutMs = 3000, int failureTtlMs = 5000)
+    {
+        private readonly object _gate = new();
+        private TaskCompletionSource<bool>? _pending;
+        private long _deadline, _retryAfter;
+        private bool _available;
+
+        internal bool Get()
         {
-            if (s_h264Probed != 0)
-                return s_h264Probed > 0;
+            if (Volatile.Read(ref _available)) return true;
 
-            bool ok = false;
-            if (IsMediaFoundationLoaded)
+            Task<bool> result;
+            long deadline;
+            bool start = false;
+            lock (_gate)
             {
-                var probeThread = new Thread(() =>
+                if (_available) return true;
+                long now = Environment.TickCount64;
+                if (now < _retryAfter) return false;
+                if (_pending is null)
                 {
-                    int coHr = CoInitializeEx(COINIT_MULTITHREADED);
-                    bool didCo = coHr is S_OK or S_FALSE;
-                    bool didMf = Succeeded(MFStartup());
-                    if (didMf)
-                    {
-                        if (Succeeded(CoCreateInstance(CLSID_CMSH264DecoderMFT, CLSCTX_INPROC_SERVER, IID_IMFTransform, out void* mft)) && mft != null)
-                        {
-                            ok = true;
-                            SafeRelease(ref mft);
-                        }
-                        _ = MFShutdown();
-                    }
-                    if (didCo)
-                        CoUninitialize();
-                })
-                {
-                    IsBackground = true,
-                    Name = "HvRDP-H264Probe",
-                };
-                probeThread.Start();
-                probeThread.Join();
+                    start = true;
+                    _deadline = now + timeoutMs;
+                    _pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+                deadline = _deadline;
+                result = _pending.Task;
             }
 
-            Volatile.Write(ref s_h264Probed, ok ? 1 : -1);
-            return ok;
+            if (start)
+            {
+                try
+                {
+                    new Thread(Run) { IsBackground = true, Name = name }.UnsafeStart();
+                }
+                catch (Exception error) when (error is ThreadStartException or OutOfMemoryException)
+                {
+                    Complete(false);
+                }
+            }
+
+            long remaining = deadline - Environment.TickCount64;
+            if (!result.IsCompleted && (remaining <= 0 || !result.Wait((int)remaining))) return false;
+            return result.Result;
+        }
+
+        internal void Invalidate()
+        {
+            lock (_gate)
+            {
+                Volatile.Write(ref _available, false);
+                _retryAfter = 0;
+                // Release waiters, but keep the slot until the old worker leaves COM.
+                _pending?.TrySetResult(false);
+            }
+        }
+
+        private void Run()
+        {
+            bool available = false;
+            try { available = probe(); }
+            catch (Exception) { /* A failed activation is retryable. */ }
+            finally
+            {
+                var worker = Thread.CurrentThread;
+                WorkerReaper.Post(() => worker.Join(1000));
+                Complete(available);
+            }
+        }
+
+        private void Complete(bool available)
+        {
+            lock (_gate)
+            {
+                if (_pending!.TrySetResult(available))
+                {
+                    Volatile.Write(ref _available, available);
+                    if (!available) _retryAfter = Environment.TickCount64 + failureTtlMs;
+                }
+                _pending = null;
+            }
         }
     }
 
-    /// <summary>
-    /// Probes HEVC video decoder MFT availability on an isolated background MTA thread
-    /// so the caller thread's STA/MTA/uninitialized COM apartment is never mutated.
-    /// </summary>
-    public static bool IsHevcMftAvailable()
+    private static bool ProbeMft(bool hevc)
     {
-        int cached = Volatile.Read(ref s_hevcProbed);
-        if (cached != 0)
-            return cached > 0;
-
-        lock (s_probeGate)
+        if (hevc ? !HasMftEnumEx : !IsMediaFoundationLoaded) return false;
+        if (CoInitializeEx(COINIT_MULTITHREADED) is not (S_OK or S_FALSE)) return false;
+        try
         {
-            if (s_hevcProbed != 0)
-                return s_hevcProbed > 0;
-
-            bool ok = false;
-            if (HasMftEnumEx)
+            if (Failed(MFStartup())) return false;
+            void* mft = null;
+            try
             {
-                var probeThread = new Thread(() =>
-                {
-                    int coHr = CoInitializeEx(COINIT_MULTITHREADED);
-                    bool didCo = coHr is S_OK or S_FALSE;
-                    bool didMf = Succeeded(MFStartup());
-                    if (didMf)
-                    {
-                        void* mft = ActivateHevcDecoderMft();
-                        if (mft != null)
-                        {
-                            ok = true;
-                            SafeRelease(ref mft);
-                        }
-                        _ = MFShutdown();
-                    }
-                    if (didCo)
-                        CoUninitialize();
-                })
-                {
-                    IsBackground = true,
-                    Name = "HvRDP-HEVCProbe",
-                };
-                probeThread.Start();
-                probeThread.Join();
+                if (hevc) mft = ActivateHevcDecoderMft();
+                else if (Failed(CoCreateInstance(CLSID_CMSH264DecoderMFT, CLSCTX_INPROC_SERVER,
+                    IID_IMFTransform, out mft))) return false;
+                return mft != null;
             }
-
-            Volatile.Write(ref s_hevcProbed, ok ? 1 : -1);
-            return ok;
+            finally
+            {
+                SafeRelease(ref mft);
+                _ = MFShutdown();
+            }
+        }
+        finally
+        {
+            CoUninitialize();
         }
     }
 
@@ -159,17 +201,14 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
         uint surfHeight,
         ReadOnlySpan<byte> annexB)
     {
+        _activeCodec = VideoCodecMask.H264;
         if (annexB.IsEmpty || d3dDevice == null || d3dContext == null || dxgiManager == null)
             return -1;
 
-        _activeCodec = VideoCodecMask.H264;
         ReadOnlySpan<byte> stripped = StripLeadingH264Aud(annexB);
         if (stripped.IsEmpty) return 0;
         if (!_initialized && !_failed)
-        {
-            if (!InitDxgiMft(dxgiManager, surfWidth, surfHeight, isHevc: false))
-                _failed = true;
-        }
+            CompleteInitialization(InitDxgiMft(dxgiManager, surfWidth, surfHeight, isHevc: false));
 
         if (_mft == null || _failed)
             return -1;
@@ -178,7 +217,7 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
     }
 
     /// <summary>
-    /// Decodes an H.265/HEVC Annex-B frame directly into <paramref name="dstTex"/> on the GPU with strict 0-frame lag.
+    /// Decodes an H.265/HEVC Annex-B frame directly into <paramref name="dstTex"/> on the GPU.
     /// Returns <c>1</c> if a decoded frame was copied, <c>0</c> if more input is needed, or <c>-1</c> on fatal error.
     /// </summary>
     public int DecodeHevcToNv12(
@@ -191,16 +230,14 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
         ReadOnlySpan<byte> annexB,
         ReadOnlySpan<byte> nalLengths = default)
     {
+        _activeCodec = VideoCodecMask.Hevc;
         if (annexB.IsEmpty || d3dDevice == null || d3dContext == null || dxgiManager == null)
             return -1;
-        _activeCodec = VideoCodecMask.Hevc;
+
         _ = nalLengths;
         if (GetLeadingHevcAudLength(annexB) == annexB.Length) return 0;
         if (!_initialized && !_failed)
-        {
-            if (!InitDxgiMft(dxgiManager, surfWidth, surfHeight, isHevc: true))
-                _failed = true;
-        }
+            CompleteInitialization(InitDxgiMft(dxgiManager, surfWidth, surfHeight, isHevc: true));
 
         if (_mft == null || _failed)
             return -1;
@@ -208,7 +245,6 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
         return ProcessFrame(d3dDevice, d3dContext, ref dstTex, annexB, true);
     }
 
-    private const int NotAccepting = unchecked((int)0xC00D36B5);
     private bool _backPressure;
 
     internal enum OutputStep { NeedInput, Copied, Retry, Failed }
@@ -234,19 +270,18 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
         return -1;
     }
 
-    internal static bool CanRetry(int hr, int attempts) => hr == NotAccepting && attempts < 2;
+    internal static bool CanRetry(int hr, int attempts) => hr == MF_E_NOTACCEPTING && attempts < 2;
 
     private bool Submit(void* sample)
     {
         int status = Transform_ProcessInput(_mft, 0, sample, 0);
-        _backPressure = status == NotAccepting;
+        _backPressure = status == MF_E_NOTACCEPTING;
         return !_backPressure && Succeeded(ObserveResult(status));
     }
 
     private int ProcessFrame(void* device, void* context, ref Nv12GpuTexture target,
         ReadOnlySpan<byte> data, bool hevc)
     {
-        int produced = 0;
         for (int attempt = 0; ; attempt++)
         {
             _backPressure = false;
@@ -254,56 +289,54 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
             if (accepted)
             {
                 _ptsCounter += 166667;
-                int last = DrainDecodedOutput(device, context, ref target, data, hevc);
-                return last < 0 ? -1 : Math.Max(produced, last);
+                return DrainDecodedOutput(device, context, ref target, data, hevc);
             }
-            if (!CanRetry(_backPressure ? NotAccepting : E_FAIL, attempt))
+            if (!CanRetry(_backPressure ? MF_E_NOTACCEPTING : E_FAIL, attempt))
             {
                 FailAndRelease();
                 return -1;
             }
-            int drained = DrainDecodedOutput(device, context, ref target, default, hevc);
-            if (drained < 0) return -1;
-            produced |= drained;
+            if (!DrainBackPressure(device, context, hevc)) return -1;
         }
     }
 
-    /// <summary>
-    /// Strips optional leading H.264 Access Unit Delimiter (<c>00 00 01 09 xx</c> or <c>00 00 00 01 09 xx</c>)
-    /// so Windows <c>CMSH264DecoderMFT</c> in DXGI mode outputs every frame immediately with 0-frame lag.
-    /// </summary>
+    // The rejected input may target the other AVC444 plane. Consume old pictures
+    // through the same stream-change path, without its payload or destination.
+    private bool DrainBackPressure(void* device, void* context, bool hevc)
+    {
+        Nv12GpuTexture discarded = default;
+        try
+        {
+            return DrainDecodedOutput(device, context, ref discarded, default, hevc) >= 0;
+        }
+        finally
+        {
+            discarded.Dispose();
+        }
+    }
+
     internal static ReadOnlySpan<byte> StripLeadingH264Aud(ReadOnlySpan<byte> annexB)
     {
-        if (annexB.Length >= 6 &&
-            annexB[0] == 0 && annexB[1] == 0 && annexB[2] == 0 && annexB[3] == 1 &&
-            (annexB[4] & 0x1F) == 9)
+        ReadOnlySpan<byte> startCode = [0, 0, 1];
+        while (true)
         {
-            for (int i = 6; i + 3 < annexB.Length; i++)
-            {
-                if (annexB[i] == 0 && annexB[i + 1] == 0 &&
-                    (annexB[i + 2] == 1 || (annexB[i + 2] == 0 && annexB[i + 3] == 1)))
-                {
-                    return annexB[i..];
-                }
-            }
-            return [];
-        }
-        else if (annexB.Length >= 5 &&
-                 annexB[0] == 0 && annexB[1] == 0 && annexB[2] == 1 &&
-                 (annexB[3] & 0x1F) == 9)
-        {
-            for (int i = 5; i + 3 < annexB.Length; i++)
-            {
-                if (annexB[i] == 0 && annexB[i + 1] == 0 &&
-                    (annexB[i + 2] == 1 || (annexB[i + 2] == 0 && annexB[i + 3] == 1)))
-                {
-                    return annexB[i..];
-                }
-            }
-            return [];
-        }
+            // Preserve an incomplete header-only prefix for the caller.
+            int prefixEnd = annexB.IndexOfAnyExcept((byte)0);
+            if (prefixEnd < 2 || prefixEnd > annexB.Length - 3 || annexB[prefixEnd] != 1)
+                return annexB;
 
-        return annexB;
+            byte header = annexB[prefixEnd + 1];
+            if ((header & 0x80) != 0 || (header & 0x1F) != 9)
+                return annexB;
+
+            // A truncated AUD can end immediately after its header. Scan from
+            // there so the first zero of the next start code is never skipped.
+            var tail = annexB[(prefixEnd + 2)..];
+            int next = tail.IndexOf(startCode);
+            if (next < 0 || next == tail.Length - startCode.Length) return [];
+            if (next > 0 && tail[next - 1] == 0) next--;
+            annexB = tail[next..];
+        }
     }
 
     internal static int GetLeadingHevcAudLength(ReadOnlySpan<byte> annexB)
