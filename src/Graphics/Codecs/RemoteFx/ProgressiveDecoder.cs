@@ -54,6 +54,9 @@ internal sealed partial class ProgressiveDecoder
     private byte _numQuant;
     private byte _numProgQuant;
     private byte _regionFlags;
+    private bool _hadNonUpgradeTile;
+    private bool _hadUpgradeTile;
+    internal bool LastFrameWasUpgradeOnly { get; private set; }
 
     public void Reset()
     {
@@ -63,6 +66,9 @@ internal sealed partial class ProgressiveDecoder
         _regionRects.Clear();
         _contextFlags = 0;
         _state = 0;
+        _hadNonUpgradeTile = false;
+        _hadUpgradeTile = false;
+        LastFrameWasUpgradeOnly = false;
     }
 
     public void CreateSurfaceContext(ushort surfaceId, int width, int height)
@@ -104,6 +110,9 @@ internal sealed partial class ProgressiveDecoder
         Region16 invalidRegion, uint contextId)
     {
         invalidRegion.Clear();
+        _hadNonUpgradeTile = false;
+        _hadUpgradeTile = false;
+        LastFrameWasUpgradeOnly = false;
         if (src.IsEmpty || dst.IsEmpty)
             return false;
         if (destX < 0 || destY < 0 || destX > ushort.MaxValue || destY > ushort.MaxValue)
@@ -152,6 +161,7 @@ internal sealed partial class ProgressiveDecoder
                 DeleteSurfaceContext(surfaceId);
             _history[surfaceId] = (surfaceWidth, surfaceHeight, surface.Latest, surface.Frame);
             _surfaces[key] = surface;
+            LastFrameWasUpgradeOnly = _hadUpgradeTile && !_hadNonUpgradeTile;
             return true;
         }
         finally
@@ -348,6 +358,7 @@ internal sealed partial class ProgressiveDecoder
                 case WbtTileSimple:
                 case WbtTileFirst:
                 {
+                    _hadNonUpgradeTile = true;
                     bool simple = tBlockType == WbtTileSimple;
                     int hdrLen = simple ? 16 : 17;
                     if (bodyLen < hdrLen)
@@ -403,6 +414,7 @@ internal sealed partial class ProgressiveDecoder
 
                 case WbtTileUpgrade:
                 {
+                    _hadUpgradeTile = true;
                     if (bodyLen < 20)
                         return false;
 

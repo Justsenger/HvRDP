@@ -60,6 +60,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
     private long _gpuSequence;
     private ulong _nextMutexKey;
     private bool _gpuReadyForTake;
+    private bool _pendingHasNewContent;
     private int _openCount;
     private bool _cpuForced;
     private volatile bool _disposed;
@@ -124,6 +125,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
             if (closedAll)
             {
                 _gpuReadyForTake = false;
+                _pendingHasNewContent = false;
                 _callbacks.Clear();
             }
             return closedAll;
@@ -136,6 +138,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         {
             _cpuForced = true;
             _gpuReadyForTake = false;
+            _pendingHasNewContent = false;
             ulong nextEpoch = ++_epoch;
             return (nextEpoch, _gpuSequence);
         }
@@ -144,7 +147,10 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
     internal void DiscardPendingFrame()
     {
         lock (_poolLock)
+        {
             _gpuReadyForTake = false;
+            _pendingHasNewContent = false;
+        }
     }
 
     public HvRdpGpuFrame? TakeLatest()
@@ -170,10 +176,12 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
                 if (!duplicated || handle.IsInvalid)
                     return null;
 
+                bool isRefinement = !_pendingHasNewContent;
                 var frame = new HvRdpGpuFrame(_adapterLuid, _epoch, _gpuSequence, _latestSlot,
-                    _poolWidth, _poolHeight, handle, slot.ReadKey, slot.ReturnKey);
+                    _poolWidth, _poolHeight, handle, slot.ReadKey, slot.ReturnKey, isRefinement);
                 slot.HandedOut = true;
                 _gpuReadyForTake = false;
+                _pendingHasNewContent = false;
                 transferred = true;
                 return frame;
             }
@@ -245,6 +253,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
                 _poolHeight = height;
                 _latestSlot = -1;
                 _gpuReadyForTake = false;
+                _pendingHasNewContent = false;
                 _epoch++;
             }
             return true;
@@ -270,7 +279,8 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         int outWidth,
         int outHeight,
         ulong nowMs,
-        out Action[]? callbacksToInvoke)
+        out Action[]? callbacksToInvoke,
+        bool isRefinement = false)
     {
         callbacksToInvoke = null;
         // 映射和缩放已由画布完成。局部写入轮换槽会把上一帧的边角一并发布。
@@ -320,6 +330,8 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
             _latestSlot = chosen;
             _gpuSequence++;
             _gpuReadyForTake = true;
+            if (!isRefinement)
+                _pendingHasNewContent = true;
             if (_callbacks.Count > 0)
                 callbacksToInvoke = _callbacks.ToArray();
         }
@@ -334,6 +346,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         _replace = true;
         _latestSlot = -1;
         _gpuReadyForTake = false;
+        _pendingHasNewContent = false;
     }
 
     internal void ResetDevice(long adapter)
@@ -414,6 +427,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
                 return;
             _disposed = true;
             _gpuReadyForTake = false;
+            _pendingHasNewContent = false;
             _callbacks.Clear();
             Array.Copy(_slots, retired, HvRdpLimits.GpuTexturePoolSlots);
             Array.Clear(_slots);

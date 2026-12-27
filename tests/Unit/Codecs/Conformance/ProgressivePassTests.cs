@@ -1,4 +1,7 @@
 using HvRDP.Codecs;
+using HvRDP.Graphics;
+using HvRDP.Memory;
+using Microsoft.Win32.SafeHandles;
 using static HvRDP.Tests.CodecsConformance.GuardedFrame;
 using static HvRDP.Tests.CodecsConformance.Samples;
 
@@ -250,5 +253,97 @@ public sealed class ProgressivePassTests
         f.Paint((_, _) => Gray(delta ? 132 : 125), true);
         f.Verify();
         Assert.AreEqual(1, dirty.Count);
+    }
+
+    [TestMethod]
+    public void ProgressiveUpgradeOnlyFramesAreMarkedAsRefinementAndCoalesceSafely()
+    {
+        short[] encoded = new short[4096];
+        encoded[4032] = 1;
+        byte[] firstPkt = Frame(false, 1, [First(encoded, 1)]);
+        byte[] upgradePkt = Frame(false, 0, [Upgrade(0, [0, 0, 0, 0], new byte[12])]);
+
+        // 1. Decoder tracks upgrade-only vs new-tile frames cleanly.
+        var decoder = new ProgressiveDecoder();
+        var guarded = new GuardedFrame(64, 64);
+        var dirty = new Region16();
+        Assert.IsTrue(Decode(decoder, 1, firstPkt, guarded, dirty));
+        Assert.IsFalse(decoder.LastFrameWasUpgradeOnly);
+        Assert.IsTrue(Decode(decoder, 2, upgradePkt, guarded, dirty));
+        Assert.IsTrue(decoder.LastFrameWasUpgradeOnly);
+
+        // 2. End-to-end CPU pipeline: First -> false, Upgrade-only -> true, coalesced First+Upgrade -> false,
+        //    SolidFill + Upgrade in same EndFrame -> false.
+        using var compositor = new FrameCompositor(initialNativeCursorMode: true);
+        using var software = new GfxSoftwareCodecProvider();
+        using var pipeline = new GfxSurfacePipeline(
+            compositor,
+            static () => { },
+            static _ => { },
+            softwareCodecs: software,
+            forceSoftwareRendering: true);
+
+        Assert.IsTrue(pipeline.ResetGraphics(64, 64, 1));
+        Assert.IsTrue(pipeline.CreateSurface(1, 64, 64, GfxSurfacePixelFormat.Xrgb8888));
+        pipeline.MapSurfaceToOutput(1, 0, 0, 2);
+
+        pipeline.StartFrame(100, 1);
+        pipeline.WireToSurfaceSoftwareCodec(1, RdpgfxCodecIds.CaProgressive, GfxSurfacePixelFormat.Xrgb8888, new(0, 0, 64, 64), firstPkt);
+        pipeline.EndFrame(1, 10);
+        using (var f1 = compositor.ProduceNextFrame())
+        {
+            Assert.IsNotNull(f1);
+            Assert.IsFalse(f1.IsRefinement);
+            using var retained = f1.Retain();
+            Assert.IsFalse(retained.IsRefinement);
+        }
+
+        pipeline.StartFrame(101, 2);
+        pipeline.WireToSurfaceSoftwareCodec(1, RdpgfxCodecIds.CaProgressive, GfxSurfacePixelFormat.Xrgb8888, new(0, 0, 64, 64), upgradePkt);
+        pipeline.EndFrame(2, 20);
+        using (var f2 = compositor.ProduceNextFrame())
+        {
+            Assert.IsNotNull(f2);
+            Assert.IsTrue(f2.IsRefinement);
+            using var retained = f2.Retain();
+            Assert.IsTrue(retained.IsRefinement);
+        }
+
+        // Coalescing: First followed immediately by Upgrade before consumer reads -> must report new content (IsRefinement == false).
+        pipeline.StartFrame(102, 3);
+        pipeline.WireToSurfaceSoftwareCodec(1, RdpgfxCodecIds.CaProgressive, GfxSurfacePixelFormat.Xrgb8888, new(0, 0, 64, 64), firstPkt);
+        pipeline.EndFrame(3, 30);
+        pipeline.StartFrame(103, 4);
+        pipeline.WireToSurfaceSoftwareCodec(1, RdpgfxCodecIds.CaProgressive, GfxSurfacePixelFormat.Xrgb8888, new(0, 0, 64, 64), upgradePkt);
+        pipeline.EndFrame(4, 40);
+        using (var fCoalesced = compositor.ProduceNextFrame())
+        {
+            Assert.IsNotNull(fCoalesced);
+            Assert.IsFalse(fCoalesced.IsRefinement);
+        }
+
+        // Mixed commands in one EndFrame (SolidFill + Upgrade) -> new content (IsRefinement == false).
+        pipeline.StartFrame(104, 5);
+        pipeline.SolidFill(1, 10, 20, 30, [new HvRdpRect(0, 0, 8, 8)]);
+        pipeline.WireToSurfaceSoftwareCodec(1, RdpgfxCodecIds.CaProgressive, GfxSurfacePixelFormat.Xrgb8888, new(0, 0, 64, 64), upgradePkt);
+        pipeline.EndFrame(5, 50);
+        using (var fMixed = compositor.ProduceNextFrame())
+        {
+            Assert.IsNotNull(fMixed);
+            Assert.IsFalse(fMixed.IsRefinement);
+        }
+
+        // 3. GPU frame contract packs IsRefinement cleanly into bit 48 without disturbing slot/width/height.
+        using var h1 = new SafeFileHandle(0, ownsHandle: false);
+        using var h2 = new SafeFileHandle(0, ownsHandle: false);
+        using var gNormal = new HvRdpGpuFrame(1, 2, 3, 2, 1600, 866, h1, 10, 11);
+        using var gRefinement = new HvRdpGpuFrame(1, 2, 4, 2, 1600, 866, h2, 12, 13, isRefinement: true);
+        Assert.IsFalse(gNormal.IsRefinement);
+        Assert.AreEqual(0UL, gNormal.PackedSlotDims & (1UL << 48));
+        Assert.IsTrue(gRefinement.IsRefinement);
+        Assert.AreNotEqual(0UL, gRefinement.PackedSlotDims & (1UL << 48));
+        Assert.AreEqual(2UL, gRefinement.PackedSlotDims & 0xFFFFUL);
+        Assert.AreEqual(1600UL, (gRefinement.PackedSlotDims >> 16) & 0xFFFFUL);
+        Assert.AreEqual(866UL, (gRefinement.PackedSlotDims >> 32) & 0xFFFFUL);
     }
 }

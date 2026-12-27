@@ -34,7 +34,8 @@ internal sealed unsafe partial class FrameCompositor
         int sourceStride,
         bool bottomUp,
         ReadOnlySpan<HvRdpRect> dirtyRects,
-        bool forceFull)
+        bool forceFull,
+        bool isRefinement = false)
     {
         if (_pending is null || sourcePixels == null || sourceStride < width * 4)
             return false;
@@ -60,6 +61,7 @@ internal sealed unsafe partial class FrameCompositor
             _pendingBounds = fullRect;
             _pendingRects.Clear();
             _pendingReady = true;
+            if (!isRefinement) _pendingHasNewContent = true;
             return true;
         }
 
@@ -95,6 +97,7 @@ internal sealed unsafe partial class FrameCompositor
 
         _pendingBounds = _pendingReady ? _pendingBounds.UnionBounds(unionBounds) : unionBounds;
         _pendingReady = true;
+        if (!isRefinement) _pendingHasNewContent = true;
         return true;
     }
 
@@ -108,10 +111,10 @@ internal sealed unsafe partial class FrameCompositor
         Monitor.Exit(_captureGate);
     }
 
-    public bool SubmitFrame(ReadOnlySpan<byte> pixels, int width, int height, int sourceStride, bool bottomUp)
+    public bool SubmitFrame(ReadOnlySpan<byte> pixels, int width, int height, int sourceStride, bool bottomUp, bool isRefinement = false)
     {
         var full = new HvRdpRect(0, 0, width, height);
-        return SubmitFrameRegions(pixels, width, height, sourceStride, bottomUp, new ReadOnlySpan<HvRdpRect>(in full), forceFull: true);
+        return SubmitFrameRegions(pixels, width, height, sourceStride, bottomUp, new ReadOnlySpan<HvRdpRect>(in full), forceFull: true, isRefinement);
     }
 
     public bool SubmitFrameRegions(
@@ -121,7 +124,8 @@ internal sealed unsafe partial class FrameCompositor
         int sourceStride,
         bool bottomUp,
         ReadOnlySpan<HvRdpRect> dirtyRects,
-        bool forceFull)
+        bool forceFull,
+        bool isRefinement = false)
     {
         if (!CheckedRect.TryValidateSurface(width, height, HvRdpLimits.MaxFrameBufferBytes, out int minStride, out _))
             return false;
@@ -135,7 +139,7 @@ internal sealed unsafe partial class FrameCompositor
         {
             fixed (byte* srcPtr = pixels)
             {
-                return WriteReservedRegions(srcPtr, width, height, sourceStride, bottomUp, dirtyRects, forceFull);
+                return WriteReservedRegions(srcPtr, width, height, sourceStride, bottomUp, dirtyRects, forceFull, isRefinement);
             }
         }
         finally

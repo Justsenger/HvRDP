@@ -27,7 +27,8 @@ public sealed unsafe class HvRdpFrame : IDisposable
         HvRdpRect damageBounds,
         HvRdpFrameUpdateKind updateKind,
         HvRdpRect[] dirtyRegions,
-        HvRdpFrameMove[] moveRegions)
+        HvRdpFrameMove[] moveRegions,
+        bool isRefinement = false)
     {
         _slot = slot;
         Width = width;
@@ -38,6 +39,7 @@ public sealed unsafe class HvRdpFrame : IDisposable
         BaseSequence = baseSequence;
         DamageBounds = damageBounds;
         UpdateKind = updateKind;
+        IsRefinement = isRefinement;
         _dirtyRegions = dirtyRegions;
         _moveRegions = moveRegions;
     }
@@ -60,6 +62,11 @@ public sealed unsafe class HvRdpFrame : IDisposable
     public HvRdpFrameUpdateKind UpdateKind { get; }
     /// <summary>Indicates whether the entire desktop should be redrawn.</summary>
     public bool IsFullFrame => UpdateKind == HvRdpFrameUpdateKind.Full;
+    /// <summary>
+    /// Indicates that this frame only delivers progressive bitplane refinement (<c>RFX_PROGRESSIVE_TILE_UPGRADE</c>)
+    /// for previously presented desktop content rather than a new content frame.
+    /// </summary>
+    public bool IsRefinement { get; }
     /// <summary>Modified desktop rectangles in this update.</summary>
     public ReadOnlySpan<HvRdpRect> DirtyRegions => _dirtyRegions;
     /// <summary>Intra-frame surface copy regions in this update.</summary>
@@ -107,7 +114,8 @@ public sealed unsafe class HvRdpFrame : IDisposable
             DamageBounds,
             UpdateKind,
             _dirtyRegions,
-            _moveRegions);
+            _moveRegions,
+            IsRefinement);
     }
 
     /// <summary>Releases this lease on the underlying unmanaged frame buffer.</summary>

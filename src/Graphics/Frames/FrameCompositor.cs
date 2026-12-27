@@ -19,6 +19,7 @@ internal sealed unsafe partial class FrameCompositor : IDisposable
 
     private bool _pendingReady;
     private bool _pendingFull;
+    private bool _pendingHasNewContent;
     private bool _hasBase;
     private int _pendingWidth;
     private int _pendingHeight;
@@ -218,7 +219,7 @@ internal sealed unsafe partial class FrameCompositor : IDisposable
             {
                 _frontFrame = null;
                 _surfaceFrameOpen = false;
-                _pendingReady = _pendingFull = _hasBase = false;
+                _pendingReady = _pendingFull = _pendingHasNewContent = _hasBase = false;
                 _pendingRects.Clear();
                 _historyHead = _historyCount = 0;
                 _historyMinValidSeq = _pixelSeq;

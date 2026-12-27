@@ -15,6 +15,7 @@ internal sealed class GfxSoftwareCodecProvider : IGfxSoftwareCodecProvider
     private readonly RemoteFxDecoder _rfx = new();
 
     internal int ProgressiveContexts => _progressive.ContextCount;
+    public bool LastProgressiveWasUpgradeOnly => _progressive.LastFrameWasUpgradeOnly;
 
     public void ResetCodecs(bool resetClearCodec)
     {

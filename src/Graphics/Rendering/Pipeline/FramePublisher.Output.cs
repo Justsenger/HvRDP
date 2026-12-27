@@ -7,6 +7,7 @@ internal sealed unsafe partial class FramePublisher
 {
     private ulong? _gpuRetryAt;
     private int _gpuRetryDelay;
+    private bool _gpuRetryHasNewContent;
 
     // A subscription opened during recovery must survive the CPU connection.
     // The normal path still handles immediate presentation outside the lock.
@@ -31,19 +32,23 @@ internal sealed unsafe partial class FramePublisher
     {
         _gpuRetryAt = null;
         _gpuRetryDelay = 0;
+        _gpuRetryHasNewContent = false;
     }
 
-    private bool TryGpuLocked(GfxSurface s, int w, int h, ulong now, bool resize, out Action[]? callbacks)
+    private bool TryGpuLocked(GfxSurface s, int w, int h, ulong now, bool resize, out Action[]? callbacks, bool isRefinement = false)
     {
         callbacks = null;
         void* texture = (!resize || _pool.Resize(_backend.Device, w, h))
             ? _store.GetMappedTextureLocked(s, w, h) : null;
-        if (texture != null && _pool.TryPublish(_backend.Context, texture, w, h, 0, 0, w, h, now, out callbacks))
+        if (texture != null && _pool.TryPublish(_backend.Context, texture, w, h, 0, 0, w, h, now, out callbacks, isRefinement))
         {
             CancelGpuRetry();
             _store.ClearMappedDirtyLocked(s);
             return true;
         }
+
+        if (!isRefinement)
+            _gpuRetryHasNewContent = true;
 
         // Retry even on a static desktop. Allow the pool to retire blocked slots.
         if (_gpuRetryAt is null || now >= _gpuRetryAt)
@@ -75,7 +80,8 @@ internal sealed unsafe partial class FramePublisher
             return wait;
         }
         bool cpuCurrent = !_store.HasMappedChangesLocked(s) && _syncedCpuSeq == _pool.CurrentSequence;
-        if (!TryGpuLocked(s, w, h, now, resize, out callbacks))
+        bool retryRefinement = !_gpuRetryHasNewContent;
+        if (!TryGpuLocked(s, w, h, now, resize, out callbacks, retryRefinement))
             return Math.Min(wait, _gpuRetryDelay);
 
         if (cpuCurrent) _syncedCpuSeq = _pool.CurrentSequence;
@@ -140,7 +146,8 @@ internal sealed unsafe partial class FramePublisher
         ulong nowMs,
         out Action[]? gpuCallbacks,
         out bool wakeCpu,
-        out (int W, int H)? gpuDimsReady)
+        out (int W, int H)? gpuDimsReady,
+        bool isRefinement = false)
     {
         gpuCallbacks = null;
         wakeCpu = false;
@@ -185,7 +192,7 @@ internal sealed unsafe partial class FramePublisher
             _pool.GetDeliveryMode(outW, outH, out bool useGpu, out bool needsResize);
             if (useGpu)
             {
-                if (TryGpuLocked(s, outW, outH, nowMs, needsResize, out gpuCallbacks))
+                if (TryGpuLocked(s, outW, outH, nowMs, needsResize, out gpuCallbacks, isRefinement))
                 {
                     gpuDimsReady = (outW, outH);
                     return;
@@ -201,7 +208,7 @@ internal sealed unsafe partial class FramePublisher
 
         if (s.FrameDirtyFull || !_store.IsDirectMappingLocked(s, outW, outH))
         {
-            if (SubmitMappedFrameLocked(s))
+            if (SubmitMappedFrameLocked(s, isRefinement))
             {
                 _pool.DiscardPendingFrame();
                 _store.ClearMappedDirtyLocked(s);
@@ -229,7 +236,7 @@ internal sealed unsafe partial class FramePublisher
                 readbackOk = _backend.ReadbackRectToCpuLocked(s, rects[i]);
 
             if (readbackOk && _compositor.SubmitFrameRegions(s.CpuMirror.AsSpan(0, s.CpuStride * s.Height),
-                s.Width, s.Height, s.CpuStride, bottomUp: false, rects, forceFull: false))
+                s.Width, s.Height, s.CpuStride, bottomUp: false, rects, forceFull: false, isRefinement))
             {
                 if (cover) s.GpuAheadValid = false;
                 _store.ClearMappedDirtyLocked(s);
@@ -248,14 +255,14 @@ internal sealed unsafe partial class FramePublisher
         return s.CpuMirror is not null;
     }
 
-    private bool SubmitMappedFrameLocked(GfxSurface active)
+    private bool SubmitMappedFrameLocked(GfxSurface active, bool isRefinement = false)
     {
         var (w, h) = _store.GetMappingSizeLocked(active);
         if (!SurfaceStore.IsValidSurfaceSize(w, h))
             return false;
         if (_store.IsDirectMappingLocked(active, w, h))
             return ReadSourceLocked(active) &&
-                _compositor.SubmitFrame(active.CpuMirror.AsSpan(0, active.CpuStride * h), w, h, active.CpuStride, bottomUp: false);
+                _compositor.SubmitFrame(active.CpuMirror.AsSpan(0, active.CpuStride * h), w, h, active.CpuStride, bottomUp: false, isRefinement);
 
         // Never scale in place. Later progressive updates and cache copies need native pixels.
         var canvas = _store.GetCanvasLocked(w, h);
@@ -284,6 +291,6 @@ internal sealed unsafe partial class FramePublisher
                         dst[x] = row[(2 * x + 1) * s.SourceWidth / (2 * s.TargetWidth)];
             }
         }
-        return _compositor.SubmitFrame(canvas.CpuMirror, w, h, canvas.CpuStride, bottomUp: false);
+        return _compositor.SubmitFrame(canvas.CpuMirror, w, h, canvas.CpuStride, bottomUp: false, isRefinement);
     }
 }

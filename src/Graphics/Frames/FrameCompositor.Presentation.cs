@@ -19,6 +19,7 @@ internal sealed unsafe partial class FrameCompositor
 
         FrameBufferSlot? targetSlot = null;
         bool captured = false;
+        bool capturedRefinement = false;
         bool dirtyFull = true;
         HvRdpRect dirtyBounds = default;
         HvRdpRect[]? syncRects = null;
@@ -77,6 +78,8 @@ internal sealed unsafe partial class FrameCompositor
                         _pending = replacement;
                         _pendingReady = false;
                         _pendingFull = false;
+                        capturedRefinement = !_pendingHasNewContent;
+                        _pendingHasNewContent = false;
                         _pendingRects.Clear();
                         captured = true;
                         newPixelSeq = ++_pixelSeq;
@@ -119,6 +122,8 @@ internal sealed unsafe partial class FrameCompositor
                     _pendingRects.Clear();
                     _pendingReady = false;
                     _pendingFull = false;
+                    capturedRefinement = !_pendingHasNewContent;
+                    _pendingHasNewContent = false;
                     targetSlot = prevFront;
                     _front = null;
                     _frontFrame = null;
@@ -145,6 +150,8 @@ internal sealed unsafe partial class FrameCompositor
                         _pending = replacement;
                         _pendingReady = false;
                         _pendingFull = false;
+                        capturedRefinement = !_pendingHasNewContent;
+                        _pendingHasNewContent = false;
                         captured = true;
 
                         newPixelSeq = ++_pixelSeq;
@@ -345,7 +352,8 @@ internal sealed unsafe partial class FrameCompositor
             damageBounds,
             updateKind,
             dirtyList,
-            []);
+            [],
+            isRefinement: captured && capturedRefinement);
 
         previousFront?.Release();
         return retainForCaller ? _frontFrame.Retain() : _frontFrame;

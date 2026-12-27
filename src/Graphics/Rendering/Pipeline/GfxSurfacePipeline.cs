@@ -23,6 +23,8 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
     private uint _confirmedCapsVersion;
     private uint _confirmedCapsFlags;
     private bool _inFrame;
+    private bool _frameHasNewContent;
+    private bool _frameHasProgressiveUpgrade;
     private uint _activeFrameId;
     private uint _totalFramesDecoded;
 
@@ -175,6 +177,8 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
             _confirmedCapsFlags = 0;
             _store.SmallCache = false;
             _inFrame = false;
+            _frameHasNewContent = false;
+            _frameHasProgressiveUpgrade = false;
         }
     }
 

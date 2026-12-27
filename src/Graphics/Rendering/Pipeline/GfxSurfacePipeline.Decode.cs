@@ -50,6 +50,7 @@ internal sealed partial class GfxSurfacePipeline
 
             _backend.UploadCpuRectLocked(s, cr);
             s.RecordDirty(cr);
+            _frameHasNewContent = true;
         }
     }
 
@@ -69,6 +70,7 @@ internal sealed partial class GfxSurfacePipeline
             if (s is null)
                 return;
 
+            _frameHasNewContent = true;
             try
             {
                 _backend.DecodeAvc420(s, regionRects, annexB);
@@ -100,6 +102,7 @@ internal sealed partial class GfxSurfacePipeline
             if (s is null)
                 return;
 
+            _frameHasNewContent = true;
             try
             {
                 if (_backend.DecodeHevc420(s, regionRects, annexB, nalLengths))
@@ -149,6 +152,7 @@ internal sealed partial class GfxSurfacePipeline
             GfxSurface? s = _store.FindSurfaceLocked(surfaceId);
             if (s is null) return;
 
+            _frameHasNewContent = true;
             try
             {
                 _backend.DecodeAvc444(s, isV2, lc, rects0, stream0, rects1, stream1);
@@ -180,6 +184,7 @@ internal sealed partial class GfxSurfacePipeline
             _recordCodecMask(RdpgfxObservedCodecBits.NsCodec);
             _backend.UploadCpuRectLocked(s, clipped);
             s.RecordDirty(clipped);
+            _frameHasNewContent = true;
         }
     }
 
@@ -242,6 +247,7 @@ internal sealed partial class GfxSurfacePipeline
                     {
                         _backend.UploadCpuRectLocked(s, cr);
                         s.RecordDirty(cr);
+                        _frameHasNewContent = true;
                     }
                     else
                     {
@@ -276,6 +282,10 @@ internal sealed partial class GfxSurfacePipeline
                             invalid, contextId))
                     {
                         _backend.UploadRegion16Locked(s, invalid);
+                        if (_softwareCodecs.LastProgressiveWasUpgradeOnly)
+                            _frameHasProgressiveUpgrade = true;
+                        else
+                            _frameHasNewContent = true;
                     }
                     else
                     {
@@ -297,6 +307,7 @@ internal sealed partial class GfxSurfacePipeline
                     {
                         _backend.UploadCpuRectLocked(s, cr);
                         s.RecordDirty(cr);
+                        _frameHasNewContent = true;
                     }
                     else
                     {
@@ -315,7 +326,10 @@ internal sealed partial class GfxSurfacePipeline
 
                     var invalid = new Region16();
                     if (_softwareCodecs.TryDecodeRemoteFx(data, s.CpuMirror, s.CpuStride, format, s.Width, s.Height, destRect.Left, destRect.Top, invalid))
+                    {
                         _backend.UploadRegion16Locked(s, invalid);
+                        _frameHasNewContent = true;
+                    }
                     else
                         s.MarkGpuAhead(cr);
                     break;

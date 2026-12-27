@@ -18,6 +18,8 @@ internal sealed partial class GfxSurfacePipeline
             _activeHevc = false;
             _store.SetOutput(width, height);
             _inFrame = false;
+            _frameHasNewContent = false;
+            _frameHasProgressiveUpgrade = false;
             _publisher.BeginResize(nowMs, _totalFramesDecoded);
 
             // RESETGRAPHICS replaces surfaces. The next ClearCodec band can still
@@ -38,8 +40,15 @@ internal sealed partial class GfxSurfacePipeline
     public bool SurfaceToCache(ushort surfaceId, ulong cacheKey, ushort cacheSlot, HvRdpRect srcRect) =>
         _store.SurfaceToCache(surfaceId, cacheKey, cacheSlot, srcRect);
 
-    public void CacheToSurface(ushort cacheSlot, ushort surfaceId, ReadOnlySpan<(int X, int Y)> destPoints) =>
+    public void CacheToSurface(ushort cacheSlot, ushort surfaceId, ReadOnlySpan<(int X, int Y)> destPoints)
+    {
+        if (!destPoints.IsEmpty)
+        {
+            lock (_lock)
+                _frameHasNewContent = true;
+        }
         _store.CacheToSurface(cacheSlot, surfaceId, destPoints);
+    }
 
     public void EvictCacheEntry(ushort cacheSlot) => _store.EvictCacheEntry(cacheSlot);
 
@@ -81,6 +90,8 @@ internal sealed partial class GfxSurfacePipeline
         {
             _inFrame = true;
             _activeFrameId = frameId;
+            _frameHasNewContent = false;
+            _frameHasProgressiveUpgrade = false;
         }
     }
 
@@ -95,9 +106,12 @@ internal sealed partial class GfxSurfacePipeline
         lock (_lock)
         {
             _inFrame = false;
+            bool isRefinementOnly = !_frameHasNewContent && _frameHasProgressiveUpgrade;
+            _frameHasNewContent = false;
+            _frameHasProgressiveUpgrade = false;
             totalDecoded = ++_totalFramesDecoded;
             if (!_disposed)
-                _publisher.PublishOutputLocked(nowMs, out gpuCallbacks, out wakeCpu, out gpuDims);
+                _publisher.PublishOutputLocked(nowMs, out gpuCallbacks, out wakeCpu, out gpuDims, isRefinementOnly);
         }
 
         _publisher.Notify(gpuCallbacks, wakeCpu, gpuDims);
@@ -118,6 +132,7 @@ internal sealed partial class GfxSurfacePipeline
             if (s is null)
                 return;
 
+            _frameHasNewContent = true;
             uint packed = 0xFF000000u | ((uint)r << 16) | ((uint)g << 8) | b;
 
             if (_backend.IsHardwareD3D11)
@@ -161,6 +176,7 @@ internal sealed partial class GfxSurfacePipeline
             if (!CheckedRect.TryClamp(srcRect.Left, srcRect.Top, srcRect.Right, srcRect.Bottom, src.Width, src.Height, out HvRdpRect clampedSrc))
                 return;
 
+            _frameHasNewContent = true;
             int sl = clampedSrc.Left;
             int st = clampedSrc.Top;
             int sr = clampedSrc.Right;

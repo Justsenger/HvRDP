@@ -7,6 +7,7 @@ namespace HvRDP.Graphics;
 /// </summary>
 internal interface IGfxSoftwareCodecProvider : IDisposable
 {
+    bool LastProgressiveWasUpgradeOnly => false;
     void ResetCodecs(bool resetClearCodec);
     void CreateSurfaceContext(ushort surfaceId, int width, int height);
     void DeleteSurfaceContext(ushort surfaceId);
