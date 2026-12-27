@@ -72,7 +72,12 @@ internal sealed partial class VmConnectTransport
         using var reg = cancellationToken.UnsafeRegister(static s => ((VmConnectTransport)s!).Abort(), this);
         try
         {
-            return await worker.RunAsync(() =>
+            if (worker.IsCurrentThread)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return active.Read(buffer.Span);
+            }
+            return await worker.RunInlineAsync(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 return active.Read(buffer.Span);
@@ -93,6 +98,13 @@ internal sealed partial class VmConnectTransport
         using var reg = cancellationToken.UnsafeRegister(static s => ((VmConnectTransport)s!).Abort(), this);
         try
         {
+            if (worker.IsCurrentThread)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                active.Write(buffer.Span);
+                active.Flush();
+                return;
+            }
             await worker.RunAsync(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -116,6 +128,12 @@ internal sealed partial class VmConnectTransport
         using var reg = cancellationToken.UnsafeRegister(static s => ((VmConnectTransport)s!).Abort(), this);
         try
         {
+            if (worker.IsCurrentThread)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                active.Flush();
+                return;
+            }
             await worker.RunAsync(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();

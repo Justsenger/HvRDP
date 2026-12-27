@@ -6,6 +6,7 @@ internal sealed unsafe partial class D3D11Backend
 {
     private readonly bool _forceDisableH264;
     private readonly bool _forceDisableHevc;
+    private readonly long _preferredAdapterLuid;
     private readonly IHvRdpDiagnosticSink? _diagnostics;
 
     private void* _dev;
@@ -84,11 +85,13 @@ internal sealed unsafe partial class D3D11Backend
     internal int DeviceLossCount => _deviceLosses;
 
     internal D3D11Backend(object gate, bool forceSoftwareRendering, bool forceDisableH264, bool forceDisableHevc,
-        IHvRdpDiagnosticSink? diagnostics = null, Func<long>? nowMs = null, Func<int>? readDeviceStatus = null)
+        IHvRdpDiagnosticSink? diagnostics = null, Func<long>? nowMs = null, Func<int>? readDeviceStatus = null,
+        long preferredAdapterLuid = 0)
     {
         _lock = gate;
         _forceDisableH264 = forceDisableH264;
         _forceDisableHevc = forceDisableHevc;
+        _preferredAdapterLuid = preferredAdapterLuid;
         _diagnostics = diagnostics;
         _readDeviceStatus = readDeviceStatus;
 
@@ -188,7 +191,7 @@ internal sealed unsafe partial class D3D11Backend
 
             // Share one filtered physical-adapter snapshot across both passes:
             // try VIDEO_SUPPORT on every physical card before falling back to render-only.
-            candidates = EnumerateHardwareAdapterCandidates();
+            candidates = EnumerateHardwareAdapterCandidates(_preferredAdapterLuid);
             for (int pass = 0; pass < 2; pass++)
             {
                 bool video = pass == 0;

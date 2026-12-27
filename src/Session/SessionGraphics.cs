@@ -58,7 +58,8 @@ internal sealed class SessionGraphics(HvRdpSessionOptions options, FrameComposit
                 forceDisableH264: options.ForceDisableH264,
                 forceDisableHevc: options.ForceDisableHevc,
                 diagnostics: diagnostics,
-                nowMs: nowMs);
+                nowMs: nowMs,
+                preferredAdapterLuid: options.PreferredAdapterLuid);
 
             if (created.IsHardwareD3D11) Volatile.Write(ref _needsWorker, 1);
             Volatile.Write(ref _pipeline, created);

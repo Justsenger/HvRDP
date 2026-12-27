@@ -244,10 +244,11 @@ internal static unsafe partial class D3D11ComInterop
     }
 
     // Keep DXGI order for ties. Filter before deduplication so a proxy cannot hide a usable entry.
-    internal static int[] RankHardwareAdapters(IReadOnlyList<AdapterCandidate> adapters) =>
+    internal static int[] RankHardwareAdapters(IReadOnlyList<AdapterCandidate> adapters, long preferredLuid = 0) =>
         Enumerable.Range(0, adapters.Count)
             .Where(i => IsHardwareCandidate(adapters[i]))
-            .OrderByDescending(i => adapters[i].AdapterType.HasValue)
+            .OrderByDescending(i => preferredLuid != 0 && adapters[i].Luid == preferredLuid)
+            .ThenByDescending(i => adapters[i].AdapterType.HasValue)
             .ThenByDescending(i => adapters[i].Output)
             .DistinctBy(i => adapters[i].Luid)
             .ToArray();
@@ -256,7 +257,7 @@ internal static unsafe partial class D3D11ComInterop
     /// Each returned IDXGIAdapter1 owns one reference. Release every entry after both device passes,
     /// including untried entries on early success. No display is required for video decoding.
     /// </summary>
-    internal static nint[] EnumerateHardwareAdapterCandidates()
+    internal static nint[] EnumerateHardwareAdapterCandidates(long preferredLuid = 0)
     {
         for (int attempt = 0; attempt < 2; attempt++)
         {
@@ -289,7 +290,7 @@ internal static unsafe partial class D3D11ComInterop
                 if (!Factory1_IsCurrent(factory))
                     continue;
 
-                int[] order = RankHardwareAdapters(candidates);
+                int[] order = RankHardwareAdapters(candidates, preferredLuid);
                 var result = new nint[order.Length];
                 for (int i = 0; i < order.Length; i++)
                 {

@@ -15,7 +15,14 @@ internal sealed class OutboundQueue : IDisposable, IValueTaskSource<bool>
     private readonly OutboundItem[] _ring = new OutboundItem[HvRdpLimits.InputQueueCapacity];
     // Exactly one outbound loop owns the read side. Producers complete its reusable
     // wait under the ring lock, but never execute the consumer on a producer thread.
-    private ManualResetValueTaskSourceCore<bool> _signal = new() { RunContinuationsAsynchronously = true };
+    // When ContinuationDispatcher is bound (e.g. dedicated write I/O thread), wakeups
+    // bypass the shared ThreadPool; otherwise they fall back to ThreadPool queueing.
+    private ManualResetValueTaskSourceCore<bool> _signal = new() { RunContinuationsAsynchronously = false };
+    private readonly Action _runPendingContinuation;
+    private static readonly WaitCallback ThreadPoolCallback = static s => ((OutboundQueue)s!).RunPendingContinuation();
+    private Action<object?>? _pendingContinuation;
+    private object? _pendingState;
+    internal Func<Action, bool>? ContinuationDispatcher { get; set; }
     private CancellationTokenRegistration _registration;
     private bool _reading, _waiting;
     internal int PendingWakeups { get { lock (_gate) return _reading && !_waiting ? 1 : 0; } }
@@ -24,6 +31,11 @@ internal sealed class OutboundQueue : IDisposable, IValueTaskSource<bool>
     private int _queuedPayloadBytes;
     private bool _drainRequested;
     private bool _closed;
+
+    public OutboundQueue()
+    {
+        _runPendingContinuation = RunPendingContinuation;
+    }
 
     public int Count
     {
@@ -258,7 +270,31 @@ internal sealed class OutboundQueue : IDisposable, IValueTaskSource<bool>
     ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token) => _signal.GetStatus(token);
 
     void IValueTaskSource<bool>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-        => _signal.OnCompleted(continuation, state, token, flags);
+    {
+        _pendingContinuation = continuation;
+        _pendingState = state;
+        _signal.OnCompleted(
+            static boxed => ((OutboundQueue)boxed!).DispatchContinuation(),
+            this,
+            token,
+            flags & ~ValueTaskSourceOnCompletedFlags.UseSchedulingContext);
+    }
+
+    private void DispatchContinuation()
+    {
+        if (ContinuationDispatcher is { } dispatch && dispatch(_runPendingContinuation))
+            return;
+        ThreadPool.UnsafeQueueUserWorkItem(ThreadPoolCallback, this);
+    }
+
+    private void RunPendingContinuation()
+    {
+        Action<object?>? cb = _pendingContinuation;
+        object? st = _pendingState;
+        _pendingContinuation = null;
+        _pendingState = null;
+        cb?.Invoke(st);
+    }
 
     // Called only after the old writer has stopped. Even a reused MCS ID may
     // refer to a different channel after reconnect. Only the display intent survives.

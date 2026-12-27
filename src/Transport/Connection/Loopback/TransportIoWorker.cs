@@ -37,7 +37,33 @@ internal sealed class TransportIoWorker : IDisposable
         }
     }
 
-    public Task<T> RunAsync<T>(Func<T> action)
+    public Task<T> RunAsync<T>(Func<T> action) =>
+        RunCoreAsync(action, TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>
+    /// Runs <paramref name="action"/> on this dedicated worker and completes inline on this thread so
+    /// steady-state frame reads do not bounce through the shared ThreadPool.
+    /// </summary>
+    public Task<T> RunInlineAsync<T>(Func<T> action) =>
+        RunCoreAsync(action, TaskCreationOptions.None);
+
+    public bool Post(Action action)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return false;
+
+        try
+        {
+            _queue.Add(action);
+            return true;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
+    private Task<T> RunCoreAsync<T>(Func<T> action, TaskCreationOptions options)
     {
         if (Volatile.Read(ref _disposed) != 0)
             return Task.FromException<T>(new ObjectDisposedException(nameof(TransportIoWorker)));
@@ -54,7 +80,7 @@ internal sealed class TransportIoWorker : IDisposable
             }
         }
 
-        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<T>(options);
         try
         {
             _queue.Add(() =>

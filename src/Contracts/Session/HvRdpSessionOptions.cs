@@ -33,6 +33,8 @@ public sealed record HvRdpSessionOptions
     public IHvRdpPacketTap? PacketTap { get; init; }
     /// <summary>Optional observer receiving low-frequency, privacy-safe structured diagnostic events.</summary>
     public IHvRdpDiagnosticSink? DiagnosticSink { get; init; }
+    /// <summary>Optional DXGI adapter LUID to prefer when creating the Direct3D 11 device (<c>0</c> uses automatic selection).</summary>
+    public long PreferredAdapterLuid { get; init; }
     internal bool ForceSoftwareRendering { get; init; }
     internal bool ForceDisableHevc { get; init; }
     internal bool ForceDisableH264 { get; init; }

@@ -24,6 +24,26 @@ public sealed unsafe class AdapterSelectionTests
     }
 
     [TestMethod]
+    public void PreferredAdapterLuidRanksMatchingHardwareCandidateFirstAndIgnoresIneligibleCandidates()
+    {
+        AdapterCandidate[] entries =
+        [
+            new(1, 0, 0x342, OutputRole.Primary), // indirect display proxy
+            new(2, 0, 0x231b, OutputRole.Headless),
+            new(3, 0, 0x713, OutputRole.Primary),
+            new(4, 0, 0x2323, OutputRole.Secondary),
+            new(5, DXGI_ADAPTER_FLAG_SOFTWARE, 0x105, OutputRole.Primary)
+        ];
+
+        CollectionAssert.AreEqual(new[] { 3, 2, 1 }, RankHardwareAdapters(entries, preferredLuid: 4));
+        CollectionAssert.AreEqual(new[] { 1, 2, 3 }, RankHardwareAdapters(entries, preferredLuid: 2));
+        CollectionAssert.AreEqual(new[] { 2, 3, 1 }, RankHardwareAdapters(entries, preferredLuid: 1));
+        CollectionAssert.AreEqual(new[] { 2, 3, 1 }, RankHardwareAdapters(entries, preferredLuid: 5));
+        CollectionAssert.AreEqual(new[] { 2, 3, 1 }, RankHardwareAdapters(entries, preferredLuid: 999));
+        CollectionAssert.AreEqual(new[] { 2, 3, 1 }, RankHardwareAdapters(entries, preferredLuid: 0));
+    }
+
+    [TestMethod]
     public void NonRenderIndirectComputeOnlySoftwareAndRemoteEntriesAreExcludedIndependently()
     {
         AdapterCandidate[] entries =

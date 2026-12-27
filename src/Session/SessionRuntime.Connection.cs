@@ -42,11 +42,67 @@ internal sealed partial class SessionRuntime
         return await RunActiveConnectionAsync(run, router).ConfigureAwait(false);
     }
 
+    private static Task<T> DetachCompletionAsync<T>(Task<T> task)
+    {
+        var detached = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = task.ContinueWith(
+            static (completed, state) =>
+            {
+                var tcs = (TaskCompletionSource<T>)state!;
+                if (completed.IsCanceled) tcs.TrySetCanceled();
+                else if (completed.IsFaulted) tcs.TrySetException(completed.Exception!.InnerExceptions);
+                else tcs.TrySetResult(completed.Result);
+            },
+            detached,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        return detached.Task;
+    }
+
+    private static Task DetachCompletionAsync(Task task)
+    {
+        var detached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = task.ContinueWith(
+            static (completed, state) =>
+            {
+                var tcs = (TaskCompletionSource)state!;
+                if (completed.IsCanceled) tcs.TrySetCanceled();
+                else if (completed.IsFaulted) tcs.TrySetException(completed.Exception!.InnerExceptions);
+                else tcs.TrySetResult();
+            },
+            detached,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        return detached.Task;
+    }
+
+    private static Task StartOnWorker(TransportIoWorker? worker, Func<Task> body)
+    {
+        if (worker is null)
+            return body();
+
+        var started = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!worker.Post(() =>
+        {
+            try { started.TrySetResult(body()); }
+            catch (Exception ex) { started.TrySetException(ex); }
+        }))
+        {
+            return body();
+        }
+        return started.Task.Unwrap();
+    }
+
     private async Task<ReconnectReason?> RunActiveConnectionAsync(ConnectionRun run, InboundRouter router)
     {
+        TransportIoWorker? writeWorker = run.Transport.WriteWorker;
+        if (writeWorker is not null)
+            run.Outbound.ContinuationDispatcher = writeWorker.Post;
         SignalDispatcher();
-        var inboundTask = router.ReceiveAsync(CreateUpdates());
-        var outboundTask = RunOutboundLoopAsync(run);
+        var inboundTask = DetachCompletionAsync(router.ReceiveAsync(CreateUpdates()));
+        var outboundTask = DetachCompletionAsync(StartOnWorker(writeWorker, () => RunOutboundLoopAsync(run)));
         var dispatcherTask = RunDispatcherLoopAsync(run.Lifetime.Token);
 
         Task completed = await Task.WhenAny(inboundTask, outboundTask, dispatcherTask).ConfigureAwait(false);

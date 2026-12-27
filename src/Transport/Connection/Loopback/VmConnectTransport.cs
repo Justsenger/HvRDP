@@ -60,6 +60,7 @@ internal sealed partial class VmConnectTransport : IAsyncDisposable
     public int LocalPort => _localPort;
     internal SslProtocols OuterTlsProtocol => _sslStream?.SslProtocol ?? SslProtocols.None;
     internal bool HasLiveIoWorkers => Volatile.Read(ref _usedLiveWorkers) != 0;
+    internal TransportIoWorker? WriteWorker => Volatile.Read(ref _writeWorker);
 
     /// <summary>
     /// Encodes <c>RDP_PRECONNECTION_PDU_V2</c> .

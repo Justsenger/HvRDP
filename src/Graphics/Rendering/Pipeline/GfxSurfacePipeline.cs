@@ -35,13 +35,14 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
         bool forceSoftwareRendering = false,
         bool forceDisableH264 = false,
         bool forceDisableHevc = false,
-        IHvRdpDiagnosticSink? diagnostics = null, Func<long>? nowMs = null)
+        IHvRdpDiagnosticSink? diagnostics = null, Func<long>? nowMs = null, long preferredAdapterLuid = 0)
     {
         _recordCodecMask = recordCodecMask;
         _softwareCodecs = softwareCodecs;
         _diagnostics = diagnostics;
         _nowMs = nowMs ?? (static () => Environment.TickCount64);
-        _backend = new(_lock, forceSoftwareRendering, forceDisableH264, forceDisableHevc, diagnostics, _nowMs);
+        _backend = new(_lock, forceSoftwareRendering, forceDisableH264, forceDisableHevc, diagnostics, _nowMs,
+            preferredAdapterLuid: preferredAdapterLuid);
         _store = new(_lock, _backend, softwareCodecs);
         _publisher = new(_lock, _store, _backend, compositor, signalDispatcher, onGpuOutputDimensionsReady);
     }
