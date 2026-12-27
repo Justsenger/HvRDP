@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <PackageId>HvRDP</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <Authors>Justsenger</Authors>
     <Description>Managed RDP client and Direct3D 11 graphics pipeline for local Windows Hyper-V VMMS console connections.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
