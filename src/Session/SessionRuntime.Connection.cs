@@ -18,7 +18,7 @@ internal sealed partial class SessionRuntime
         return new(run, id => Graphics.ReceiverFor(id, run.Dynamic.StaticChannelId), SignalDispatcher);
     }
 
-    private async Task<bool> RunConnectionAsync(CancellationToken token, Func<(Stream Read, Stream Write)>? testStreams)
+    private async Task<ReconnectReason?> RunConnectionAsync(CancellationToken token, Func<(Stream Read, Stream Write)>? testStreams)
     {
         var run = _run;
         lock (_qualityGate) run.Quality = QualityMode;
@@ -26,39 +26,35 @@ internal sealed partial class SessionRuntime
         if (streams is null)
             Volatile.Write(ref _hadLiveTransport, 1);
         run.Open(streams);
-        try
-        {
-            BindChannels(run);
-            var router = CreateRouter();
-            var info = await RdpHandshake.ActivateAsync(run, router, CreateUpdates(),
-                streams is null, token).ConfigureAwait(false);
-            EmitDiagnostic(
-                HvRdpDiagnosticKind.SessionActivated,
-                HvRdpDiagnosticSeverity.Information,
-                state: (info.EnhancedMode ? 1L : 0L) |
-                       (info.SupportsUnicodeInput ? 2L : 0L) |
-                       (info.SupportsRelativePointer ? 4L : 0L) |
-                       ((long)info.SelectedProtocol << 8),
-                value: ((long)run.ClassicWidth << 32) | (uint)run.ClassicHeight);
-            OnConnectedInternal(info);
-            return await RunActiveConnectionAsync(run, router).ConfigureAwait(false);
-        }
-        finally
-        {
-            // Channel close releases surface decoders on the same worker that consumed the last PDU.
-            if (Graphics.Current is { IsHardwareD3D11: true }) await Graphics.GetWorker();
-            run.CloseChannels();
-        }
+        BindChannels(run);
+        var router = CreateRouter();
+        var info = await RdpHandshake.ActivateAsync(run, router, CreateUpdates(),
+            streams is null, token).ConfigureAwait(false);
+        EmitDiagnostic(
+            HvRdpDiagnosticKind.SessionActivated,
+            HvRdpDiagnosticSeverity.Information,
+            state: (info.EnhancedMode ? 1L : 0L) |
+                   (info.SupportsUnicodeInput ? 2L : 0L) |
+                   (info.SupportsRelativePointer ? 4L : 0L) |
+                   ((long)info.SelectedProtocol << 8),
+            value: ((long)run.ClassicWidth << 32) | (uint)run.ClassicHeight);
+        OnConnectedInternal(info);
+        return await RunActiveConnectionAsync(run, router).ConfigureAwait(false);
     }
 
-    private async Task<bool> RunActiveConnectionAsync(ConnectionRun run, InboundRouter router)
+    private async Task<ReconnectReason?> RunActiveConnectionAsync(ConnectionRun run, InboundRouter router)
     {
         SignalDispatcher();
         var inboundTask = router.ReceiveAsync(CreateUpdates());
         var outboundTask = RunOutboundLoopAsync(run);
         var dispatcherTask = RunDispatcherLoopAsync(run.Lifetime.Token);
 
-        Task completed = await Task.WhenAny(inboundTask, outboundTask, dispatcherTask).ConfigureAwait(false);
+        // A cooldown probe may request a fresh handshake. No timer thread or
+        // fourth producer is needed: the dispatcher probes on the receive worker.
+        Task? hardwareReady = Graphics.Current?.HardwareReady;
+        Task completed = hardwareReady is null
+            ? await Task.WhenAny(inboundTask, outboundTask, dispatcherTask).ConfigureAwait(false)
+            : await Task.WhenAny(inboundTask, outboundTask, dispatcherTask, hardwareReady).ConfigureAwait(false);
         run.Cancel();
         SignalSessionStopCore();
 
@@ -74,12 +70,27 @@ internal sealed partial class SessionRuntime
         {
             throw failure;
         }
+        catch when (inboundTask.Exception?.InnerException is HvRdpProtocolException
+            { InnerException: DxgiVideoMftDecoder.VideoDecodeFailure })
+        {
+            // Preserve the decoder's codec and native status if another loop also failed.
+            await inboundTask.ConfigureAwait(false);
+            throw;
+        }
+        catch (IOException) when (completed == hardwareReady)
+        {
+            // The controlled shutdown aborted a pending transport read.
+        }
 
         if (Volatile.Read(ref _backgroundFatalException) is { } fatal) throw fatal;
-        if (run.QualityChanged) return false;
+        if (run.QualityChanged) return ReconnectReason.QualityChanged;
+        if (completed == hardwareReady) return ReconnectReason.GraphicsDeviceLost;
         await completed.ConfigureAwait(false);
 
-        return completed == inboundTask && await inboundTask.ConfigureAwait(false);
+        if (completed == inboundTask && await inboundTask.ConfigureAwait(false) &&
+            _options.EnhancedMode && !_desktop.BudgetLimited)
+            return ReconnectReason.DesktopBudgetFallback;
+        return null;
     }
 
     private async Task RunOutboundLoopAsync(ConnectionRun run)

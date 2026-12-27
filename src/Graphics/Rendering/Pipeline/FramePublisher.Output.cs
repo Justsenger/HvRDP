@@ -5,6 +5,84 @@ namespace HvRDP.Graphics;
 
 internal sealed unsafe partial class FramePublisher
 {
+    private ulong? _gpuRetryAt;
+    private int _gpuRetryDelay;
+
+    // A subscription opened during recovery must survive the CPU connection.
+    // The normal path still handles immediate presentation outside the lock.
+    internal IDisposable SubscribeAcrossRecovery(Action callback, out IHvRdpGpuFrameReader reader)
+    {
+        var subscription = SubscribeGpuFrames(callback, out reader);
+        if (subscription is not UnsupportedGpuSubscription) return subscription;
+        lock (_lock)
+        {
+            if (_disposed || _backend.DeviceLossCount == 0) return subscription;
+            var deferred = new GpuFrameSubscription(this, callback);
+            _pool.OpenSubscriber(callback);
+            reader = deferred;
+            // Activation may have won the race with the initial hardware check.
+            if (_backend.IsHardwareD3D11 && _store.HasMappedSurface)
+                _gpuRetryAt = (ulong)Environment.TickCount64;
+            return deferred;
+        }
+    }
+
+    internal void CancelGpuRetry()
+    {
+        _gpuRetryAt = null;
+        _gpuRetryDelay = 0;
+    }
+
+    private bool TryGpuLocked(GfxSurface s, int w, int h, ulong now, bool resize, out Action[]? callbacks)
+    {
+        callbacks = null;
+        void* texture = (!resize || _pool.Resize(_backend.Device, w, h))
+            ? _store.GetMappedTextureLocked(s, w, h) : null;
+        if (texture != null && _pool.TryPublish(_backend.Context, texture, w, h, 0, 0, w, h, now, out callbacks))
+        {
+            CancelGpuRetry();
+            _store.ClearMappedDirtyLocked(s);
+            return true;
+        }
+
+        // Retry even on a static desktop. Allow the pool to retire blocked slots.
+        if (_gpuRetryAt is null || now >= _gpuRetryAt)
+        {
+            _gpuRetryDelay = _gpuRetryDelay == 0 ? 100 : Math.Min(1000, _gpuRetryDelay * 2);
+            _gpuRetryAt = now + (ulong)_gpuRetryDelay;
+        }
+        return false;
+    }
+
+    internal int RetryGpuOutputLocked(ulong now, int wait, out Action[]? callbacks, out (int W, int H)? dims)
+    {
+        callbacks = null;
+        dims = null;
+        if (_gpuRetryAt is not ulong due) return wait;
+        if (_disposed || !_backend.IsHardwareD3D11 || _awaitingFullResizeFrame ||
+            _store.GetActiveMappingLocked() is not { HasContent: true } s)
+        {
+            CancelGpuRetry();
+            return wait;
+        }
+        if (now < due) return (int)Math.Min((ulong)wait, due - now);
+
+        var (w, h) = _store.GetMappingSizeLocked(s);
+        _pool.GetDeliveryMode(w, h, out bool useGpu, out bool resize);
+        if (!useGpu || !SurfaceStore.IsValidSurfaceSize(w, h))
+        {
+            CancelGpuRetry();
+            return wait;
+        }
+        bool cpuCurrent = !_store.HasMappedChangesLocked(s) && _syncedCpuSeq == _pool.CurrentSequence;
+        if (!TryGpuLocked(s, w, h, now, resize, out callbacks))
+            return Math.Min(wait, _gpuRetryDelay);
+
+        if (cpuCurrent) _syncedCpuSeq = _pool.CurrentSequence;
+        dims = (w, h);
+        return wait;
+    }
+
     /// <summary>
     /// Performs an on-demand GPU→CPU readback for a frame capture when GPU zero-copy is active,
     /// while holding the previous lit frame if the 800ms post-resize black-frame gate is still active.
@@ -107,18 +185,14 @@ internal sealed unsafe partial class FramePublisher
             _pool.GetDeliveryMode(outW, outH, out bool useGpu, out bool needsResize);
             if (useGpu)
             {
-                void* texture = (!needsResize || _pool.Resize(_backend.Device, outW, outH))
-                    ? _store.GetMappedTextureLocked(s, outW, outH) : null;
-                if (texture != null && _pool.TryPublish(_backend.Context, texture, outW, outH, 0, 0, outW, outH, nowMs, out gpuCallbacks))
+                if (TryGpuLocked(s, outW, outH, nowMs, needsResize, out gpuCallbacks))
                 {
-                    _store.ClearMappedDirtyLocked(s);
                     gpuDimsReady = (outW, outH);
                     return;
                 }
-                // A CPU publication supersedes any unconsumed handle.
-                _pool.DiscardPendingFrame();
                 s.FrameDirtyFull = true;
             }
+            else CancelGpuRetry();
         }
 
         // Keep the dirty-rectangle fast path for a direct desktop mapping.
@@ -129,6 +203,7 @@ internal sealed unsafe partial class FramePublisher
         {
             if (SubmitMappedFrameLocked(s))
             {
+                _pool.DiscardPendingFrame();
                 _store.ClearMappedDirtyLocked(s);
                 _syncedCpuSeq = _pool.AdvanceSequenceOnly();
                 wakeCpu = true;
@@ -153,15 +228,13 @@ internal sealed unsafe partial class FramePublisher
             else for (int i = 0; i < rcCount && readbackOk; i++)
                 readbackOk = _backend.ReadbackRectToCpuLocked(s, rects[i]);
 
-            if (readbackOk)
+            if (readbackOk && _compositor.SubmitFrameRegions(s.CpuMirror.AsSpan(0, s.CpuStride * s.Height),
+                s.Width, s.Height, s.CpuStride, bottomUp: false, rects, forceFull: false))
             {
                 if (cover) s.GpuAheadValid = false;
-
-                s.FrameDirtyCount = 0;
-                s.FrameDirtyFull = false;
+                _store.ClearMappedDirtyLocked(s);
                 _syncedCpuSeq = _pool.AdvanceSequenceOnly();
-                if (_compositor.SubmitFrameRegions(s.CpuMirror.AsSpan(0, s.CpuStride * s.Height), s.Width, s.Height, s.CpuStride, bottomUp: false, rects, forceFull: false))
-                    wakeCpu = true;
+                wakeCpu = true;
             }
         }
     }

@@ -37,6 +37,53 @@ internal sealed unsafe partial class D3D11Backend
     private void* _probeTex;
     private int _deviceLosses;
     private int _videoDisabled;
+    private readonly RecoveryPolicy _recovery;
+    private readonly Func<int>? _readDeviceStatus;
+    private long _deviceGeneration;
+
+    // All transitions run under the pipeline lock. Only the last two losses can
+    // contribute to the next storm. A long sleep ages them out automatically.
+    internal sealed class RecoveryPolicy(Func<long> nowMs)
+    {
+        private const int WindowMs = 60_000;
+        private long? _older, _latest, _restoredAt;
+        private long? _retryAt;
+        private int _backoffMs;
+
+        internal int RetryDelayMs => _retryAt is long deadline
+            ? (int)Math.Clamp(deadline - nowMs(), 0, _backoffMs)
+            : Timeout.Infinite;
+
+        internal bool AllowRebuild()
+        {
+            if (_retryAt.HasValue) return false;
+            long now = nowMs();
+            if ((_latest ?? _restoredAt) is long last && now - last >= WindowMs)
+                _backoffMs = 0;
+            if (_older is long first && now - first < WindowMs)
+            {
+                BackOff();
+                return false;
+            }
+            _older = _latest;
+            _latest = now;
+            return true;
+        }
+
+        internal void BackOff()
+        {
+            _backoffMs = _backoffMs == 0 ? 120_000 : Math.Min(900_000, _backoffMs * 2);
+            _retryAt = nowMs() + _backoffMs;
+            _older = _latest = null;
+        }
+
+        internal void Restored()
+        {
+            _retryAt = null;
+            _older = _latest = null;
+            _restoredAt = nowMs();
+        }
+    }
 
     internal uint DeviceRefsAfterRelease { get; private set; }
 
@@ -46,28 +93,26 @@ internal sealed unsafe partial class D3D11Backend
     internal void* Device => _dev;
     internal void* Context => _ctx;
     internal bool IsHardwareD3D11 => _isHardwareD3D11;
-    internal long AdapterLuid => _adapterLuid;
+    internal long CandidateLuid => _adapterLuid;
+    internal long AdapterLuid => _isHardwareD3D11 ? _adapterLuid : 0;
+    internal int RetryDelayMs => _recovery.RetryDelayMs;
+    internal long DeviceGeneration => Volatile.Read(ref _deviceGeneration);
     internal int DeviceLossCount => _deviceLosses;
 
     internal D3D11Backend(object gate, bool forceSoftwareRendering, bool forceDisableH264, bool forceDisableHevc,
-        IHvRdpDiagnosticSink? diagnostics = null)
+        IHvRdpDiagnosticSink? diagnostics = null, Func<long>? nowMs = null, Func<int>? readDeviceStatus = null)
     {
         _lock = gate;
         _forceDisableH264 = forceDisableH264;
         _forceDisableHevc = forceDisableHevc;
         _diagnostics = diagnostics;
+        _readDeviceStatus = readDeviceStatus;
 
-        if (!forceSoftwareRendering && TryInitD3D11())
-        {
-            _isHardwareD3D11 = true;
-        }
-        else
-        {
-            ReleaseD3D11Objects();
-            _isHardwareD3D11 = false;
-        }
-
-        ReportDeviceInitialized();
+        _recovery = new(nowMs ?? (static () => Environment.TickCount64));
+        if (forceSoftwareRendering)
+            ReportDeviceInitialized();
+        else if (TryInitD3D11())
+            Resume();
     }
 
     private void ReportDeviceInitialized()
@@ -77,15 +122,15 @@ internal sealed unsafe partial class D3D11Backend
 
         long caps = (_isHardwareD3D11 ? 1L : 0L) |
                     (_canDxgiMft ? 2L : 0L) |
-                    (_isHardwareD3D11 && !_forceDisableH264 && _canDxgiMft ? 4L : 0L) |
-                    (_isHardwareD3D11 && !_forceDisableHevc && _canDxgiMft ? 8L : 0L);
+                    (VideoEnabled(VideoCodecMask.H264) ? 4L : 0L) |
+                    (VideoEnabled(VideoCodecMask.Hevc) ? 8L : 0L);
         IHvRdpDiagnosticSink.Report(
             _diagnostics,
             HvRdpDiagnosticKind.GraphicsDeviceInitialized,
-            _isHardwareD3D11 ? HvRdpDiagnosticSeverity.Information : HvRdpDiagnosticSeverity.Warning,
+            _isHardwareD3D11 && _lastInitHResult == S_OK ? HvRdpDiagnosticSeverity.Information : HvRdpDiagnosticSeverity.Warning,
             state: caps,
             value: ((long)_vendorId << 32) | _deviceId,
-            hresult: _isHardwareD3D11 ? 0 : _lastInitHResult);
+            hresult: _lastInitHResult);
     }
 
     internal void Suspend() => _isHardwareD3D11 = false;
@@ -93,41 +138,65 @@ internal sealed unsafe partial class D3D11Backend
     internal bool Recreate()
     {
         ReleaseD3D11Objects();
-        if (++_deviceLosses == 1 && TryInitD3D11())
-        {
-            _isHardwareD3D11 = true;
-            ReportDeviceInitialized();
-            return true;
-        }
-        ReleaseD3D11Objects();
-        _isHardwareD3D11 = false;
-        ReportDeviceInitialized();
+        _deviceLosses++;
+        if (!_recovery.AllowRebuild()) return false;
+        if (TryInitD3D11()) return true;
+        _recovery.BackOff();
         return false;
     }
 
-    internal void Resume() => _isHardwareD3D11 = true;
+    // A successful probe remains invisible to the active CPU connection.
+    internal bool TryStageDevice()
+    {
+        if (RetryDelayMs != 0 || _dev != null) return false;
+        if (TryInitD3D11())
+        {
+            _recovery.Restored();
+            return true;
+        }
+        _recovery.BackOff();
+        return false;
+    }
+
+    internal void Resume()
+    {
+        Interlocked.Increment(ref _deviceGeneration);
+        _isHardwareD3D11 = true;
+        ReportDeviceInitialized();
+    }
 
     internal int DeviceStatus
     {
-        get { lock (_lock) return _dev == null ? S_OK : Device_GetDeviceRemovedReason(_dev); }
+        get { lock (_lock) return _dev == null ? S_OK : _readDeviceStatus?.Invoke() ?? Device_GetDeviceRemovedReason(_dev); }
     }
 
-    internal static bool IsDeviceLoss(int hr) => (uint)hr is 0x887A0005u or 0x887A0006u or 0x887A0007u or 0x887A0020u;
+    internal static bool IsDeviceLoss(int hr) =>
+        hr is MF_E_DXGI_DEVICE_NOT_INITIALIZED or MF_E_DXGI_NEW_VIDEO_DEVICE ||
+        (uint)hr is 0x887A0005u or 0x887A0006u or 0x887A0007u or 0x887A0020u;
 
-    internal bool DisableFailedVideoDecoders() => Interlocked.Exchange(ref _videoDisabled, 1) == 0;
+    internal bool DisableFailedVideoDecoders() => DisableFailedVideoDecoders(VideoCodecMask.All);
 
-    public bool CanDecodeH264 =>
-        Volatile.Read(ref _videoDisabled) == 0 && _isHardwareD3D11 && !_forceDisableH264 && _canDxgiMft && DxgiVideoMftDecoder.IsH264MftAvailable();
+    internal bool DisableFailedVideoDecoders(VideoCodecMask mask)
+    {
+        int bits = (int)(mask & VideoCodecMask.All);
+        return (Interlocked.Or(ref _videoDisabled, bits) & bits) != bits;
+    }
+
+    internal bool VideoEnabled(VideoCodecMask codec) =>
+        _isHardwareD3D11 && _canDxgiMft && (Volatile.Read(ref _videoDisabled) & (int)codec) == 0 &&
+        (codec == VideoCodecMask.H264 ? !_forceDisableH264 : !_forceDisableHevc);
+
+    public bool CanDecodeH264 => VideoEnabled(VideoCodecMask.H264) && DxgiVideoMftDecoder.IsH264MftAvailable();
 
     public bool CanDecodeHevc
     {
         get
         {
-            if (Volatile.Read(ref _videoDisabled) != 0 || !_isHardwareD3D11 || _forceDisableHevc || !_canDxgiMft)
+            if (!VideoEnabled(VideoCodecMask.Hevc))
                 return false;
             lock (_lock)
             {
-                if (_dev == null || !DeviceSupportsHevcVldMain(_dev))
+                if (!VideoEnabled(VideoCodecMask.Hevc) || _dev == null || !DeviceSupportsHevcVldMain(_dev))
                     return false;
             }
             return DxgiVideoMftDecoder.IsHevcMftAvailable();
@@ -139,61 +208,106 @@ internal sealed unsafe partial class D3D11Backend
 
     private bool TryInitD3D11()
     {
-        if (!EnsureLoaded())
-            return false;
-
-        Span<uint> levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-        int hr = E_FAIL;
-
-        void* preferred = PickDisplayHardwareAdapter();
-        if (preferred != null)
+        _lastInitHResult = E_FAIL;
+        bool initialized = false;
+        void* preferred = null;
+        try
         {
-            hr = D3D11CreateDevice(preferred, D3D_DRIVER_TYPE_UNKNOWN, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, out _dev, out _, out _ctx);
-            if (Failed(hr))
-                hr = D3D11CreateDevice(preferred, D3D_DRIVER_TYPE_UNKNOWN, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out _dev, out _, out _ctx);
+            if (!EnsureLoaded()) return false;
+
+            // Track 02 integration: replace preferred/default with one owned
+            // EnumerateHardwareAdapterCandidates() array shared by both passes.
+            preferred = PickDisplayHardwareAdapter();
+            for (int pass = 0; pass < 2; pass++)
+            {
+                bool video = pass == 0;
+                if ((preferred != null && TryCandidate(preferred, video)) || TryCandidate(null, video))
+                {
+                    initialized = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+        catch (Exception ex) when (ex is OutOfMemoryException or System.Runtime.InteropServices.COMException)
+        {
+            _lastInitHResult = ex.HResult;
+            return false;
+        }
+        finally
+        {
             SafeRelease(ref preferred);
+            if (!initialized) ReportDeviceInitialized();
         }
+    }
 
-        if (Failed(hr))
-            hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, out _dev, out _, out _ctx);
-        if (Failed(hr))
-            hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out _dev, out _, out _ctx);
-
-        if (Failed(hr) || _dev == null || _ctx == null)
+    private bool TryCandidate(void* adapter, bool video)
+    {
+        bool ready = false;
+        try
         {
-            _lastInitHResult = hr;
-            return false;
+            uint flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | (video ? D3D11_CREATE_DEVICE_VIDEO_SUPPORT : 0u);
+            int hr = D3D11CreateDevice(adapter, adapter == null ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_UNKNOWN,
+                flags, [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0], out _dev, out _, out _ctx);
+            if (Succeeded(hr) && _dev != null && _ctx != null)
+            {
+                ReadDeviceIdentity();
+                // Track 02: verify actual LUID and per-profile decoder support here.
+                hr = CreateRenderResources();
+                if (Succeeded(hr) && video) hr = StartVideo();
+                // A driver reset during shader or MF setup invalidates this candidate too.
+                if (Succeeded(hr)) hr = DeviceStatus;
+                ready = Succeeded(hr);
+            }
+            if (!ready) _lastInitHResult = Failed(hr) ? hr : E_FAIL;
+            else if (video) _lastInitHResult = S_OK;
+            return ready;
         }
-
-        if (Succeeded(QueryInterface(_dev, IID_ID3D10Multithread, out void* mt)) && mt != null)
+        finally
         {
-            Multithread_SetProtected(mt, true);
+            if (!ready) ReleaseD3D11Objects();
+        }
+    }
+
+    private void ReadDeviceIdentity()
+    {
+        void* mt = null;
+        void* dxgiDev = null;
+        void* adapter = null;
+        try
+        {
+            if (Succeeded(QueryInterface(_dev, IID_ID3D10Multithread, out mt)) && mt != null)
+                Multithread_SetProtected(mt, true);
+
+            if (Succeeded(QueryInterface(_dev, IID_IDXGIDevice, out dxgiDev)) && dxgiDev != null &&
+                Succeeded(DxgiDevice_GetAdapter(dxgiDev, out adapter)) && adapter != null &&
+                Succeeded(Adapter_GetDesc(adapter, out DXGI_ADAPTER_DESC desc)))
+            {
+                _adapterLuid = desc.AdapterLuid.ToInt64();
+                _vendorId = desc.VendorId;
+                _deviceId = desc.DeviceId;
+            }
+        }
+        finally
+        {
+            SafeRelease(ref adapter);
+            SafeRelease(ref dxgiDev);
             SafeRelease(ref mt);
         }
+    }
 
-        if (Succeeded(QueryInterface(_dev, IID_IDXGIDevice, out void* dxgiDev)) && dxgiDev != null)
-        {
-            if (Succeeded(DxgiDevice_GetAdapter(dxgiDev, out void* adapter)) && adapter != null)
-            {
-                if (Succeeded(Adapter_GetDesc(adapter, out DXGI_ADAPTER_DESC desc)))
-                {
-                    _adapterLuid = desc.AdapterLuid.ToInt64();
-                    _vendorId = desc.VendorId;
-                    _deviceId = desc.DeviceId;
-                }
-                SafeRelease(ref adapter);
-            }
-            SafeRelease(ref dxgiDev);
-        }
-
-        hr = Device_CreateVertexShader(_dev, HlslShaders.VsQuad, out _vsQuad);
-        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsScaleBgra, out _psScaleBgra);
-        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsSolidFill, out _psSolidFill);
-        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsAvc420, out _psAvc420);
-        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsAvc444Luma, out _psAvc444Luma);
-        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ChromaV1, out _psAvc444ChromaV1);
-        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ChromaV2, out _psAvc444ChromaV2);
-        hr |= Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ToBgra, out _psAvc444ToBgra);
+    private int CreateRenderResources()
+    {
+        int hr;
+        if (Failed(hr = Device_CreateVertexShader(_dev, HlslShaders.VsQuad, out _vsQuad)) ||
+            Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsScaleBgra, out _psScaleBgra)) ||
+            Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsSolidFill, out _psSolidFill)) ||
+            Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc420, out _psAvc420)) ||
+            Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc444Luma, out _psAvc444Luma)) ||
+            Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ChromaV1, out _psAvc444ChromaV1)) ||
+            Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ChromaV2, out _psAvc444ChromaV2)) ||
+            Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ToBgra, out _psAvc444ToBgra)))
+            return hr;
 
         D3D11_RASTERIZER_DESC rd = new()
         {
@@ -201,7 +315,7 @@ internal sealed unsafe partial class D3D11Backend
             CullMode = D3D11_CULL_NONE,
             DepthClipEnable = 1,
         };
-        hr |= Device_CreateRasterizerState(_dev, in rd, out _rsNone);
+        if (Failed(hr = Device_CreateRasterizerState(_dev, in rd, out _rsNone))) return hr;
 
         D3D11_BUFFER_DESC cbd = new()
         {
@@ -209,34 +323,33 @@ internal sealed unsafe partial class D3D11Backend
             Usage = D3D11_USAGE_DEFAULT,
             BindFlags = D3D11_BIND_CONSTANT_BUFFER,
         };
-        hr |= Device_CreateBuffer(_dev, in cbd, out _paramsCb);
-        hr |= Device_CreateBuffer(_dev, in cbd, out _samplingCb);
+        if (Failed(hr = Device_CreateBuffer(_dev, in cbd, out _paramsCb))) return hr;
+        return Device_CreateBuffer(_dev, in cbd, out _samplingCb);
+    }
 
-        if (Failed(hr))
-        {
-            _lastInitHResult = hr;
-            return false;
-        }
-
-        bool videoDevice = Succeeded(QueryInterface(_dev, IID_ID3D11VideoDevice, out void* video)) && video != null;
+    private int StartVideo()
+    {
+        int hr = QueryInterface(_dev, IID_ID3D11VideoDevice, out void* video);
+        bool available = Succeeded(hr) && video != null;
         SafeRelease(ref video);
-        if (SupportsVideo(isWarp: false, Device_GetCreationFlags(_dev), videoDevice) &&
-            IsMediaFoundationLoaded && Succeeded(MFStartup()))
-        {
-            _mfStarted = true;
-            if (Succeeded(MFCreateDXGIDeviceManager(out _resetToken, out _dxgiMgr)) && _dxgiMgr != null &&
-                Succeeded(DxgiManager_ResetDevice(_dxgiMgr, _dev, _resetToken)))
-            {
-                _canDxgiMft = true;
-            }
-        }
+        if (Failed(hr)) return hr;
+        if (!SupportsVideo(false, Device_GetCreationFlags(_dev), available) || !IsMediaFoundationLoaded)
+            return E_FAIL;
 
-        return true;
+        if (Failed(hr = MFStartup())) return hr;
+        _mfStarted = true;
+        if (Failed(hr = MFCreateDXGIDeviceManager(out _resetToken, out _dxgiMgr))) return hr;
+        if (_dxgiMgr == null) return E_FAIL;
+        if (Failed(hr = DxgiManager_ResetDevice(_dxgiMgr, _dev, _resetToken))) return hr;
+        _canDxgiMft = true;
+        return S_OK;
     }
 
     internal void ReleaseD3D11Objects()
     {
+        _isHardwareD3D11 = false;
         _canDxgiMft = false;
+        _resetToken = 0;
         _vendorId = 0;
         _deviceId = 0;
         _adapterLuid = 0;
@@ -269,6 +382,6 @@ internal sealed unsafe partial class D3D11Backend
         }
 
         SafeRelease(ref _ctx);
-        DeviceRefsAfterRelease = SafeRelease(ref _dev);
+        if (_dev != null) DeviceRefsAfterRelease = SafeRelease(ref _dev);
     }
 }

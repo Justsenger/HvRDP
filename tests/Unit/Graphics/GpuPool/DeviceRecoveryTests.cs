@@ -17,7 +17,7 @@ public sealed class DeviceRecoveryTests : TrackResources
     [DataRow(Reset, Removed)]
     [DataRow(Hung, Hung)]
     [DataRow(Driver, Reset)]
-    public async Task FirstLossReplacesDeviceSecondPermanentlyDropsToCpu(int first, int second)
+    public async Task TwoLossesReplaceDevicesThirdCoolsDownThenSubscriptionsResume(int first, int second)
     {
         var receiver = new GraphicsReceiveThread();
         try
@@ -54,7 +54,8 @@ public sealed class DeviceRecoveryTests : TrackResources
     private static void ExerciseRecovery(int first, int second)
     {
         using var cpu = new FrameCompositor();
-        using var pipeline = new GfxSurfacePipeline(cpu, () => { }, _ => { });
+        long now = 0;
+        using var pipeline = new GfxSurfacePipeline(cpu, () => { }, _ => { }, nowMs: () => now);
         Assert.IsTrue(pipeline.IsHardwareD3D11, "This recovery path needs a hardware D3D11 adapter.");
         int signals = 0;
         using var sub = pipeline.SubscribeGpuFrames(() => signals++, out var reader);
@@ -65,7 +66,13 @@ public sealed class DeviceRecoveryTests : TrackResources
         Assert.IsTrue(pipeline.SurfaceToCache(1, 42, 3, new(0, 0, 4, 4)));
         Paint(pipeline, 2);
         pipeline.StartFrame(0, 9);
-        Assert.IsTrue(pipeline.RecoverDevice(first));
+        long generation = pipeline.DeviceGeneration;
+        pipeline.SetConfirmedCaps(123, 4);
+        Assert.IsTrue(pipeline.RecoverDevice(first, generation));
+        Assert.IsFalse(pipeline.RecoverDevice(second, generation), "Duplicate fault from retired device");
+        Assert.AreEqual(generation + 1, pipeline.DeviceGeneration);
+        Assert.AreEqual(0u, Read<uint>(pipeline, "_confirmedCapsVersion"));
+        Assert.AreEqual(0u, Read<uint>(pipeline, "_confirmedCapsFlags"));
         Assert.IsTrue(pipeline.IsHardwareD3D11);
         Assert.AreEqual(0u, pipeline.DeviceRefsAfterRelease);
         Assert.AreEqual(0, pipeline.DeviceStatus);
@@ -86,6 +93,9 @@ public sealed class DeviceRecoveryTests : TrackResources
         Assert.AreEqual(3, signals);
 
         RecoverWithObserver(pipeline, second);
+        Assert.IsTrue(pipeline.IsHardwareD3D11);
+        Assert.AreEqual(generation + 2, pipeline.DeviceGeneration);
+        RecoverWithObserver(pipeline, first);
         Assert.IsFalse(pipeline.IsHardwareD3D11);
         Assert.IsFalse(pipeline.CanDecodeH264 || pipeline.CanDecodeHevc);
         Assert.AreEqual(0L, pipeline.AdapterLuid);
@@ -97,6 +107,34 @@ public sealed class DeviceRecoveryTests : TrackResources
         Assert.IsNull(reader.TakeLatest());
         using var frame = cpu.CaptureLatestFrame();
         Assert.IsNotNull(frame);
+        Pixel(frame, 31, 23, 4);
+
+        int joined = 0;
+        using var late = pipeline.SubscribeGpuFrames(() => joined++, out var lateReader);
+        Task ready = pipeline.HardwareReady!;
+        now = 119_999;
+        Assert.AreEqual(1, pipeline.PollDispatcher());
+        Assert.IsFalse(ready.IsCompleted);
+        now++;
+        _ = pipeline.PollDispatcher();
+        Assert.IsTrue(ready.IsCompletedSuccessfully);
+        Assert.IsFalse(pipeline.IsHardwareD3D11, "CPU mappings still belong to the old connection");
+        Assert.AreEqual(0L, pipeline.AdapterLuid);
+        Paint(pipeline, 5);
+        Assert.IsNull(lateReader.TakeLatest());
+        pipeline.ResetConnection(true);
+        Assert.IsTrue(pipeline.IsHardwareD3D11);
+        Assert.IsNull(pipeline.HardwareReady);
+        Assert.AreEqual(generation + 3, pipeline.DeviceGeneration);
+        Map(pipeline);
+        Paint(pipeline, 6);
+        Assert.AreEqual(4, signals);
+        Assert.AreEqual(1, joined);
+        using var restored = lateReader.TakeLatest();
+        Assert.IsNotNull(restored);
+        Assert.IsGreaterThan(next.Epoch, restored.Epoch);
+        Assert.IsGreaterThan(next.Sequence, restored.Sequence);
+        Assert.AreEqual(pipeline.AdapterLuid, restored.AdapterLuid);
         Pixel(frame, 31, 23, 4);
         pipeline.Dispose();
         Assert.AreEqual(0u, pipeline.DeviceRefsAfterRelease);
@@ -114,12 +152,14 @@ public sealed class DeviceRecoveryTests : TrackResources
         using var cpu = new FrameCompositor();
         using var pipeline = new GfxSurfacePipeline(cpu, () => { }, _ => { });
         Assert.IsFalse(GfxSurfacePipeline.IsDeviceLoss(status));
+        long generation = pipeline.DeviceGeneration;
         Map(pipeline);
         Paint(pipeline, 42);
         pipeline.StartFrame(0, 2);
         Assert.IsFalse(pipeline.RecoverDevice(status));
         Assert.IsTrue(pipeline.IsInFrame);
-        Assert.AreEqual(0, Read<int>(Read<D3D11Backend>(pipeline, "_backend"), "_deviceLosses"));
+        Assert.AreEqual(generation, pipeline.DeviceGeneration);
+        Assert.IsNull(pipeline.HardwareReady);
         using var frame = cpu.CaptureLatestFrame();
         Assert.IsNotNull(frame);
         Pixel(frame, 0, 0, 42);

@@ -62,14 +62,22 @@ internal sealed partial class GfxSurfacePipeline
 
         lock (_lock)
         {
-            if (_disposed)
+            if (_disposed || !_backend.VideoEnabled(VideoCodecMask.H264))
                 return;
 
             GfxSurface? s = _store.FindSurfaceLocked(surfaceId);
             if (s is null)
                 return;
 
-            _backend.DecodeAvc420(s, regionRects, annexB);
+            try
+            {
+                _backend.DecodeAvc420(s, regionRects, annexB);
+            }
+            catch (HvRdpProtocolException ex) when (ex.InnerException is DxgiVideoMftDecoder.VideoDecodeFailure { Status: int hr })
+            {
+                ObserveDeviceLoss(hr);
+                throw;
+            }
         }
     }
 
@@ -85,16 +93,24 @@ internal sealed partial class GfxSurfacePipeline
 
         lock (_lock)
         {
-            if (_disposed)
+            if (_disposed || !_backend.VideoEnabled(VideoCodecMask.Hevc))
                 return;
 
             GfxSurface? s = _store.FindSurfaceLocked(surfaceId);
             if (s is null)
                 return;
 
-            if (_backend.DecodeHevc420(s, regionRects, annexB, nalLengths))
-                _activeHevc = _confirmedCapsVersion >= RdpgfxCapVersions.V112 &&
-                    (_confirmedCapsFlags & RdpgfxCapsFlags.HevcEnable) != 0;
+            try
+            {
+                if (_backend.DecodeHevc420(s, regionRects, annexB, nalLengths))
+                    _activeHevc = _confirmedCapsVersion >= RdpgfxCapVersions.V112 &&
+                        (_confirmedCapsFlags & RdpgfxCapsFlags.HevcEnable) != 0;
+            }
+            catch (HvRdpProtocolException ex) when (ex.InnerException is DxgiVideoMftDecoder.VideoDecodeFailure { Status: int hr })
+            {
+                ObserveDeviceLoss(hr);
+                throw;
+            }
         }
     }
 
@@ -127,11 +143,21 @@ internal sealed partial class GfxSurfacePipeline
 
         lock (_lock)
         {
-            if (_disposed)
+            if (_disposed || !_backend.VideoEnabled(VideoCodecMask.H264))
                 return;
 
             GfxSurface? s = _store.FindSurfaceLocked(surfaceId);
-            if (s is not null) _backend.DecodeAvc444(s, isV2, lc, rects0, stream0, rects1, stream1);
+            if (s is null) return;
+
+            try
+            {
+                _backend.DecodeAvc444(s, isV2, lc, rects0, stream0, rects1, stream1);
+            }
+            catch (HvRdpProtocolException ex) when (ex.InnerException is DxgiVideoMftDecoder.VideoDecodeFailure { Status: int hr })
+            {
+                ObserveDeviceLoss(hr);
+                throw;
+            }
         }
     }
 
