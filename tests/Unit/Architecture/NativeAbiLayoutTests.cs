@@ -39,6 +39,14 @@ public sealed unsafe class NativeAbiLayoutTests
         }
 
         var gfx = typeof(D3D11ComInterop);
+        Check(gfx, nameof(DXGI_RATIONAL), 8, "Numerator Denominator", 0, 4);
+        Check(gfx, nameof(D3D11_VIDEO_DECODER_DESC), 28, "Guid SampleWidth SampleHeight OutputFormat", 0, 16, 20, 24);
+        Check(gfx, nameof(D3D11_VIDEO_DECODER_CONFIG), 100,
+            "guidConfigBitstreamEncryption guidConfigMBcontrolEncryption guidConfigResidDiffEncryption " +
+            "ConfigBitstreamRaw ConfigMBcontrolRasterOrder ConfigResidDiffHost ConfigSpatialResid8 ConfigResid8Subtraction " +
+            "ConfigSpatialHost8or9Clipping ConfigSpatialResidInterleaved ConfigIntraResidUnsigned ConfigResidDiffAccelerator " +
+            "ConfigHostInverseScan ConfigSpecificIDCT Config4GroupedCoefs ConfigMinRenderTargetBuffCount ConfigDecoderSpecific",
+            0, 16, 32, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 98);
         Check(gfx, nameof(DXGI_SAMPLE_DESC), 8, "Count Quality", 0, 4);
         Check(gfx, nameof(D3D11_TEXTURE2D_DESC), 44,
             "Width Height MipLevels ArraySize Format SampleDesc Usage BindFlags CPUAccessFlags MiscFlags",
@@ -55,6 +63,10 @@ public sealed unsafe class NativeAbiLayoutTests
         Check(gfx, nameof(D3D11_MAPPED_SUBRESOURCE), p + 8, "pData RowPitch DepthPitch", 0, p, p + 4);
         Check(gfx, nameof(GfxParamsCB), 32, "DstLeft DstTop DstRight DstBottom SurfW SurfH ExtraZ ExtraW", 0, 4, 8, 12, 16, 20, 24, 28);
         Check(gfx, nameof(Luid), 8, "LowPart HighPart", 0, 4);
+        Check(gfx, nameof(D3DKMT_OPENADAPTERFROMLUID), 12, "AdapterLuid hAdapter", 0, 8);
+        Check(gfx, nameof(D3DKMT_QUERYADAPTERINFO), p == 8 ? 24 : 16,
+            "hAdapter Type pPrivateDriverData PrivateDriverDataSize", 0, 4, 8, 8 + p);
+        Check(gfx, nameof(D3DKMT_CLOSEADAPTER), 4, "hAdapter", 0);
         Check(gfx, nameof(Win32Rect), 16, "Left Top Right Bottom", 0, 4, 8, 12);
         const string adapter = "Description VendorId DeviceId SubSysId Revision DedicatedVideoMemory DedicatedSystemMemory SharedSystemMemory AdapterLuid";
         Check(gfx, nameof(DXGI_ADAPTER_DESC), p == 8 ? 304 : 292, adapter,
@@ -155,11 +167,12 @@ public sealed unsafe class NativeAbiLayoutTests
         int init = CoInitializeEx(COINIT_MULTITHREADED);
         if (init != RPC_E_CHANGED_MODE) CheckResult(init);
         void* factory = null, adapter = null, device = null, context = null, dxgi = null, warpAdapter = null;
-        void* texture = null, manager = null, media = null, multithread = null;
+        void* texture = null, child = null, parent = null, manager = null, media = null, multithread = null;
         bool started = false;
         try
         {
             CheckResult(CreateDXGIFactory1(out factory));
+            Assert.IsTrue(Factory1_IsCurrent(factory));
             VerifyInterface(factory, new Guid("770aae78-f26f-4dba-a829-253c83d1b387"));
             CheckResult(Factory1_EnumAdapters1(factory, 0, out adapter));
             CheckResult(Adapter1_GetDesc1(adapter, out var gpu));
@@ -186,6 +199,9 @@ public sealed unsafe class NativeAbiLayoutTests
                 BindFlags = D3D11_BIND_SHADER_RESOURCE
             };
             CheckResult(Device_CreateTexture2D(device, requested, out texture));
+            CheckResult(QueryInterface(texture, IID_ID3D11DeviceChild, out child));
+            DeviceChild_GetDevice(child, out parent);
+            Assert.AreEqual((nint)device, (nint)parent);
             VerifyInterface(texture, IID_ID3D11Texture2D);
             VerifyInterface(texture, IID_IDXGIResource1);
             Texture2D_GetDesc(texture, out var observed);
@@ -210,6 +226,8 @@ public sealed unsafe class NativeAbiLayoutTests
         {
             SafeRelease(ref media);
             SafeRelease(ref manager);
+            SafeRelease(ref parent);
+            SafeRelease(ref child);
             SafeRelease(ref texture);
             SafeRelease(ref warpAdapter);
             SafeRelease(ref dxgi);
