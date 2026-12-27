@@ -47,7 +47,7 @@ public sealed unsafe class AvcColorAndAlignmentTests
         }
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void FailedRenderTargetCreationReportsAndThrowsBeforeSubmittingInput()
     {
         var observer = new Observer();
@@ -127,7 +127,7 @@ public sealed unsafe class AvcColorAndAlignmentTests
             Assert.Fail($"({x},{y}) YUV=({luma},{u},{v}) 预期 BGRA={b:X2}{g:X2}{r:X2}FF，实际 {Convert.ToHexString(p)}");
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void Avc420RoundsAllChannelsBeforeTheSignedShift() => WithSurface(64, 64, (d, s) =>
     {
         static int U(int x, int y) => 1 + (x * 31 + y) % 255;
@@ -171,7 +171,7 @@ public sealed unsafe class AvcColorAndAlignmentTests
         return x + 1 < width && y + 1 < height && Math.Abs(delta) >= 31 ? 128 + delta : 128;
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false, 0, 64, 64)]
     [DataRow(true, 0, 48, 64)]
     [DataRow(true, 0, 32, 64)]
@@ -191,7 +191,7 @@ public sealed unsafe class AvcColorAndAlignmentTests
                 Pixel(s, x, y, Luma(x, y), Expected(x, y, false, width, height), Expected(x, y, true, width, height));
         });
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void Lc3V1ReadsBothVPlanesByColumnAndRowParity() => WithSurface(64, 64, (d, s) =>
     {
         static int U(int x, int y) => 61 + (x + 17 * y) % 111;
@@ -249,7 +249,7 @@ public sealed unsafe class AvcColorAndAlignmentTests
         }
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false)]
     [DataRow(true)]
     public void OddDamageNeverWritesExpandedNeighborsEvenOnTheNextFrame(bool v2) => WithSurface(64, 64, (d, s) =>
@@ -287,7 +287,7 @@ public sealed unsafe class AvcColorAndAlignmentTests
         Assert.IsNull(s.AuxDecoder);
     });
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false)]
     [DataRow(true)]
     public void AuxiliaryFirstKeepsHistoryButPublishesNothingUntilMainArrives(bool v2) => WithSurface(64, 64, (d, s) =>
@@ -315,7 +315,7 @@ public sealed unsafe class AvcColorAndAlignmentTests
         CheckRegion(d, s, Full);
     });
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false)]
     [DataRow(true)]
     public void DamageAndGpuAheadStopAtBothDecodedTextures(bool v2) => WithSurface(80, 80, (d, s) =>
@@ -338,7 +338,7 @@ public sealed unsafe class AvcColorAndAlignmentTests
         Assert.IsFalse(s.GpuAheadValid);
     });
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false)]
     [DataRow(true)]
     public void HeaderlessAuxiliaryUsesPrimaryParameterSetsAndNeverOverwritesMain(bool v2) =>
@@ -365,7 +365,7 @@ public sealed unsafe class AvcColorAndAlignmentTests
             Pixel(s, 1, 0, 128, 128, 128);
         });
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false)]
     [DataRow(true)]
     public void IncompleteFirstAuxiliaryDoesNotPublishOrAllocateABlankMain(bool v2) =>

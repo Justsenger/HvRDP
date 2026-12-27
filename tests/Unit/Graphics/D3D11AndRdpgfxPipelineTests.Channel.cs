@@ -7,7 +7,7 @@ namespace HvRDP.Tests;
 
 public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
 {
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void ResetGraphics_LateMap_HoldsTwoDarkFramesUntilLitWithoutRestartingOnRemap()
     {
         using var compositor = new FrameCompositor();
@@ -55,7 +55,7 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
         Assert.AreEqual(3, published);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void ResetGraphics_800msResizeGate_SuppressesBlackAndLShapeTransitionalFrames_AndFlushesOnDeadline()
     {
         using var compositor = new FrameCompositor();

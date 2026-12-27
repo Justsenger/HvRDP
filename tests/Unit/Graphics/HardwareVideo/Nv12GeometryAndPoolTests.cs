@@ -44,7 +44,7 @@ public sealed unsafe class Nv12GeometryAndPoolTests : TrackResources
         Assert.IsFalse(Nv12GpuTexture.TryPlanNv12Copy(desc, 0, null, out _));
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(0u, 2u)]
     [DataRow(2u, 0u)]
     [DataRow(1919u, 1080u)]
@@ -121,7 +121,7 @@ public sealed unsafe class Nv12GeometryAndPoolTests : TrackResources
             Assert.IsFalse(Nv12GpuTexture.TryPlanNv12Copy(Nv12(), 0, area, out _));
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(0, 0)]
     [DataRow(2, 4)]
     public void Avc444V1CopiesLastArrayLayerIncludingRows1080Through1083(int left, int top)
@@ -183,7 +183,7 @@ public sealed unsafe class Nv12GeometryAndPoolTests : TrackResources
         }
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void AbandonedSlotDoesNotReleaseAnUnownedKeyAndRetiresTheWholeGeneration()
     {
         using var rig = new TextureRig();
@@ -202,7 +202,7 @@ public sealed unsafe class Nv12GeometryAndPoolTests : TrackResources
         rig.VerifyPixels(reader);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void RejectedPublicationKeepsThePendingFrameAndReadKey()
     {
         using var rig = new TextureRig();
@@ -224,7 +224,7 @@ public sealed unsafe class Nv12GeometryAndPoolTests : TrackResources
         rig.VerifyPixels(reader);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void SixtyPoolLifetimesReturnAllSlotsHandlesAndDeviceReferences()
     {
         int baseline = Volatile.Read(ref SharedTexturePool.LiveSlots);
@@ -258,7 +258,7 @@ public sealed unsafe class Nv12GeometryAndPoolTests : TrackResources
         }
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void SurfaceDisposeClearsDecodersHistoryAndAllDirtyState()
     {
         using var rig = new TextureRig();
@@ -287,7 +287,7 @@ public sealed unsafe class Nv12GeometryAndPoolTests : TrackResources
         Assert.AreEqual((int.MaxValue, int.MaxValue, 0, 0), (s.PaintMinX, s.PaintMinY, s.PaintMaxX, s.PaintMaxY));
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void InvalidMapAndShortCpuWindowsAreRejected()
     {
         D3D11_MAPPED_SUBRESOURCE map = new() { RowPitch = 32 };
@@ -318,7 +318,7 @@ public sealed unsafe class Nv12GeometryAndPoolTests : TrackResources
         Assert.IsTrue(rig.Backend.SurfaceLooksTransitionalBlackLocked(s));
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void DisjointSelfCopyUsesScratchAndPreservesOutsidePixels()
     {
         using var rig = new TextureRig();
@@ -336,7 +336,7 @@ public sealed unsafe class Nv12GeometryAndPoolTests : TrackResources
         Assert.AreEqual(0xFF112233u, BitConverter.ToUInt32(s.CpuMirror, 23 * s.CpuStride + 31 * 4));
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void FailedCanvasViewRollsBackNewViewsAndPreservesExistingOnes()
     {
         using var rig = new TextureRig();

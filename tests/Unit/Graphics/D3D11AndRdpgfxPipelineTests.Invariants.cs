@@ -33,7 +33,7 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
         Assert.IsTrue(GfxSurfacePipeline.SharedAuxiliary(ref shared, true, true, H264Idr1));
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void Avc444V1UpdatesBottomChromaOfCropped1080pVideo()
     {
         // Baseline level 4.0, 120 by 68 macroblocks, bottom crop of 8 rows.
@@ -84,7 +84,7 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
                 .SequenceEqual(frame.Pixels.Slice(y * frame.Stride,7680)), $"Row {y}");
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void DeviceLossRebuildsOnceThenRendersTheNextDesktopOnCpu()
     {
         Assert.IsFalse(GfxSurfacePipeline.SupportsVideo(true, 0x800, true));
@@ -122,7 +122,7 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
         Assert.IsFalse(pipeline.IsHardwareD3D11 || pipeline.CanDecodeH264 || pipeline.CanDecodeHevc);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void DiscardingAnEntireGenerationOfGpuFramesCannotExhaustThePool()
     {
         Assert.IsTrue(SharedTexturePool.Abandoned(0x80));
@@ -189,7 +189,7 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
         next.OnClose();
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void LateGpuSubscriberNotifiesBothReadersAndMayQueryDimensionsFromAnotherThread()
     {
         using var compositor = new FrameCompositor();

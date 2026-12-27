@@ -118,7 +118,7 @@ public sealed partial class MftProbingAndAudTests : TrackResources
         Assert.AreEqual(2, calls);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void NativeProbesCanBeInvalidatedAndReactivated()
     {
         for (int i = 0; i < 2; i++)
@@ -144,7 +144,7 @@ public sealed partial class MftProbingAndAudTests : TrackResources
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "ProbeMft")]
     private static extern bool ProbeMft(DxgiVideoMftDecoder? owner, bool hevc);
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public async Task RepeatedNativeActivationLeavesOnlyTheObserverThreadHandles()
     {
         var observers = new List<SafeWaitHandle>();
@@ -181,7 +181,7 @@ public sealed partial class MftProbingAndAudTests : TrackResources
         }
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false, 64)]
     [DataRow(true, 64)]
     [DataRow(false, 128)]
@@ -360,13 +360,13 @@ public sealed partial class MftProbingAndAudTests : TrackResources
         CheckFailure(decoder, true, configured ? E_FAIL : DeviceRemoved);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false)]
     [DataRow(true)]
     public void StreamChangeDuringDrainCannotRefeedRejectedInput(bool hevc) =>
         CheckPressure(hevc, 1, false, 0, 0, 0, 3, changeOnDrain: true);
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false, 1, false, 0, 0, 0, 3)]
     [DataRow(true, 2, false, 0, 0, 0, 4)]
     [DataRow(false, 2, true, 0, 0, 1, 5)]

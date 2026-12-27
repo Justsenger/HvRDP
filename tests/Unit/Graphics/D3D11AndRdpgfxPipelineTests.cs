@@ -107,7 +107,7 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
             throw new AssertFailedException($"STA apartment preservation failed: {failure}");
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void D3D11Compositor_SharedNtHandleCaptureFrameAndCpuFallback()
     {
         using var compositor = new FrameCompositor();

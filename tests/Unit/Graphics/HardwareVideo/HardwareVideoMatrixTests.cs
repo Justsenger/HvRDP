@@ -7,7 +7,7 @@ using static HvRDP.Tests.GpuMemory.Inspect;
 
 namespace HvRDP.Tests.HardwareVideo;
 
-[TestClass, DoNotParallelize, TestCategory("HardwareVideo")]
+[TestClass, DoNotParallelize, TestCategory("HardwareVideo"), TestCategory("HardwareGpu")]
 internal sealed class HardwareVideoMatrixTests : TrackResources
 {
     [TestMethod]

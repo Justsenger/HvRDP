@@ -242,7 +242,7 @@ public sealed class SoftwareCodecTests
         AssertPixel(surface, 32 * 4, 23, 21, 0x04, 0x05, 0x06, 0xFF);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void D3D11Hybrid_ClearCodecPartialAndCaProgressiveLShapeClip_PreserveGpuOnlyPixelsExact()
     {
         // Lazy readback for ClearCodec (zero residual bytes and GLYPH_INDEX/GLYPH_HIT)

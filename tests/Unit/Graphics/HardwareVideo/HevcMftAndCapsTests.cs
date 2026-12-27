@@ -184,7 +184,7 @@ public sealed unsafe class HevcMftAndCapsTests : TrackResources
     }
 
     // Passing an empty retry payload disables only the replay, leaving the native transform unchanged.
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false, 64, false)]
     [DataRow(true, 64, false)]
     [DataRow(false, 128, false)]
@@ -261,7 +261,7 @@ public sealed unsafe class HevcMftAndCapsTests : TrackResources
         finally { SafeRelease(ref staging); }
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(true)]
     [DataRow(false)]
     public void NativeHevcProducesOneMatchingTexturePerInput(bool useWireTable) => WithDevice(gpu =>
@@ -395,7 +395,7 @@ public sealed unsafe class HevcMftAndCapsTests : TrackResources
         Set(decoder, "_hevcNalLengthSet", true);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void BackPressureAndFirstChangeReplayPreserveOriginalTableBytesAndTimestamp() => WithDevice(gpu =>
     {
         void** slots = stackalloc void*[26];
@@ -416,7 +416,7 @@ public sealed unsafe class HevcMftAndCapsTests : TrackResources
         Assert.IsNull(decoder.FirstFailureHResult);
     });
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void StreamChangeRefreshesSampleOwnershipAndPropagatesInfoFailure() => WithDevice(gpu =>
     {
         void** slots = stackalloc void*[26];

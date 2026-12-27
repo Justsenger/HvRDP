@@ -237,7 +237,7 @@ public sealed unsafe class AdapterSelectionTests
             bitRate == 20_000_000 && crypto == null ? S_OK : E_FAIL;
     }
 
-    [TestMethod, DoNotParallelize]
+    [TestMethod, DoNotParallelize, TestCategory("HardwareGpu")]
     public void HostTopologyFiltersIndirectDisplaysAndProbesEveryAvailableVideoDevice()
     {
         Assert.IsTrue(EnsureLoaded());

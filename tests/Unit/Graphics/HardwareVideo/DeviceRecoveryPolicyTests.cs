@@ -60,7 +60,7 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
     public void ClassifiesDxgiMediaDeviceFailures(int status, bool loss)
         => Assert.AreEqual(loss, GfxSurfacePipeline.IsDeviceLoss(status));
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(true)]
     [DataRow(false)]
     public void CodecMaskOnlyDisablesNewBitsAcrossGenerations(bool hevc)
@@ -89,7 +89,7 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
         Assert.IsFalse(gfx.CanDecodeH264 || gfx.CanDecodeHevc);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public async Task SessionReopensForHevcThenH264AndStopsOnDuplicateFailure()
     {
         await using var session = Session();
@@ -123,7 +123,7 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
         Assert.AreEqual(-1, reconnects[1].HResult);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public async Task FirstDeviceFaultOutlivesSiblingFailureAndWorkerRemainsOwnedWhileCooling()
     {
         var session = Session();
@@ -186,7 +186,7 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
         public void OnDiagnostic(in HvRdpDiagnosticEvent diagnostic) => Events.Add(diagnostic);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void LateCandidateFailureReleasesEveryResourceAndLocksCpu()
     {
         long now = 0;
@@ -229,7 +229,7 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
         Assert.AreEqual(0u, backend.DeviceRefsAfterRelease);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public async Task ActiveGraphicsChannelsRebuildTwiceThenStayOnCpuWithoutReconnect()
     {
         using var gpu = new SemaphoreSlim(0);
@@ -293,7 +293,7 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
         Assert.AreEqual(1, run.Disconnects);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void CpuLockRemainsLockedAfterResetConnection()
     {
         using var cpu = new FrameCompositor();
@@ -336,7 +336,7 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
         Assert.AreEqual(1, signals);
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false)]
     [DataRow(true)]
     public void BusyPoolRetriesTheLastDesktopWithoutNewInputUnlessCpuRequested(bool requestCpu)

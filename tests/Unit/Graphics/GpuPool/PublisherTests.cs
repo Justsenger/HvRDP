@@ -4,7 +4,7 @@ using static HvRDP.Tests.GpuMemory.Inspect;
 
 namespace HvRDP.Tests.GpuMemory;
 
-[TestClass, DoNotParallelize]
+[TestClass, DoNotParallelize, TestCategory("HardwareGpu")]
 public sealed class PublisherTests : TrackResources
 {
     [TestMethod]

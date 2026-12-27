@@ -6,7 +6,7 @@ namespace HvRDP.Tests;
 
 public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
 {
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void DxgiMft_Real64x64_Avc420_And_Avc444v2_DecodeAndShaderConvertWithZeroLag()
     {
         uint codecMask = 0;
@@ -61,7 +61,7 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
         }
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     public void DxgiMft_Real64x64_Hevc420_TwoFrameZeroLagDecodeWhenHostSupportsHevc()
     {
         uint codecMask = 0;
@@ -111,7 +111,7 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
         }
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false)]
     [DataRow(true)]
     public void Avc444SubrectSamplesTheSameBandsAsFullSurfaceWithoutWritingNeighbours(bool isV2)
