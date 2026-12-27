@@ -93,7 +93,8 @@ public sealed class NativeVideoTests : TrackResources
             Assert.AreEqual(Luma(1063), Luma(1079));
             var surface = Read<SurfaceStore>(gfx, "_store").FindSurfaceLocked(1)!;
             Assert.IsGreaterThanOrEqualTo(1080u, surface.MainNv12.Height);
-            Assert.AreEqual(auxiliary, surface.AuxDecoder != null);
+            Assert.IsNotNull(surface.MainDecoder);
+            Assert.IsNull(surface.AuxDecoder);
             Assert.AreEqual(auxiliary, surface.AuxNv12.Width != 0);
         })).WaitAsync(TimeSpan.FromSeconds(8));
 
@@ -125,7 +126,7 @@ public sealed class NativeVideoTests : TrackResources
                 Assert.IsInstanceOfType<DxgiVideoMftDecoder.VideoDecodeFailure>(ex.InnerException);
             }
             var surface = Read<SurfaceStore>(gfx, "_store").FindSurfaceLocked(1)!;
-            var decoder = aux ? surface.AuxDecoder : surface.MainDecoder;
+            var decoder = surface.MainDecoder;
             Assert.IsNotNull(decoder);
             Assert.AreEqual(0UL, Read<ulong>(decoder, "_outputCount"));
             Assert.IsFalse(surface.HasContent);

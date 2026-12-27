@@ -11,6 +11,7 @@ internal sealed unsafe partial class DxgiVideoMftDecoder
         MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
     private const int MaxNalTableBytes = 2048;
     private byte[]? _pendingHevcNalLengths;
+    private MFVideoArea? _minimumDisplayAperture;
     private int _pendingHevcNalBytes;
     private bool _hevcNalLengthSet;
     private ulong _acceptedPts;
@@ -113,7 +114,15 @@ internal sealed unsafe partial class DxgiVideoMftDecoder
 
                 if (Succeeded(Attributes_GetUINT64(ot, MF_MT_FRAME_SIZE, out ulong fs)))
                     (width, height) = ((uint)(fs >> 32), (uint)fs);
-                return RefreshOutputStream(mft, width, height);
+                if (!Nv12GpuTexture.TryReadMinimumDisplayAperture(ot, out MFVideoArea? aperture, out int apertureHr))
+                {
+                    ObserveResult(apertureHr);
+                    return false;
+                }
+                if (!RefreshOutputStream(mft, width, height))
+                    return false;
+                _minimumDisplayAperture = aperture;
+                return true;
             }
             finally { SafeRelease(ref ot); }
         }
@@ -421,11 +430,8 @@ internal sealed unsafe partial class DxgiVideoMftDecoder
                 !Succeeded(ObserveResult(DxgiBuffer_GetSubresourceIndex(dxgiBuf, out uint subIdx))))
                 return OutputStep.Failed;
 
-            Texture2D_GetDesc(decTex, out var desc);
-            if (desc.Format != DXGI_FORMAT_NV12 || desc.MipLevels != 1 || subIdx >= desc.ArraySize ||
-                desc.SampleDesc.Count != 1 || !dstTex.Ensure(d3dDevice, desc.Width, desc.Height))
+        if (!dstTex.TryCopyFrom(d3dDevice, d3dContext, decTex, subIdx, _minimumDisplayAperture))
                 return OutputStep.Failed;
-            Context_CopySubresourceRegion(d3dContext, dstTex.Texture, 0, 0, 0, 0, decTex, subIdx, null);
             _outputCount++;
             return OutputStep.Copied;
         }

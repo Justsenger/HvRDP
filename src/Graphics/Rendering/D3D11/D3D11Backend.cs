@@ -210,21 +210,25 @@ internal sealed unsafe partial class D3D11Backend
     {
         _lastInitHResult = E_FAIL;
         bool initialized = false;
-        void* preferred = null;
+        nint[] candidates = [];
         try
         {
             if (!EnsureLoaded()) return false;
 
-            // Track 02 integration: replace preferred/default with one owned
-            // EnumerateHardwareAdapterCandidates() array shared by both passes.
-            preferred = PickDisplayHardwareAdapter();
+            // Share one filtered physical-adapter snapshot across both passes:
+            // try VIDEO_SUPPORT on every physical card before falling back to render-only.
+            candidates = EnumerateHardwareAdapterCandidates();
             for (int pass = 0; pass < 2; pass++)
             {
                 bool video = pass == 0;
-                if ((preferred != null && TryCandidate(preferred, video)) || TryCandidate(null, video))
+                for (int i = 0; i < candidates.Length; i++)
                 {
-                    initialized = true;
-                    return true;
+                    void* candidate = (void*)candidates[i];
+                    if (candidate != null && TryCandidate(candidate, video))
+                    {
+                        initialized = true;
+                        return true;
+                    }
                 }
             }
             return false;
@@ -236,7 +240,8 @@ internal sealed unsafe partial class D3D11Backend
         }
         finally
         {
-            SafeRelease(ref preferred);
+            for (int i = 0; i < candidates.Length; i++)
+                ReleaseRaw((void*)candidates[i]);
             if (!initialized) ReportDeviceInitialized();
         }
     }
@@ -252,11 +257,24 @@ internal sealed unsafe partial class D3D11Backend
             if (Succeeded(hr) && _dev != null && _ctx != null)
             {
                 ReadDeviceIdentity();
-                // Track 02: verify actual LUID and per-profile decoder support here.
-                hr = CreateRenderResources();
-                if (Succeeded(hr) && video) hr = StartVideo();
-                // A driver reset during shader or MF setup invalidates this candidate too.
-                if (Succeeded(hr)) hr = DeviceStatus;
+                if (adapter != null && Succeeded(Adapter1_GetDesc1(adapter, out DXGI_ADAPTER_DESC1 expected)) &&
+                    _adapterLuid != expected.AdapterLuid.ToInt64())
+                {
+                    hr = E_FAIL;
+                }
+                else
+                {
+                    hr = CreateRenderResources();
+                    if (Succeeded(hr) && video)
+                    {
+                        bool anyProfile = (_forceDisableH264 && _forceDisableHevc) ||
+                            (!_forceDisableH264 && CheckDecoderSupport(_dev, D3D11_DECODER_PROFILE_H264_VLD_NOFGT, 1920, 1080, out _, out _)) ||
+                            (!_forceDisableHevc && CheckDecoderSupport(_dev, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, 1920, 1080, out _, out _));
+                        hr = anyProfile ? StartVideo() : E_FAIL;
+                    }
+                    // A driver reset during shader or MF setup invalidates this candidate too.
+                    if (Succeeded(hr)) hr = DeviceStatus;
+                }
                 ready = Succeeded(hr);
             }
             if (!ready) _lastInitHResult = Failed(hr) ? hr : E_FAIL;

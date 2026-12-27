@@ -15,6 +15,9 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
         Assert.AreEqual(1680u, GfxSurfacePipeline.AuxiliaryWidth(1680, 1792));
         Assert.AreEqual(3440u, GfxSurfacePipeline.AuxiliaryWidth(3440, 3584));
         Assert.AreEqual(1680u, GfxSurfacePipeline.AuxiliaryWidth(1679, 1792));
+        Assert.AreEqual(1696u, D3D11Backend.AuxiliaryWidth(1680, 1792, isV2: true));
+        Assert.AreEqual(3456u, D3D11Backend.AuxiliaryWidth(3440, 3584, isV2: true));
+        Assert.AreEqual(1696u, D3D11Backend.AuxiliaryWidth(1679, 1792, isV2: true));
         foreach (uint pass in new uint[] { 0, 1 })
         {
             var cb = GfxSurfacePipeline.SamplingParameters(1920, 1080, 1920, pass, 1088);
@@ -27,7 +30,7 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
         bool? shared = null;
         Assert.IsTrue(GfxSurfacePipeline.SharedAuxiliary(ref shared, false, true, [0,0,1,0x41,0xe0]));
         Assert.IsTrue(GfxSurfacePipeline.SharedAuxiliary(ref shared, false, true, H264Idr1));
-        Assert.IsFalse(GfxSurfacePipeline.SharedAuxiliary(ref shared, true, true, H264Idr1));
+        Assert.IsTrue(GfxSurfacePipeline.SharedAuxiliary(ref shared, true, true, H264Idr1));
     }
 
     [TestMethod]
@@ -98,6 +101,9 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
         Assert.IsTrue(pipeline.IsHardwareD3D11);
         Assert.AreEqual(0, pipeline.DeviceStatus);
         Assert.IsTrue(pipeline.RecoverDevice(unchecked((int)0x887A0007)));
+        Assert.IsTrue(pipeline.IsHardwareD3D11);
+        Assert.AreEqual(0, pipeline.DeviceStatus);
+        Assert.IsTrue(pipeline.RecoverDevice(unchecked((int)0x887A0006)));
         Assert.IsFalse(pipeline.IsHardwareD3D11 || pipeline.CanDecodeH264 || pipeline.CanDecodeHevc);
         Assert.IsTrue(pipeline.ResetGraphics(64,64,10));
         Assert.IsTrue(pipeline.CreateSurface(0,64,64,GfxSurfacePixelFormat.Xrgb8888));

@@ -234,7 +234,6 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
         if (annexB.IsEmpty || d3dDevice == null || d3dContext == null || dxgiManager == null)
             return -1;
 
-        _ = nalLengths;
         if (GetLeadingHevcAudLength(annexB) == annexB.Length) return 0;
         if (!_initialized && !_failed)
             CompleteInitialization(InitDxgiMft(dxgiManager, surfWidth, surfHeight, isHevc: true));
@@ -242,7 +241,7 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
         if (_mft == null || _failed)
             return -1;
 
-        return ProcessFrame(d3dDevice, d3dContext, ref dstTex, annexB, true);
+        return ProcessHevcFrame(d3dDevice, d3dContext, ref dstTex, annexB, nalLengths);
     }
 
     private bool _backPressure;

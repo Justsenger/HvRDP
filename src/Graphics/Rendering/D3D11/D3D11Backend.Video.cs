@@ -30,21 +30,27 @@ internal sealed unsafe partial class D3D11Backend
         {
             void** srvs = stackalloc void*[2] { s.MainNv12.SrvY, s.MainNv12.SrvUV };
             void* rtv = s.RtvBgra;
-            int mw = Math.Min(s.Width, (int)s.MainNv12.Width);
-            int mh = Math.Min(s.Height, (int)s.MainNv12.Height);
+            int mw = Math.Min(s.Width, (int)(s.MainNv12.VisibleWidth != 0 ? s.MainNv12.VisibleWidth : s.MainNv12.Width));
+            int mh = Math.Min(s.Height, (int)(s.MainNv12.VisibleHeight != 0 ? s.MainNv12.VisibleHeight : s.MainNv12.Height));
 
             DrawShaderBegin(_psAvc420, 1, &rtv, 2, srvs, (uint)s.Width, (uint)s.Height);
-            BindSampling((uint)s.Width, (uint)s.Height, 0, 0);
-            for (int i = 0; i < regionRects.Length; i++)
+            try
             {
-                if (!CheckedRect.TryClamp(regionRects[i].Left, regionRects[i].Top, regionRects[i].Right, regionRects[i].Bottom, mw, mh, out HvRdpRect cr))
-                    continue;
+                BindSampling((uint)s.Width, (uint)s.Height, 0, 0);
+                for (int i = 0; i < regionRects.Length; i++)
+                {
+                    if (!CheckedRect.TryClamp(regionRects[i].Left, regionRects[i].Top, regionRects[i].Right, regionRects[i].Bottom, mw, mh, out HvRdpRect cr))
+                        continue;
 
-                DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
-                s.MarkGpuAhead(cr);
-                s.RecordDirty(cr);
+                    DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
+                    s.MarkGpuAhead(cr);
+                    s.RecordDirty(cr);
+                }
             }
-            DrawShaderEnd();
+            finally
+            {
+                DrawShaderEnd();
+            }
         }
     }
 
@@ -59,23 +65,29 @@ internal sealed unsafe partial class D3D11Backend
         {
             void** srvs = stackalloc void*[2] { s.HevcNv12.SrvY, s.HevcNv12.SrvUV };
             void* rtv = s.RtvBgra;
-            int mw = Math.Min(s.Width, (int)s.HevcNv12.Width);
-            int mh = Math.Min(s.Height, (int)s.HevcNv12.Height);
+            int mw = Math.Min(s.Width, (int)(s.HevcNv12.VisibleWidth != 0 ? s.HevcNv12.VisibleWidth : s.HevcNv12.Width));
+            int mh = Math.Min(s.Height, (int)(s.HevcNv12.VisibleHeight != 0 ? s.HevcNv12.VisibleHeight : s.HevcNv12.Height));
 
             DrawShaderBegin(_psAvc420, 1, &rtv, 2, srvs, (uint)s.Width, (uint)s.Height);
-            // 共用 420 着色器。HEVC 保留原来的整数截断，AVC 使用最近整数。
-            BindSampling((uint)s.Width, (uint)s.Height, 0, 1);
-            for (int i = 0; i < regionRects.Length; i++)
+            try
             {
-                if (!CheckedRect.TryClamp(regionRects[i].Left, regionRects[i].Top, regionRects[i].Right, regionRects[i].Bottom, mw, mh, out HvRdpRect cr))
-                    continue;
+                // 共用 420 着色器。HEVC 保留原来的整数截断，AVC 使用最近整数。
+                BindSampling((uint)s.Width, (uint)s.Height, 0, 1);
+                for (int i = 0; i < regionRects.Length; i++)
+                {
+                    if (!CheckedRect.TryClamp(regionRects[i].Left, regionRects[i].Top, regionRects[i].Right, regionRects[i].Bottom, mw, mh, out HvRdpRect cr))
+                        continue;
 
-                DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
-                s.MarkGpuAhead(cr);
-                painted = true;
-                s.RecordDirty(cr);
+                    DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
+                    s.MarkGpuAhead(cr);
+                    painted = true;
+                    s.RecordDirty(cr);
+                }
             }
-            DrawShaderEnd();
+            finally
+            {
+                DrawShaderEnd();
+            }
         }
         return painted;
     }
@@ -165,8 +177,8 @@ internal sealed unsafe partial class D3D11Backend
 
         if (!mainIsV1.HasValue || !HasPlanes(in s.MainNv12)) return;
 
-        uint width = Math.Min((uint)s.Width, s.MainNv12.Width);
-        uint height = Math.Min((uint)s.Height, s.MainNv12.Height);
+        uint width = Math.Min((uint)s.Width, s.MainNv12.VisibleWidth != 0 ? s.MainNv12.VisibleWidth : s.MainNv12.Width);
+        uint height = Math.Min((uint)s.Height, s.MainNv12.VisibleHeight != 0 ? s.MainNv12.VisibleHeight : s.MainNv12.Height);
         ReadOnlySpan<HvRdpRect> auxRects = dual ? rects1 : rects0;
         if (!haveAux || auxRects.IsEmpty)
         {
@@ -175,8 +187,8 @@ internal sealed unsafe partial class D3D11Backend
         }
 
         uint alignedWidth = AuxiliaryWidth((uint)s.Width, s.AuxNv12.Width, isV2);
-        uint aw = Math.Min(width, s.AuxNv12.Width);
-        uint ah = Math.Min(height, s.AuxNv12.Height);
+        uint aw = Math.Min(width, s.AuxNv12.VisibleWidth != 0 ? s.AuxNv12.VisibleWidth : s.AuxNv12.Width);
+        uint ah = Math.Min(height, s.AuxNv12.VisibleHeight != 0 ? s.AuxNv12.VisibleHeight : s.AuxNv12.Height);
         var pass = isV2 ? Avc444Pass.V2 : lc == 3 ? Avc444Pass.FixedV1 : Avc444Pass.V1;
         // v2 的 UV 左右两区和固定质量 v1 的 V 按四列分组。短纹理不得跨组读取。
         if (isV2)
@@ -205,15 +217,21 @@ internal sealed unsafe partial class D3D11Backend
         void** inputs = stackalloc void*[4] { s.MainNv12.SrvY, s.MainNv12.SrvUV, s.AuxNv12.SrvY, s.AuxNv12.SrvUV };
         uint surfaceWidth = (uint)s.Width, surfaceHeight = (uint)s.Height;
         DrawShaderBegin(_psAvc444ToBgra, 4, targets, pass == Avc444Pass.Main ? 2u : 4u, inputs, surfaceWidth, surfaceHeight);
-        BindSampling(width, height, alignedWidth, (uint)pass, pass == Avc444Pass.Main ? 0 : s.AuxNv12.Height);
-        foreach (var rect in rects)
+        try
         {
-            if (!CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, (int)width, (int)height, out var clipped))
-                continue;
-            DrawShaderQuad(clipped, surfaceWidth, surfaceHeight, 0, 0);
-            s.MarkGpuAhead(clipped);
-            s.RecordDirty(clipped);
+            BindSampling(width, height, alignedWidth, (uint)pass, pass == Avc444Pass.Main ? 0 : s.AuxNv12.Height);
+            foreach (var rect in rects)
+            {
+                if (!CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, (int)width, (int)height, out var clipped))
+                    continue;
+                DrawShaderQuad(clipped, surfaceWidth, surfaceHeight, 0, 0);
+                s.MarkGpuAhead(clipped);
+                s.RecordDirty(clipped);
+            }
         }
-        DrawShaderEnd();
+        finally
+        {
+            DrawShaderEnd();
+        }
     }
 }

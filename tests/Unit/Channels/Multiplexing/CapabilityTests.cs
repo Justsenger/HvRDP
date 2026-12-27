@@ -109,7 +109,7 @@ public sealed class CapabilityTests
         byte[] payload = codec switch
         {
             Avc420 => [0, 0, 0, 0, .. nal],
-            Avc444 or Avc444V2 => [0, 0, 0, 0x40, 0, 0, 0, 0, .. nal],
+            Avc444 or Avc444V2 => [8, 0, 0, 0x40, 0, 0, 0, 0, .. nal],
             Hevc420 when version >= V113 => [0, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, .. nal],
             Hevc420 => [0, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, .. nal],
             _ => throw new ArgumentOutOfRangeException(nameof(codec))
