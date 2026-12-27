@@ -135,5 +135,15 @@ internal sealed unsafe class GfxSurface : IDisposable
         SafeRelease(ref RtvBgra);
         SafeRelease(ref TexBgra);
         CpuMirror = null;
+        CpuStride = 0;
+        SharedV1Stream = null;
+        HasContent = false;
+        GpuAheadValid = false;
+        GpuAheadBox = default;
+        Array.Clear(FrameDirty);
+        FrameDirtyCount = 0;
+        FrameDirtyFull = false;
+        PaintMinX = PaintMinY = int.MaxValue;
+        PaintMaxX = PaintMaxY = 0;
     }
 }

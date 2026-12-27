@@ -94,7 +94,10 @@ internal sealed unsafe partial class D3D11Backend
         };
 
         if (Failed(Device_CreateTexture2D(_dev, in td, out _stagingTex)) || _stagingTex == null)
+        {
+            SafeRelease(ref _stagingTex);
             return false;
+        }
 
         _stagingW = w;
         _stagingH = h;
@@ -125,21 +128,24 @@ internal sealed unsafe partial class D3D11Backend
             MiscFlags = 0,
         };
 
-        if (Failed(Device_CreateTexture2D(_dev, in td, out s.TexY444)) ||
-            Failed(Device_CreateTexture2D(_dev, in td, out s.TexU444)) ||
-            Failed(Device_CreateTexture2D(_dev, in td, out s.TexV444)) ||
-            Failed(Device_CreateRenderTargetView(_dev, s.TexY444, out s.RtvY444)) ||
-            Failed(Device_CreateRenderTargetView(_dev, s.TexU444, out s.RtvU444)) ||
-            Failed(Device_CreateRenderTargetView(_dev, s.TexV444, out s.RtvV444)) ||
-            Failed(Device_CreateShaderResourceView(_dev, s.TexY444, null, out s.SrvY444)) ||
-            Failed(Device_CreateShaderResourceView(_dev, s.TexU444, null, out s.SrvU444)) ||
-            Failed(Device_CreateShaderResourceView(_dev, s.TexV444, null, out s.SrvV444)))
+        bool ready = false;
+        try
         {
-            s.FreeYuv444();
-            return false;
+            ready = Succeeded(Device_CreateTexture2D(_dev, in td, out s.TexY444)) && s.TexY444 != null &&
+                Succeeded(Device_CreateTexture2D(_dev, in td, out s.TexU444)) && s.TexU444 != null &&
+                Succeeded(Device_CreateTexture2D(_dev, in td, out s.TexV444)) && s.TexV444 != null &&
+                Succeeded(Device_CreateRenderTargetView(_dev, s.TexY444, out s.RtvY444)) && s.RtvY444 != null &&
+                Succeeded(Device_CreateRenderTargetView(_dev, s.TexU444, out s.RtvU444)) && s.RtvU444 != null &&
+                Succeeded(Device_CreateRenderTargetView(_dev, s.TexV444, out s.RtvV444)) && s.RtvV444 != null &&
+                Succeeded(Device_CreateShaderResourceView(_dev, s.TexY444, null, out s.SrvY444)) && s.SrvY444 != null &&
+                Succeeded(Device_CreateShaderResourceView(_dev, s.TexU444, null, out s.SrvU444)) && s.SrvU444 != null &&
+                Succeeded(Device_CreateShaderResourceView(_dev, s.TexV444, null, out s.SrvV444)) && s.SrvV444 != null;
+            return ready;
         }
-
-        return true;
+        finally
+        {
+            if (!ready) s.FreeYuv444();
+        }
     }
 
     private void DrawShaderBegin(void* ps, uint numRtv, void** rtvs, uint numSrv, void** srvs, uint surfW, uint surfH)
@@ -212,20 +218,32 @@ internal sealed unsafe partial class D3D11Backend
     {
         if (rect.IsEmpty)
             return;
-        DrawShaderBegin(ps, numRtv, rtvs, numSrv, srvs, surfW, surfH);
-        DrawShaderQuad(rect, surfW, surfH, extraZ, extraW);
-        DrawShaderEnd();
+        try
+        {
+            DrawShaderBegin(ps, numRtv, rtvs, numSrv, srvs, surfW, surfH);
+            DrawShaderQuad(rect, surfW, surfH, extraZ, extraW);
+        }
+        finally
+        {
+            DrawShaderEnd();
+        }
     }
 
     private void DrawChromaV1Rect(uint numRtv, void** rtvs, void** srvs, HvRdpRect rect, uint surfW, uint surfH, uint alignedWidth, uint pass, uint auxiliaryHeight)
     {
         if (rect.IsEmpty)
             return;
-        DrawShaderBegin(_psAvc444ChromaV1, numRtv, rtvs, 2, srvs, surfW, surfH);
-        // 顶点着色器只绘制本次更新区域。像素着色器以整张表面为原点读取
-        // 16 行一组的色度数据，局部矩形不能改变组内的行号。
-        BindSampling(surfW, surfH, alignedWidth, pass, auxiliaryHeight);
-        DrawShaderQuad(rect, surfW, surfH, alignedWidth, pass);
-        DrawShaderEnd();
+        try
+        {
+            DrawShaderBegin(_psAvc444ChromaV1, numRtv, rtvs, 2, srvs, surfW, surfH);
+            // 顶点着色器只绘制本次更新区域。像素着色器以整张表面为原点读取
+            // 16 行一组的色度数据，局部矩形不能改变组内的行号。
+            BindSampling(surfW, surfH, alignedWidth, pass, auxiliaryHeight);
+            DrawShaderQuad(rect, surfW, surfH, alignedWidth, pass);
+        }
+        finally
+        {
+            DrawShaderEnd();
+        }
     }
 }
