@@ -5,6 +5,44 @@ namespace HvRDP.Graphics;
 internal static unsafe partial class D3D11ComInterop
 {
     [StructLayout(LayoutKind.Sequential)]
+    internal struct DXGI_RATIONAL
+    {
+        public uint Numerator;
+        public uint Denominator;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct D3D11_VIDEO_DECODER_DESC
+    {
+        public Guid Guid;
+        public uint SampleWidth;
+        public uint SampleHeight;
+        public uint OutputFormat;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct D3D11_VIDEO_DECODER_CONFIG
+    {
+        public Guid guidConfigBitstreamEncryption;
+        public Guid guidConfigMBcontrolEncryption;
+        public Guid guidConfigResidDiffEncryption;
+        public uint ConfigBitstreamRaw;
+        public uint ConfigMBcontrolRasterOrder;
+        public uint ConfigResidDiffHost;
+        public uint ConfigSpatialResid8;
+        public uint ConfigResid8Subtraction;
+        public uint ConfigSpatialHost8or9Clipping;
+        public uint ConfigSpatialResidInterleaved;
+        public uint ConfigIntraResidUnsigned;
+        public uint ConfigResidDiffAccelerator;
+        public uint ConfigHostInverseScan;
+        public uint ConfigSpecificIDCT;
+        public uint Config4GroupedCoefs;
+        public ushort ConfigMinRenderTargetBuffCount;
+        public ushort ConfigDecoderSpecific;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct DXGI_SAMPLE_DESC
     {
         public uint Count;
@@ -198,6 +236,14 @@ internal static unsafe partial class D3D11ComInterop
         return hr;
     }
 
+    // ID3D11DeviceChild::GetDevice returns an owned reference.
+    internal static void DeviceChild_GetDevice(void* child, out void* device)
+    {
+        void* p = null;
+        ((delegate* unmanaged[Stdcall]<void*, void**, void>)Vtbl(child)[3])(child, &p);
+        device = p;
+    }
+
     public static void Texture2D_GetDesc(void* tex, out D3D11_TEXTURE2D_DESC desc)
     {
         D3D11_TEXTURE2D_DESC d = default;
@@ -215,6 +261,47 @@ internal static unsafe partial class D3D11ComInterop
         Guid g = default;
         int hr = ((delegate* unmanaged[Stdcall]<void*, uint, Guid*, int>)Vtbl(vdev)[12])(vdev, index, &g);
         profile = g;
+        return hr;
+    }
+
+    internal static int VideoDevice_CheckVideoDecoderFormat(void* vdev, in Guid profile, uint format, out bool supported)
+    {
+        Guid g = profile;
+        int value = 0;
+        int hr = ((delegate* unmanaged[Stdcall]<void*, Guid*, uint, int*, int>)Vtbl(vdev)[13])(vdev, &g, format, &value);
+        supported = Succeeded(hr) && value != 0;
+        return hr;
+    }
+
+    internal static int VideoDevice_GetVideoDecoderConfigCount(void* vdev, in D3D11_VIDEO_DECODER_DESC desc, out uint count)
+    {
+        D3D11_VIDEO_DECODER_DESC d = desc;
+        uint n = 0;
+        int hr = ((delegate* unmanaged[Stdcall]<void*, D3D11_VIDEO_DECODER_DESC*, uint*, int>)Vtbl(vdev)[14])(vdev, &d, &n);
+        count = n;
+        return hr;
+    }
+
+    internal static int VideoDevice_GetVideoDecoderConfig(void* vdev, in D3D11_VIDEO_DECODER_DESC desc, uint index,
+        out D3D11_VIDEO_DECODER_CONFIG config)
+    {
+        D3D11_VIDEO_DECODER_DESC d = desc;
+        D3D11_VIDEO_DECODER_CONFIG c = default;
+        int hr = ((delegate* unmanaged[Stdcall]<void*, D3D11_VIDEO_DECODER_DESC*, uint, D3D11_VIDEO_DECODER_CONFIG*, int>)
+            Vtbl(vdev)[15])(vdev, &d, index, &c);
+        config = c;
+        return hr;
+    }
+
+    internal static int VideoDevice1_GetVideoDecoderCaps(void* vdev1, in Guid profile, uint width, uint height,
+        in DXGI_RATIONAL frameRate, uint bitRate, Guid* cryptoType, out uint decoderCaps)
+    {
+        Guid g = profile;
+        DXGI_RATIONAL rate = frameRate;
+        uint caps = 0;
+        int hr = ((delegate* unmanaged[Stdcall]<void*, Guid*, uint, uint, DXGI_RATIONAL*, uint, Guid*, uint*, int>)
+            Vtbl(vdev1)[21])(vdev1, &g, width, height, &rate, bitRate, cryptoType, &caps);
+        decoderCaps = Succeeded(hr) ? caps : 0;
         return hr;
     }
 

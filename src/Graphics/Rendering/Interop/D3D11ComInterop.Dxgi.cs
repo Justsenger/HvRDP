@@ -93,6 +93,9 @@ internal static unsafe partial class D3D11ComInterop
         return hr;
     }
 
+    internal static bool Factory1_IsCurrent(void* factory)
+        => ((delegate* unmanaged[Stdcall]<void*, int>)Vtbl(factory)[13])(factory) != 0;
+
     public static int Adapter_EnumOutputs(void* adapter, uint index, out void* output)
     {
         void* p = null;
@@ -125,95 +128,265 @@ internal static unsafe partial class D3D11ComInterop
         return hr;
     }
 
-    // Hardware adapter selection & profile queries
+    // The raw adapter type (15) identifies IDD proxies even when DXGI reports
+    // the backing GPU's name, PCI IDs and memory. The render adapter type (57) does not.
+    private const uint KMTQAITYPE_ADAPTERTYPE = 15;
 
-    /// <summary>
-    /// Prefers the hardware GPU driving the primary desktop monitor (containing origin 0,0),
-    /// then any attached display hardware GPU, then any non-software hardware GPU, avoiding headless secondary eGPU copies.
-    /// </summary>
-    public static void* PickDisplayHardwareAdapter()
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct D3DKMT_OPENADAPTERFROMLUID
     {
-        if (Failed(CreateDXGIFactory1(out void* factory)) || factory == null)
-            return null;
-
-        void* best = null;
-        int bestTier = 0;
-
-        for (uint i = 0; ; i++)
-        {
-            if (Failed(Factory1_EnumAdapters1(factory, i, out void* adapter)) || adapter == null)
-                break;
-
-            if (Failed(Adapter1_GetDesc1(adapter, out DXGI_ADAPTER_DESC1 desc)) ||
-                (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
-            {
-                SafeRelease(ref adapter);
-                continue;
-            }
-
-            int tier = 1;
-            for (uint j = 0; ; j++)
-            {
-                if (Failed(Adapter_EnumOutputs(adapter, j, out void* output)) || output == null)
-                    break;
-
-                if (Succeeded(Output_GetDesc(output, out DXGI_OUTPUT_DESC odesc)) && odesc.AttachedToDesktop != 0)
-                {
-                    if (odesc.DesktopCoordinates.Left <= 0 && odesc.DesktopCoordinates.Right > 0 &&
-                        odesc.DesktopCoordinates.Top <= 0 && odesc.DesktopCoordinates.Bottom > 0)
-                    {
-                        tier = 3;
-                    }
-                    else if (tier < 2)
-                    {
-                        tier = 2;
-                    }
-                }
-
-                SafeRelease(ref output);
-                if (tier == 3)
-                    break;
-            }
-
-            if (tier > bestTier)
-            {
-                SafeRelease(ref best);
-                best = adapter;
-                bestTier = tier;
-            }
-            else
-            {
-                SafeRelease(ref adapter);
-            }
-
-            if (bestTier == 3)
-                break;
-        }
-
-        SafeRelease(ref factory);
-        return best;
+        public Luid AdapterLuid;
+        public uint hAdapter;
     }
 
-    public static bool DeviceSupportsHevcVldMain(void* d3dDevice)
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct D3DKMT_QUERYADAPTERINFO
     {
-        if (d3dDevice == null)
-            return false;
-        if (Failed(QueryInterface(d3dDevice, IID_ID3D11VideoDevice, out void* vdev)) || vdev == null)
-            return false;
+        public uint hAdapter;
+        public uint Type;
+        public void* pPrivateDriverData;
+        public uint PrivateDriverDataSize;
+    }
 
-        bool supported = false;
-        uint count = VideoDevice_GetVideoDecoderProfileCount(vdev);
-        for (uint i = 0; i < count; i++)
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct D3DKMT_CLOSEADAPTER
+    {
+        public uint hAdapter;
+    }
+
+    internal static uint? QueryAdapterType(Luid luid)
+    {
+        if (!NativeLibrary.TryLoad("gdi32.dll", typeof(D3D11ComInterop).Assembly, DllImportSearchPath.System32, out nint gdi))
+            return null;
+        try
         {
-            if (Succeeded(VideoDevice_GetVideoDecoderProfile(vdev, i, out Guid profile)) &&
-                profile == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN)
+            if (!NativeLibrary.TryGetExport(gdi, "D3DKMTOpenAdapterFromLuid", out nint open) ||
+                !NativeLibrary.TryGetExport(gdi, "D3DKMTQueryAdapterInfo", out nint query) ||
+                !NativeLibrary.TryGetExport(gdi, "D3DKMTCloseAdapter", out nint close))
+                return null;
+
+            D3DKMT_OPENADAPTERFROMLUID request = new() { AdapterLuid = luid };
+            if (((delegate* unmanaged[Stdcall]<D3DKMT_OPENADAPTERFROMLUID*, int>)open)(&request) < 0)
+                return null;
+
+            try
             {
-                supported = true;
-                break;
+                uint value = 0;
+                D3DKMT_QUERYADAPTERINFO info = new()
+                {
+                    hAdapter = request.hAdapter,
+                    Type = KMTQAITYPE_ADAPTERTYPE,
+                    pPrivateDriverData = &value,
+                    PrivateDriverDataSize = sizeof(uint)
+                };
+                int status = ((delegate* unmanaged[Stdcall]<D3DKMT_QUERYADAPTERINFO*, int>)query)(&info);
+                return status >= 0 ? value : null;
+            }
+            finally
+            {
+                D3DKMT_CLOSEADAPTER release = new() { hAdapter = request.hAdapter };
+                _ = ((delegate* unmanaged[Stdcall]<D3DKMT_CLOSEADAPTER*, int>)close)(&release);
             }
         }
+        finally { NativeLibrary.Free(gdi); }
+    }
 
-        SafeRelease(ref vdev);
-        return supported;
+    internal enum OutputRole { Unknown, Headless, Secondary, Primary }
+
+    internal readonly record struct AdapterCandidate(long Luid, uint Flags, uint? AdapterType, OutputRole Output);
+
+    internal static OutputRole ClassifyOutput(in DXGI_OUTPUT_DESC output)
+    {
+        Win32Rect r = output.DesktopCoordinates;
+        if (output.AttachedToDesktop == 0 || r.Left >= r.Right || r.Top >= r.Bottom)
+            return OutputRole.Headless;
+        return r.Left <= 0 && r.Right > 0 && r.Top <= 0 && r.Bottom > 0 ? OutputRole.Primary : OutputRole.Secondary;
+    }
+
+    internal static OutputRole GetOutputRole(void* adapter)
+    {
+        OutputRole best = OutputRole.Headless;
+        bool incomplete = false;
+        for (uint i = 0; ; i++)
+        {
+            int hr = Adapter_EnumOutputs(adapter, i, out void* output);
+            try
+            {
+                if (hr == DXGI_ERROR_NOT_FOUND)
+                    break;
+                if (Failed(hr) || output == null)
+                {
+                    incomplete = true;
+                    break;
+                }
+                if (Failed(Output_GetDesc(output, out var desc)))
+                {
+                    incomplete = true;
+                    continue;
+                }
+                OutputRole role = ClassifyOutput(desc);
+                if (role > best) best = role;
+                if (best == OutputRole.Primary) break;
+            }
+            finally { SafeRelease(ref output); }
+        }
+        return incomplete && best == OutputRole.Headless ? OutputRole.Unknown : best;
+    }
+
+    private static bool IsHardwareCandidate(AdapterCandidate candidate)
+    {
+        const uint remote = 1;
+        const uint render = 1, software = 4, indirect = 0x40, computeOnly = 0x800;
+        if ((candidate.Flags & (remote | DXGI_ADAPTER_FLAG_SOFTWARE)) != 0)
+            return false;
+        return candidate.AdapterType is not uint type ||
+            ((type & render) != 0 && (type & (software | indirect | computeOnly)) == 0);
+    }
+
+    // Keep DXGI order for ties. Filter before deduplication so a proxy cannot hide a usable entry.
+    internal static int[] RankHardwareAdapters(IReadOnlyList<AdapterCandidate> adapters) =>
+        Enumerable.Range(0, adapters.Count)
+            .Where(i => IsHardwareCandidate(adapters[i]))
+            .OrderByDescending(i => adapters[i].AdapterType.HasValue)
+            .ThenByDescending(i => adapters[i].Output)
+            .DistinctBy(i => adapters[i].Luid)
+            .ToArray();
+
+    /// <summary>
+    /// Each returned IDXGIAdapter1 owns one reference. Release every entry after both device passes,
+    /// including untried entries on early success. No display is required for video decoding.
+    /// </summary>
+    internal static nint[] EnumerateHardwareAdapterCandidates()
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            var owned = new List<nint>();
+            var candidates = new List<AdapterCandidate>();
+            void* factory = null;
+            try
+            {
+                if (Failed(CreateDXGIFactory1(out factory)) || factory == null)
+                    return [];
+
+                for (uint i = 0; ; i++)
+                {
+                    int hr = Factory1_EnumAdapters1(factory, i, out void* adapter);
+                    try
+                    {
+                        if (Failed(hr) || adapter == null)
+                            break;
+                        if (Failed(Adapter1_GetDesc1(adapter, out var desc)))
+                            continue;
+
+                        candidates.Add(new(desc.AdapterLuid.ToInt64(), desc.Flags,
+                            QueryAdapterType(desc.AdapterLuid), GetOutputRole(adapter)));
+                        owned.Add((nint)adapter);
+                        adapter = null;
+                    }
+                    finally { SafeRelease(ref adapter); }
+                }
+
+                if (!Factory1_IsCurrent(factory))
+                    continue;
+
+                int[] order = RankHardwareAdapters(candidates);
+                var result = new nint[order.Length];
+                for (int i = 0; i < order.Length; i++)
+                {
+                    result[i] = owned[order[i]];
+                    owned[order[i]] = 0;
+                }
+                return result;
+            }
+            finally
+            {
+                foreach (nint adapter in owned) ReleaseRaw((void*)adapter);
+                SafeRelease(ref factory);
+            }
+        }
+        return [];
+    }
+
+    public static void* PickDisplayHardwareAdapter()
+    {
+        nint[] adapters = EnumerateHardwareAdapterCandidates();
+        for (int i = 1; i < adapters.Length; i++)
+            ReleaseRaw((void*)adapters[i]);
+        return adapters.Length == 0 ? null : (void*)adapters[0];
+    }
+
+    // A preflight point for callers that do not yet know the encoded size.
+    public static bool DeviceSupportsHevcVldMain(void* d3dDevice) =>
+        CheckDecoderSupport(d3dDevice, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, 1920, 1080, out _, out _);
+
+    internal static bool SupportsRealtimeDecode(uint caps)
+    {
+        const uint nonRealTime = 0x2, downsampleRequired = 0x8, unsupported = 0x10;
+        return (caps & (nonRealTime | downsampleRequired | unsupported)) == 0;
+    }
+
+    /// <summary>
+    /// Checks full-size NV12 at the supplied coded dimensions, 60 fps and 20 Mbit/s.
+    /// A positive count alone does not imply real-time support. Missing caps fail this preflight.
+    /// The caller retains the device and must still validate the actual decoder and stream.
+    /// </summary>
+    internal static bool CheckDecoderSupport(void* d3dDevice, in Guid profile, uint width, uint height,
+        out int configCount, out uint decoderCaps)
+    {
+        configCount = 0;
+        decoderCaps = 0;
+        if (d3dDevice == null || profile == Guid.Empty || width == 0 || height == 0 ||
+            (Device_GetCreationFlags(d3dDevice) & D3D11_CREATE_DEVICE_VIDEO_SUPPORT) == 0)
+            return false;
+
+        void* video = null;
+        void* video1 = null;
+        try
+        {
+            if (Failed(QueryInterface(d3dDevice, IID_ID3D11VideoDevice, out video)) || video == null ||
+                !HasDecoderProfile(video, profile) ||
+                Failed(VideoDevice_CheckVideoDecoderFormat(video, profile, DXGI_FORMAT_NV12, out bool supported)) || !supported)
+                return false;
+
+            D3D11_VIDEO_DECODER_DESC desc = new()
+            {
+                Guid = profile, SampleWidth = width, SampleHeight = height, OutputFormat = DXGI_FORMAT_NV12
+            };
+            if (Failed(VideoDevice_GetVideoDecoderConfigCount(video, desc, out uint count)) || count is 0 or > int.MaxValue)
+                return false;
+            configCount = (int)count;
+            if (!HasReadableConfig(video, desc, count) ||
+                Failed(QueryInterface(d3dDevice, IID_ID3D11VideoDevice1, out video1)) || video1 == null)
+                return false;
+
+            DXGI_RATIONAL rate = new() { Numerator = 60, Denominator = 1 };
+            return Succeeded(VideoDevice1_GetVideoDecoderCaps(video1, profile, width, height, rate,
+                20_000_000, null, out decoderCaps)) && SupportsRealtimeDecode(decoderCaps);
+        }
+        finally
+        {
+            SafeRelease(ref video1);
+            SafeRelease(ref video);
+        }
+    }
+
+    // Bound the work per driver-supplied list, including a list of failing entries.
+    private const uint MaxProbeEntries = 4096;
+
+    private static bool HasDecoderProfile(void* video, in Guid profile)
+    {
+        uint count = Math.Min(VideoDevice_GetVideoDecoderProfileCount(video), MaxProbeEntries);
+        for (uint i = 0; i < count; i++)
+            if (Succeeded(VideoDevice_GetVideoDecoderProfile(video, i, out var candidate)) && candidate == profile)
+                return true;
+        return false;
+    }
+
+    private static bool HasReadableConfig(void* video, in D3D11_VIDEO_DECODER_DESC desc, uint count)
+    {
+        for (uint i = 0; i < Math.Min(count, MaxProbeEntries); i++)
+            if (Succeeded(VideoDevice_GetVideoDecoderConfig(video, desc, i, out _)))
+                return true;
+        return false;
     }
 }
