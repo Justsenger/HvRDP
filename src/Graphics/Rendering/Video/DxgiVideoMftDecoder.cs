@@ -30,16 +30,18 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
     {
         if (result >= 0) return; // Zero requests more input without invalidating the decoder.
         FailAndRelease();
-        var failure = new VideoDecodeFailure(FirstFailureHResult);
+        var failure = new VideoDecodeFailure(FirstFailureHResult, _activeCodec);
         throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, failure.Message, failure);
     }
 
-    internal sealed class VideoDecodeFailure(int? status) : Exception(status.HasValue
+    internal sealed class VideoDecodeFailure(int? status, VideoCodecMask codec = VideoCodecMask.All) : Exception(status.HasValue
         ? $"Video decode failed (HRESULT 0x{status.Value:X8})."
         : "Video decode failed without a native status.")
     {
         internal int? Status { get; } = status;
+        internal VideoCodecMask Codec { get; } = codec;
     }
+    private VideoCodecMask _activeCodec;
     private bool _providerSuppliesSamples;
     private bool _hevcAudSent;
     private uint _outWidth;
@@ -160,6 +162,7 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
         if (annexB.IsEmpty || d3dDevice == null || d3dContext == null || dxgiManager == null)
             return -1;
 
+        _activeCodec = VideoCodecMask.H264;
         ReadOnlySpan<byte> stripped = StripLeadingH264Aud(annexB);
         if (stripped.IsEmpty) return 0;
         if (!_initialized && !_failed)
@@ -185,10 +188,13 @@ internal sealed unsafe partial class DxgiVideoMftDecoder : IDisposable
         ref Nv12GpuTexture dstTex,
         uint surfWidth,
         uint surfHeight,
-        ReadOnlySpan<byte> annexB)
+        ReadOnlySpan<byte> annexB,
+        ReadOnlySpan<byte> nalLengths = default)
     {
         if (annexB.IsEmpty || d3dDevice == null || d3dContext == null || dxgiManager == null)
             return -1;
+        _activeCodec = VideoCodecMask.Hevc;
+        _ = nalLengths;
         if (GetLeadingHevcAudLength(annexB) == annexB.Length) return 0;
         if (!_initialized && !_failed)
         {

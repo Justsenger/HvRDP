@@ -46,11 +46,12 @@ internal sealed unsafe partial class D3D11Backend
         }
     }
 
-    internal bool DecodeHevc420(GfxSurface s, ReadOnlySpan<HvRdpRect> regionRects, ReadOnlySpan<byte> annexB)
+    internal bool DecodeHevc420(GfxSurface s, ReadOnlySpan<HvRdpRect> regionRects, ReadOnlySpan<byte> annexB,
+        ReadOnlySpan<byte> nalLengths = default)
     {
         bool painted = false;
         s.HevcDecoder ??= new DxgiVideoMftDecoder();
-        int dec = s.HevcDecoder.DecodeHevcToNv12(_dev, _ctx, _dxgiMgr, ref s.HevcNv12, (uint)s.Width, (uint)s.Height, annexB);
+        int dec = s.HevcDecoder.DecodeHevcToNv12(_dev, _ctx, _dxgiMgr, ref s.HevcNv12, (uint)s.Width, (uint)s.Height, annexB, nalLengths);
         VerifyDecodeResult(s.HevcDecoder, dec, RdpgfxCodecIds.Hevc420, s);
         if (dec > 0 && s.HevcNv12.SrvY != null && s.HevcNv12.SrvUV != null && !regionRects.IsEmpty)
         {

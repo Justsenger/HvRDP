@@ -65,6 +65,8 @@ public sealed unsafe class NativeAbiLayoutTests
         Check(gfx, nameof(MFT_REGISTER_TYPE_INFO), 32, "guidMajorType guidSubtype", 0, 16);
         Check(gfx, nameof(MFT_OUTPUT_STREAM_INFO), 12, "dwFlags cbSize cbAlignment", 0, 4, 8);
         Check(gfx, nameof(MFT_OUTPUT_DATA_BUFFER), 4 * p, "dwStreamID pSample dwStatus pEvents", 0, p, 2 * p, 3 * p);
+        Check(gfx, nameof(MFOffset), 4, "Fract Value", 0, 2);
+        Check(gfx, nameof(MFVideoArea), 16, "OffsetX OffsetY Width Height", 0, 4, 8, 12);
         Check(gfx, nameof(ComVariant), 8 + 2 * p, "vt wReserved1 wReserved2 wReserved3 ulValOrPtr0 ptr1", 0, 2, 4, 6, 8, 8 + p);
 
         var sspi = typeof(CredSspClient);
@@ -116,7 +118,9 @@ public sealed unsafe class NativeAbiLayoutTests
         {
             [nameof(IID_ID3D10Multithread)] = new("9b7e4e00-342c-4106-a19f-4f2704f689f0"),
             [nameof(IID_ID3D11Device1)] = new("a04bfb29-08ef-43d6-a49c-a9bdbdcbe686"),
+            [nameof(IID_ID3D11DeviceChild)] = new("1841e5c8-16b0-489b-bcc8-44cfb0d5deae"),
             [nameof(IID_ID3D11VideoDevice)] = new("10ec4d5b-975a-4689-b9e4-d0aac30fe333"),
+            [nameof(IID_ID3D11VideoDevice1)] = new("29da1d51-1321-4454-804b-f5fc9f861f0f"),
             [nameof(IID_ID3D11Texture2D)] = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c"),
             [nameof(IID_IDXGIDevice)] = new("54ec77fa-1377-44e6-8c32-88fd5f44c84c"),
             [nameof(IID_IDXGIFactory1)] = new("770aae78-f26f-4dba-a829-253c83d1b387"),

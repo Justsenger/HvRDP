@@ -29,6 +29,22 @@ internal static unsafe partial class D3D11ComInterop
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    internal struct MFOffset
+    {
+        public ushort Fract;
+        public short Value;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MFVideoArea
+    {
+        public MFOffset OffsetX;
+        public MFOffset OffsetY;
+        public int Width;
+        public int Height;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct ComVariant
     {
         public ushort vt;
@@ -43,6 +59,15 @@ internal static unsafe partial class D3D11ComInterop
 
     public static int DxgiManager_ResetDevice(void* mgr, void* d3dDevice, uint resetToken)
         => ((delegate* unmanaged[Stdcall]<void*, void*, uint, int>)Vtbl(mgr)[7])(mgr, d3dDevice, resetToken);
+
+    public static int Attributes_GetUINT32(void* attr, in Guid key, out uint value)
+    {
+        Guid k = key;
+        uint v = 0;
+        int hr = ((delegate* unmanaged[Stdcall]<void*, Guid*, uint*, int>)Vtbl(attr)[7])(attr, &k, &v);
+        value = v;
+        return hr;
+    }
 
     public static int Attributes_GetUINT64(void* attr, in Guid key, out ulong value)
     {
@@ -62,6 +87,27 @@ internal static unsafe partial class D3D11ComInterop
         return hr;
     }
 
+    public static int Attributes_GetBlobSize(void* attr, in Guid key, out uint size)
+    {
+        Guid k = key;
+        uint cb = 0;
+        int hr = ((delegate* unmanaged[Stdcall]<void*, Guid*, uint*, int>)Vtbl(attr)[14])(attr, &k, &cb);
+        size = cb;
+        return hr;
+    }
+
+    public static int Attributes_GetBlob(void* attr, in Guid key, Span<byte> destination, out uint bytesWritten)
+    {
+        Guid k = key;
+        uint cb = 0;
+        fixed (byte* p = destination)
+        {
+            int hr = ((delegate* unmanaged[Stdcall]<void*, Guid*, byte*, uint, uint*, int>)Vtbl(attr)[15])(attr, &k, p, (uint)destination.Length, &cb);
+            bytesWritten = cb;
+            return hr;
+        }
+    }
+
     public static int Attributes_SetUINT32(void* attr, in Guid key, uint value)
     {
         Guid k = key;
@@ -79,6 +125,13 @@ internal static unsafe partial class D3D11ComInterop
         Guid k = key;
         Guid v = value;
         return ((delegate* unmanaged[Stdcall]<void*, Guid*, Guid*, int>)Vtbl(attr)[24])(attr, &k, &v);
+    }
+
+    public static int Attributes_SetBlob(void* attr, in Guid key, ReadOnlySpan<byte> value)
+    {
+        Guid k = key;
+        fixed (byte* p = value)
+            return ((delegate* unmanaged[Stdcall]<void*, Guid*, byte*, uint, int>)Vtbl(attr)[26])(attr, &k, p, (uint)value.Length);
     }
 
     public static int MediaBuffer_Lock(void* buf, out byte* ptr)
@@ -179,6 +232,21 @@ internal static unsafe partial class D3D11ComInterop
         uint st = 0;
         int hr = ((delegate* unmanaged[Stdcall]<void*, uint, uint, MFT_OUTPUT_DATA_BUFFER*, uint*, int>)Vtbl(mft)[25])(mft, flags, bufferCount, outputBuffers, &st);
         status = st;
+        return hr;
+    }
+
+    public static int CodecApi_IsSupported(void* codecApi, in Guid api)
+    {
+        Guid k = api;
+        return ((delegate* unmanaged[Stdcall]<void*, Guid*, int>)Vtbl(codecApi)[3])(codecApi, &k);
+    }
+
+    public static int CodecApi_GetUint32(void* codecApi, in Guid api, out uint value)
+    {
+        Guid k = api;
+        ComVariant v = default;
+        int hr = ((delegate* unmanaged[Stdcall]<void*, Guid*, ComVariant*, int>)Vtbl(codecApi)[8])(codecApi, &k, &v);
+        value = v.vt == VT_UI4 ? (uint)v.ulValOrPtr0 : 0u;
         return hr;
     }
 

@@ -73,9 +73,12 @@ internal sealed partial class GfxSurfacePipeline
         }
     }
 
-    public void WireToSurfaceHevc420(ushort surfaceId, ReadOnlySpan<HvRdpRect> regionRects, ReadOnlySpan<byte> annexB)
+    public void WireToSurfaceHevc420(ushort surfaceId, ReadOnlySpan<HvRdpRect> regionRects, ReadOnlySpan<byte> annexB,
+        ReadOnlySpan<byte> nalLengths = default, bool hasFrameAttributes = false, byte frameAttributes = 0)
     {
         _activeHevc = false;
+        _ = hasFrameAttributes;
+        _ = frameAttributes;
         _recordCodecMask(RdpgfxObservedCodecBits.Hevc420);
         if (!_backend.IsHardwareD3D11 || annexB.IsEmpty)
             return;
@@ -89,7 +92,7 @@ internal sealed partial class GfxSurfacePipeline
             if (s is null)
                 return;
 
-            if (_backend.DecodeHevc420(s, regionRects, annexB))
+            if (_backend.DecodeHevc420(s, regionRects, annexB, nalLengths))
                 _activeHevc = _confirmedCapsVersion >= RdpgfxCapVersions.V112 &&
                     (_confirmedCapsFlags & RdpgfxCapsFlags.HevcEnable) != 0;
         }
