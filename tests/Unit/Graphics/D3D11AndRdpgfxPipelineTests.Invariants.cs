@@ -92,7 +92,8 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
         Assert.IsFalse(GfxSurfacePipeline.SupportsVideo(false, 0x800, false));
         Assert.IsTrue(GfxSurfacePipeline.SupportsVideo(false, 0x800, true));
         using var compositor = new FrameCompositor();
-        using var pipeline = new GfxSurfacePipeline(compositor, () => { }, _ => { });
+        long now = 1;
+        using var pipeline = new GfxSurfacePipeline(compositor, () => { }, _ => { }, nowMs: () => now);
         Assert.IsTrue(pipeline.IsHardwareD3D11);
         Assert.IsFalse(pipeline.RecoverDevice(unchecked((int)0x80004005)));
         Assert.IsTrue(pipeline.ResetGraphics(64,64,1));
@@ -100,9 +101,11 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
         Assert.IsTrue(pipeline.RecoverDevice(unchecked((int)0x887A0005)));
         Assert.IsTrue(pipeline.IsHardwareD3D11);
         Assert.AreEqual(0, pipeline.DeviceStatus);
+        now += 1_000;
         Assert.IsTrue(pipeline.RecoverDevice(unchecked((int)0x887A0007)));
         Assert.IsTrue(pipeline.IsHardwareD3D11);
         Assert.AreEqual(0, pipeline.DeviceStatus);
+        now += 1_000;
         Assert.IsTrue(pipeline.RecoverDevice(unchecked((int)0x887A0006)));
         Assert.IsFalse(pipeline.IsHardwareD3D11 || pipeline.CanDecodeH264 || pipeline.CanDecodeHevc);
         Assert.IsTrue(pipeline.ResetGraphics(64,64,10));
@@ -114,6 +117,9 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
         using var frame = compositor.CaptureLatestFrame();
         Assert.IsNotNull(frame);
         AssertPixelEquals(frame.Pixels,frame.Stride,3,5,10,20,30,255);
+        now += 1_000_000;
+        pipeline.ResetConnection(true);
+        Assert.IsFalse(pipeline.IsHardwareD3D11 || pipeline.CanDecodeH264 || pipeline.CanDecodeHevc);
     }
 
     [TestMethod]

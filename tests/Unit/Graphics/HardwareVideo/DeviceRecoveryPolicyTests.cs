@@ -15,11 +15,11 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
     private const int MediaTypeError = unchecked((int)0xC00D36C4);
 
     [TestMethod]
-    public void ThirdLossUsesSlidingWindowWithAnExclusiveSixtySecondBoundary()
+    public void ThirdLossWithinSixtySecondsLocksCpuMonotonically()
     {
         long now = 0;
         var policy = new D3D11Backend.RecoveryPolicy(() => now);
-        Assert.AreEqual(Timeout.Infinite, policy.RetryDelayMs);
+        Assert.IsFalse(policy.IsCpuLocked);
         Assert.IsTrue(policy.AllowRebuild());
         now = 40_000;
         Assert.IsTrue(policy.AllowRebuild());
@@ -27,46 +27,28 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
         Assert.IsTrue(policy.AllowRebuild());
         now = 65_000;
         Assert.IsFalse(policy.AllowRebuild());
-        Assert.AreEqual(120_000, policy.RetryDelayMs);
-        now += 119_999;
+        Assert.IsTrue(policy.IsCpuLocked);
+        now += 3_600_000;
         Assert.IsFalse(policy.AllowRebuild());
-        Assert.AreEqual(1, policy.RetryDelayMs);
-        now++;
-        Assert.AreEqual(0, policy.RetryDelayMs);
+        Assert.IsTrue(policy.IsCpuLocked);
     }
 
     [TestMethod]
-    public void RepeatedStormsAndFailedProbesBackOffThenStableHardwareRestoresInitialBudget()
+    public void DispersedLossesRebuildIndefinitelyWhileFailedRebuildLocksCpu()
     {
         long now = 1;
         var policy = new D3D11Backend.RecoveryPolicy(() => now);
-        foreach (int expected in new[] { 120_000, 240_000, 480_000, 900_000, 900_000 })
-        {
-            Assert.IsTrue(policy.AllowRebuild());
-            Assert.IsTrue(policy.AllowRebuild());
-            Assert.IsFalse(policy.AllowRebuild());
-            Assert.AreEqual(expected, policy.RetryDelayMs);
-            now += expected;
-            Assert.AreEqual(0, policy.RetryDelayMs);
-            policy.Restored();
-        }
-
-        now += 60_000;
-        Assert.IsTrue(policy.AllowRebuild());
-        policy.BackOff(); // Failed immediate rebuild, followed by a failed timed probe.
-        Assert.AreEqual(120_000, policy.RetryDelayMs);
-        now += 120_000;
-        policy.BackOff();
-        Assert.AreEqual(240_000, policy.RetryDelayMs);
-        now += 3_600_000;
-        Assert.AreEqual(0, policy.RetryDelayMs);
-        policy.Restored();
         for (int i = 0; i < 100; i++)
         {
             Assert.IsTrue(policy.AllowRebuild());
-            Assert.IsTrue(policy.AllowRebuild());
-            now += 3_600_000;
+            now += 31_000;
         }
+        Assert.IsFalse(policy.IsCpuLocked);
+
+        policy.LockCpu();
+        Assert.IsTrue(policy.IsCpuLocked);
+        now += 3_600_000;
+        Assert.IsFalse(policy.AllowRebuild());
     }
 
     [TestMethod]
@@ -205,13 +187,13 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
     }
 
     [TestMethod]
-    public void LateCandidateFailureReleasesEveryResourceAndDefersAnotherFailedProbe()
+    public void LateCandidateFailureReleasesEveryResourceAndLocksCpu()
     {
         long now = 0;
-        int status = 0, queries = 0;
+        int status = 0;
         var recorder = new Recorder();
         var backend = new D3D11Backend(new object(), false, false, false, recorder,
-            () => now, () => { queries++; return status; });
+            () => now, () => status);
         try
         {
             Assert.IsTrue(backend.IsHardwareD3D11);
@@ -220,7 +202,6 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
             backend.Suspend();
             Assert.IsFalse(backend.Recreate());
             Assert.IsFalse(backend.IsHardwareD3D11);
-            Assert.AreEqual(120_000, backend.RetryDelayMs);
             Assert.AreEqual(0u, backend.DeviceRefsAfterRelease);
             Assert.IsFalse(Read<bool>(backend, "_mfStarted"));
             Assert.IsFalse(Read<bool>(backend, "_canDxgiMft"));
@@ -234,24 +215,12 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
             Assert.AreEqual(0L, failed.State);
             Assert.AreEqual(Removed, failed.HResult);
 
-            int before = queries;
-            now = 119_999;
-            Assert.IsFalse(backend.TryStageDevice());
-            Assert.AreEqual(before, queries);
-            now++;
-            Assert.IsFalse(backend.TryStageDevice());
-            Assert.AreEqual(240_000, backend.RetryDelayMs);
-            Assert.IsGreaterThan(before, queries);
+            // Even after time passes and hardware recovers, monotonic CPU lock prevents reprobing.
             status = 0;
-            now += 240_000;
-            Assert.IsTrue(backend.TryStageDevice());
+            now += 3_600_000;
+            Assert.IsFalse(backend.Recreate());
             Assert.IsFalse(backend.IsHardwareD3D11);
-            backend.Resume();
-            Assert.AreEqual(2L, backend.DeviceGeneration);
-            Assert.IsTrue(backend.IsHardwareD3D11);
-            Assert.AreEqual(4, recorder.Events.Count);
-            Assert.AreEqual(1L, recorder.Events[^1].State & 1);
-            Assert.AreEqual(0, recorder.Events[^1].HResult);
+            Assert.AreEqual(1L, backend.DeviceGeneration);
         }
         finally
         {
@@ -261,14 +230,13 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
     }
 
     [TestMethod]
-    public async Task ActiveGraphicsChannelsRecoverThroughCpuAndProbeWithoutFurtherInput()
+    public async Task ActiveGraphicsChannelsRebuildTwiceThenStayOnCpuWithoutReconnect()
     {
         using var gpu = new SemaphoreSlim(0);
         using var cpu = new SemaphoreSlim(0);
         using var second = new OfflinePeer();
         using var third = new OfflinePeer();
         using var fourth = new OfflinePeer();
-        using var fifth = new OfflinePeer();
         await using var run = new OfflineSession(OfflineSession.Options with { ForceSoftwareRendering = false });
         var session = run.Session;
         var runtime = session.Runtime;
@@ -283,7 +251,7 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
         };
         using var sub = session.SubscribeGpuFrames(() => gpu.Release(), out var reader);
         session.FrameReceived += frame => { if (frame.Pixels[0] == 4) cpu.Release(); };
-        var peers = new[] { run.Peer, second, third, fourth, fifth };
+        var peers = new[] { run.Peer, second, third, fourth };
         var deadline = TimeSpan.FromSeconds(8);
         run.Start(n =>
         {
@@ -309,28 +277,24 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
             gfx.ObserveDeviceLoss(i == 2 ? Reset : Removed);
             dispatcher.Release();
         }
-        Assert.IsTrue(await cpu.WaitAsync(deadline), "CPU frame during cooldown");
+        Assert.IsTrue(await cpu.WaitAsync(deadline), "CPU frame after storm lock");
         Assert.IsFalse(gfx.IsHardwareD3D11);
         Assert.AreEqual(4, run.Opens);
         Assert.IsNull(runtime.Graphics.ReceiverFor(1004, 1004));
         Assert.IsNull(reader.TakeLatest());
-        Volatile.Write(ref now, 120_000);
+        Volatile.Write(ref now, 3_600_000);
         dispatcher.Release();
-        Assert.IsTrue(await gpu.WaitAsync(deadline), "Automatic hardware recovery on a static desktop");
-        using var recovered = reader.TakeLatest();
-        Assert.IsNotNull(recovered);
-        Assert.IsGreaterThan(epoch, recovered.Epoch);
-        Assert.AreEqual(5, run.Opens);
+        Assert.AreEqual(4, run.Opens);
+        Assert.IsFalse(gfx.IsHardwareD3D11);
         Assert.AreEqual(0, run.Disconnects);
-        Assert.AreEqual(4L, gfx.DeviceGeneration);
+        Assert.AreEqual(3L, gfx.DeviceGeneration);
         CollectionAssert.AreEqual(new[] { false, false, false }, closedAtRecovery.ToArray());
-        Assert.AreSame(runtime.Graphics.GetWorker(), runtime.Graphics.ReceiverFor(1004, 1004));
         await run.Stop();
         Assert.AreEqual(1, run.Disconnects);
     }
 
     [TestMethod]
-    public void ExplicitCpuRequestSurvivesStagedDeviceActivation()
+    public void CpuLockRemainsLockedAfterResetConnection()
     {
         using var cpu = new FrameCompositor();
         long now = 0;
@@ -339,10 +303,9 @@ public sealed class DeviceRecoveryPolicyTests : TrackResources
         using var sub = gfx.SubscribeGpuFrames(() => signals++, out var reader);
         for (int i = 0; i < 3; i++) Assert.IsTrue(gfx.RecoverDevice(Reset));
         Assert.IsFalse(gfx.IsHardwareD3D11);
-        Assert.IsGreaterThan(0UL, reader.RequestCpu());
         now += 3_600_000;
         gfx.ResetConnection(true);
-        Assert.IsTrue(gfx.IsHardwareD3D11);
+        Assert.IsFalse(gfx.IsHardwareD3D11);
         Map(gfx);
         Paint(gfx, 87);
         Assert.IsNull(reader.TakeLatest());

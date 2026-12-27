@@ -228,22 +228,4 @@ internal sealed unsafe partial class D3D11Backend
             DrawShaderEnd();
         }
     }
-
-    private void DrawChromaV1Rect(uint numRtv, void** rtvs, void** srvs, HvRdpRect rect, uint surfW, uint surfH, uint alignedWidth, uint pass, uint auxiliaryHeight)
-    {
-        if (rect.IsEmpty)
-            return;
-        try
-        {
-            DrawShaderBegin(_psAvc444ChromaV1, numRtv, rtvs, 2, srvs, surfW, surfH);
-            // 顶点着色器只绘制本次更新区域。像素着色器以整张表面为原点读取
-            // 16 行一组的色度数据，局部矩形不能改变组内的行号。
-            BindSampling(surfW, surfH, alignedWidth, pass, auxiliaryHeight);
-            DrawShaderQuad(rect, surfW, surfH, alignedWidth, pass);
-        }
-        finally
-        {
-            DrawShaderEnd();
-        }
-    }
 }

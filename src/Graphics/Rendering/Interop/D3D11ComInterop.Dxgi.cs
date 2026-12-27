@@ -355,8 +355,14 @@ internal static unsafe partial class D3D11ComInterop
             if (Failed(VideoDevice_GetVideoDecoderConfigCount(video, desc, out uint count)) || count is 0 or > int.MaxValue)
                 return false;
             configCount = (int)count;
-            if (!HasReadableConfig(video, desc, count) ||
-                Failed(QueryInterface(d3dDevice, IID_ID3D11VideoDevice1, out video1)) || video1 == null)
+            if (!HasReadableConfig(video, desc, count))
+                return false;
+
+            const int E_NOINTERFACE = unchecked((int)0x80004002);
+            int v1Hr = QueryInterface(d3dDevice, IID_ID3D11VideoDevice1, out video1);
+            if (v1Hr == E_NOINTERFACE)
+                return width <= 4096 && height <= 2304;
+            if (Failed(v1Hr) || video1 == null)
                 return false;
 
             DXGI_RATIONAL rate = new() { Numerator = 60, Denominator = 1 };

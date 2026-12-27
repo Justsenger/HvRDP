@@ -23,9 +23,6 @@ internal sealed unsafe partial class D3D11Backend
     private void* _vsQuad;
     private void* _psSolidFill;
     private void* _psAvc420;
-    private void* _psAvc444Luma;
-    private void* _psAvc444ChromaV1;
-    private void* _psAvc444ChromaV2;
     private void* _psAvc444ToBgra;
     private void* _rsNone;
     private void* _paramsCb;
@@ -41,28 +38,24 @@ internal sealed unsafe partial class D3D11Backend
     private readonly Func<int>? _readDeviceStatus;
     private long _deviceGeneration;
 
-    // All transitions run under the pipeline lock. Only the last two losses can
-    // contribute to the next storm. A long sleep ages them out automatically.
+    // All transitions run under the pipeline lock. Up to two losses inside a
+    // rolling 60s window rebuild in place. A third loss inside 60s or any failed
+    // rebuild locks the session monotonically to CPU software rendering.
     internal sealed class RecoveryPolicy(Func<long> nowMs)
     {
         private const int WindowMs = 60_000;
-        private long? _older, _latest, _restoredAt;
-        private long? _retryAt;
-        private int _backoffMs;
+        private long? _older, _latest;
+        private bool _cpuLocked;
 
-        internal int RetryDelayMs => _retryAt is long deadline
-            ? (int)Math.Clamp(deadline - nowMs(), 0, _backoffMs)
-            : Timeout.Infinite;
+        internal bool IsCpuLocked => _cpuLocked;
 
         internal bool AllowRebuild()
         {
-            if (_retryAt.HasValue) return false;
+            if (_cpuLocked) return false;
             long now = nowMs();
-            if ((_latest ?? _restoredAt) is long last && now - last >= WindowMs)
-                _backoffMs = 0;
             if (_older is long first && now - first < WindowMs)
             {
-                BackOff();
+                LockCpu();
                 return false;
             }
             _older = _latest;
@@ -70,18 +63,10 @@ internal sealed unsafe partial class D3D11Backend
             return true;
         }
 
-        internal void BackOff()
+        internal void LockCpu()
         {
-            _backoffMs = _backoffMs == 0 ? 120_000 : Math.Min(900_000, _backoffMs * 2);
-            _retryAt = nowMs() + _backoffMs;
+            _cpuLocked = true;
             _older = _latest = null;
-        }
-
-        internal void Restored()
-        {
-            _retryAt = null;
-            _older = _latest = null;
-            _restoredAt = nowMs();
         }
     }
 
@@ -95,7 +80,6 @@ internal sealed unsafe partial class D3D11Backend
     internal bool IsHardwareD3D11 => _isHardwareD3D11;
     internal long CandidateLuid => _adapterLuid;
     internal long AdapterLuid => _isHardwareD3D11 ? _adapterLuid : 0;
-    internal int RetryDelayMs => _recovery.RetryDelayMs;
     internal long DeviceGeneration => Volatile.Read(ref _deviceGeneration);
     internal int DeviceLossCount => _deviceLosses;
 
@@ -141,20 +125,7 @@ internal sealed unsafe partial class D3D11Backend
         _deviceLosses++;
         if (!_recovery.AllowRebuild()) return false;
         if (TryInitD3D11()) return true;
-        _recovery.BackOff();
-        return false;
-    }
-
-    // A successful probe remains invisible to the active CPU connection.
-    internal bool TryStageDevice()
-    {
-        if (RetryDelayMs != 0 || _dev != null) return false;
-        if (TryInitD3D11())
-        {
-            _recovery.Restored();
-            return true;
-        }
-        _recovery.BackOff();
+        _recovery.LockCpu();
         return false;
     }
 
@@ -321,9 +292,6 @@ internal sealed unsafe partial class D3D11Backend
             Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsScaleBgra, out _psScaleBgra)) ||
             Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsSolidFill, out _psSolidFill)) ||
             Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc420, out _psAvc420)) ||
-            Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc444Luma, out _psAvc444Luma)) ||
-            Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ChromaV1, out _psAvc444ChromaV1)) ||
-            Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ChromaV2, out _psAvc444ChromaV2)) ||
             Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ToBgra, out _psAvc444ToBgra)))
             return hr;
 
@@ -378,9 +346,6 @@ internal sealed unsafe partial class D3D11Backend
         SafeRelease(ref _samplingCb);
         SafeRelease(ref _rsNone);
         SafeRelease(ref _psAvc444ToBgra);
-        SafeRelease(ref _psAvc444ChromaV2);
-        SafeRelease(ref _psAvc444ChromaV1);
-        SafeRelease(ref _psAvc444Luma);
         SafeRelease(ref _psAvc420);
         SafeRelease(ref _psScaleBgra);
         SafeRelease(ref _psSolidFill);

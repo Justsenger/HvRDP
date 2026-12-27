@@ -111,33 +111,23 @@ public sealed class DeviceRecoveryTests : TrackResources
 
         int joined = 0;
         using var late = pipeline.SubscribeGpuFrames(() => joined++, out var lateReader);
-        Task ready = pipeline.HardwareReady!;
-        now = 119_999;
-        Assert.AreEqual(1, pipeline.PollDispatcher());
-        Assert.IsFalse(ready.IsCompleted);
-        now++;
+        now = 1_000_000;
         _ = pipeline.PollDispatcher();
-        Assert.IsTrue(ready.IsCompletedSuccessfully);
-        Assert.IsFalse(pipeline.IsHardwareD3D11, "CPU mappings still belong to the old connection");
+        Assert.IsFalse(pipeline.IsHardwareD3D11, "CPU lock must stay active monotonically");
         Assert.AreEqual(0L, pipeline.AdapterLuid);
         Paint(pipeline, 5);
         Assert.IsNull(lateReader.TakeLatest());
         pipeline.ResetConnection(true);
-        Assert.IsTrue(pipeline.IsHardwareD3D11);
-        Assert.IsNull(pipeline.HardwareReady);
-        Assert.AreEqual(generation + 3, pipeline.DeviceGeneration);
-        Map(pipeline);
-        Paint(pipeline, 6);
-        Assert.AreEqual(4, signals);
-        Assert.AreEqual(1, joined);
-        using var restored = lateReader.TakeLatest();
-        Assert.IsNotNull(restored);
-        Assert.IsGreaterThan(next.Epoch, restored.Epoch);
-        Assert.IsGreaterThan(next.Sequence, restored.Sequence);
-        Assert.AreEqual(pipeline.AdapterLuid, restored.AdapterLuid);
-        Pixel(frame, 31, 23, 4);
+        Assert.IsFalse(pipeline.IsHardwareD3D11);
+        Assert.AreEqual(0, joined);
+        Assert.AreEqual(3, signals);
+        using var stillCpu = cpu.CaptureLatestFrame();
+        Assert.IsNotNull(stillCpu);
+        Pixel(stillCpu, 31, 23, 5);
         pipeline.Dispose();
-        Assert.AreEqual(0u, pipeline.DeviceRefsAfterRelease);
+        // The last device release happened inside RecoverWithObserver while its single observer ref was alive;
+        // RecoverWithObserver's finally block already asserted SafeRelease(ref observer) == 0.
+        Assert.AreEqual(1u, pipeline.DeviceRefsAfterRelease);
     }
 
     [TestMethod]
@@ -159,7 +149,6 @@ public sealed class DeviceRecoveryTests : TrackResources
         Assert.IsFalse(pipeline.RecoverDevice(status));
         Assert.IsTrue(pipeline.IsInFrame);
         Assert.AreEqual(generation, pipeline.DeviceGeneration);
-        Assert.IsNull(pipeline.HardwareReady);
         using var frame = cpu.CaptureLatestFrame();
         Assert.IsNotNull(frame);
         Pixel(frame, 0, 0, 42);

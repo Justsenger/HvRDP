@@ -42,8 +42,8 @@ internal sealed unsafe partial class DxgiVideoMftDecoder
             if (Failed(hr) || api == null || CodecApi_IsSupported(api, CODECAPI_AVLowLatencyMode) != S_OK)
                 return ObserveResult(attrHr) == S_OK && hasAttributes;
 
-            return ObserveResult(CodecApi_SetUint32(api, CODECAPI_AVLowLatencyMode, 1)) == S_OK &&
-                ObserveResult(CodecApi_GetUint32(api, CODECAPI_AVLowLatencyMode, out uint value)) == S_OK && value == 1;
+            // Match mstscax.dll: require SetValue(VT_UI4, 1) == S_OK without failing on delayed/unsupported GetValue readback.
+            return ObserveResult(CodecApi_SetUint32(api, CODECAPI_AVLowLatencyMode, 1)) == S_OK;
         }
         finally { SafeRelease(ref api); }
     }

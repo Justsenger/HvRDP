@@ -49,12 +49,7 @@ internal sealed partial class SessionRuntime
         var outboundTask = RunOutboundLoopAsync(run);
         var dispatcherTask = RunDispatcherLoopAsync(run.Lifetime.Token);
 
-        // A cooldown probe may request a fresh handshake. No timer thread or
-        // fourth producer is needed: the dispatcher probes on the receive worker.
-        Task? hardwareReady = Graphics.Current?.HardwareReady;
-        Task completed = hardwareReady is null
-            ? await Task.WhenAny(inboundTask, outboundTask, dispatcherTask).ConfigureAwait(false)
-            : await Task.WhenAny(inboundTask, outboundTask, dispatcherTask, hardwareReady).ConfigureAwait(false);
+        Task completed = await Task.WhenAny(inboundTask, outboundTask, dispatcherTask).ConfigureAwait(false);
         run.Cancel();
         SignalSessionStopCore();
 
@@ -77,14 +72,8 @@ internal sealed partial class SessionRuntime
             await inboundTask.ConfigureAwait(false);
             throw;
         }
-        catch (IOException) when (completed == hardwareReady)
-        {
-            // The controlled shutdown aborted a pending transport read.
-        }
-
         if (Volatile.Read(ref _backgroundFatalException) is { } fatal) throw fatal;
         if (run.QualityChanged) return ReconnectReason.QualityChanged;
-        if (completed == hardwareReady) return ReconnectReason.GraphicsDeviceLost;
         await completed.ConfigureAwait(false);
 
         if (completed == inboundTask && await inboundTask.ConfigureAwait(false) &&

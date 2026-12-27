@@ -15,7 +15,6 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
     private readonly Func<long> _nowMs;
     private bool _disposed;
     private int _firstDeviceLoss;
-    private TaskCompletionSource? _hardwareReady;
 
     private readonly NsCodecDecoder _nsCodec = new();
     private volatile bool _activeHevc;
@@ -47,11 +46,6 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
         _publisher = new(_lock, _store, _backend, compositor, signalDispatcher, onGpuOutputDimensionsReady);
     }
 
-    internal Task? HardwareReady
-    {
-        get { lock (_lock) return _hardwareReady?.Task; }
-    }
-
     internal int PollDispatcher()
     {
         ulong now = (ulong)_nowMs();
@@ -68,12 +62,6 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
                     ObserveDeviceLoss(status);
                     throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, $"D3D11 device lost (0x{status:X8}).");
                 }
-            }
-            else if (_hardwareReady is { } ready)
-            {
-                if (_backend.TryStageDevice()) ready.TrySetResult();
-                int delay = _backend.RetryDelayMs;
-                if (delay >= 0) wait = Math.Min(wait, delay);
             }
         }
         int resize = GetResizeGateWaitTimeoutMs(now);
@@ -120,8 +108,6 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
             lossCount = _backend.DeviceLossCount;
             if (recreated)
                 ActivateDevice();
-            else
-                _hardwareReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
         IHvRdpDiagnosticSink.Report(
             _diagnostics,
@@ -136,7 +122,6 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
     private void ActivateDevice()
     {
         _publisher.ResetDevice(_backend.CandidateLuid);
-        _hardwareReady = null;
         _backend.Resume();
     }
 
@@ -200,8 +185,6 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
             _activeFrameId = _totalFramesDecoded = 0;
             _store.SetOutput(0, 0);
             _publisher.ResetConnection(keepLastFrame);
-            if (!_disposed && _hardwareReady is { } ready && (ready.Task.IsCompletedSuccessfully || _backend.TryStageDevice()))
-                ActivateDevice();
         }
     }
 
@@ -211,7 +194,6 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            _hardwareReady = null;
             _publisher.Dispose();
             _store.Dispose();
             _softwareCodecs?.Dispose();

@@ -107,7 +107,7 @@ public sealed unsafe class AdapterSelectionTests
     private enum ProbeCase
     {
         Ready, RenderOnly, NoProfile, NoFormat, FormatError, CountError, ZeroCount, Overflow,
-        Unreadable, NoCapsInterface, CapsError, NonRealtime, RequiresDownsampling, Unsupported
+        Unreadable, NoCapsInterface, Wddm13NoInterface, CapsError, NonRealtime, RequiresDownsampling, Unsupported
     }
 
     private struct ProbeDevice
@@ -139,8 +139,8 @@ public sealed unsafe class AdapterSelectionTests
             bool ok = CheckDecoderSupport(&device, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, 7680, 4320, out int count, out uint caps);
             string message = scenario.ToString();
             bool readsConfig = scenario is ProbeCase.Ready or ProbeCase.Unreadable or ProbeCase.NoCapsInterface
-                or ProbeCase.CapsError or ProbeCase.NonRealtime or ProbeCase.RequiresDownsampling or ProbeCase.Unsupported;
-            bool readsCaps = readsConfig && scenario is not (ProbeCase.Unreadable or ProbeCase.NoCapsInterface);
+                or ProbeCase.Wddm13NoInterface or ProbeCase.CapsError or ProbeCase.NonRealtime or ProbeCase.RequiresDownsampling or ProbeCase.Unsupported;
+            bool readsCaps = readsConfig && scenario is not (ProbeCase.Unreadable or ProbeCase.NoCapsInterface or ProbeCase.Wddm13NoInterface);
             Assert.AreEqual(scenario == ProbeCase.Ready, ok, message);
             Assert.AreEqual(readsConfig ? 2 : 0, count, message);
             Assert.AreEqual(readsConfig ? 2 : 0, device.ConfigReads, message);
@@ -153,13 +153,27 @@ public sealed unsafe class AdapterSelectionTests
             Assert.AreEqual(expectedCaps, caps, message);
             Assert.AreEqual(1u, device.References, message);
         }
+
+        // Legacy WDDM 1.3 hosts return E_NOINTERFACE for ID3D11VideoDevice1; allow <= 4096x2304 once config is readable.
+        ProbeDevice legacy = new() { Table = table, Scenario = ProbeCase.Wddm13NoInterface, References = 1 };
+        Assert.IsTrue(CheckDecoderSupport(&legacy, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, 4096, 2304, out int legacyCount, out uint legacyCaps));
+        Assert.AreEqual(2, legacyCount);
+        Assert.AreEqual(0u, legacyCaps);
+        Assert.AreEqual(1u, legacy.References);
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int Query(ProbeDevice* d, Guid* iid, void** result)
     {
-        if (*iid != IID_ID3D11VideoDevice && (*iid != IID_ID3D11VideoDevice1 || d->Scenario == ProbeCase.NoCapsInterface))
+        if (*iid == IID_ID3D11VideoDevice1)
+        {
+            if (d->Scenario == ProbeCase.NoCapsInterface) return E_FAIL;
+            if (d->Scenario == ProbeCase.Wddm13NoInterface) return unchecked((int)0x80004002);
+        }
+        else if (*iid != IID_ID3D11VideoDevice)
+        {
             return E_FAIL;
+        }
         d->References++;
         *result = d;
         return S_OK;
@@ -189,15 +203,16 @@ public sealed unsafe class AdapterSelectionTests
             *profile == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN ? S_OK : E_FAIL;
     }
 
-    private static bool Matches(D3D11_VIDEO_DECODER_DESC* desc) =>
-        desc->Guid == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN && desc->SampleWidth == 7680 &&
-        desc->SampleHeight == 4320 && desc->OutputFormat == DXGI_FORMAT_NV12;
+    private static bool Matches(ProbeDevice* d, D3D11_VIDEO_DECODER_DESC* desc) =>
+        desc->Guid == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN && desc->OutputFormat == DXGI_FORMAT_NV12 &&
+        ((desc->SampleWidth == 7680 && desc->SampleHeight == 4320) ||
+         (d->Scenario == ProbeCase.Wddm13NoInterface && desc->SampleWidth == 4096 && desc->SampleHeight == 2304));
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int Count(ProbeDevice* d, D3D11_VIDEO_DECODER_DESC* desc, uint* count)
     {
         *count = d->Scenario switch { ProbeCase.ZeroCount => 0, ProbeCase.Overflow => uint.MaxValue, _ => 2 };
-        return Matches(desc) && d->Scenario != ProbeCase.CountError ? S_OK : E_FAIL;
+        return Matches(d, desc) && d->Scenario != ProbeCase.CountError ? S_OK : E_FAIL;
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
@@ -205,7 +220,7 @@ public sealed unsafe class AdapterSelectionTests
     {
         d->ConfigReads++;
         *config = default;
-        return Matches(desc) && index == 1 && d->Scenario != ProbeCase.Unreadable ? S_OK : E_FAIL;
+        return Matches(d, desc) && index == 1 && d->Scenario != ProbeCase.Unreadable ? S_OK : E_FAIL;
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
