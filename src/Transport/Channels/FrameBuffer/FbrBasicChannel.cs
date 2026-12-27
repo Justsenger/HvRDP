@@ -17,6 +17,7 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
     private const string GlobalFbrObjectPrefix = @"Global\Microsoft::Windows::RDS::FBR-";
 
     private const uint TokenQuery = 0x0008;
+    private const int TokenUserInfoClass = 1;
     private const int TokenGroupsInfoClass = 2;
     private const uint SeGroupLogonId = 0xC0000000u;
     private const int SecurityMaxSidSize = 68;
@@ -292,55 +293,112 @@ internal sealed unsafe partial class FbrBasicChannel : ISingleInstanceChannel, I
 
         try
         {
-            _ = GetTokenInformation(hToken, TokenGroupsInfoClass, null, 0, out uint needed);
-            if (needed == 0 || needed > 1024 * 1024)
-                throw new HvRdpProtocolException(HvRdpErrorCode.FbrSharedMemoryFailed, "GetTokenInformation(TokenGroups) returned invalid size.");
-
-            byte[] buf = new byte[needed];
-            fixed (byte* pBuf = buf)
-            {
-                if (!GetTokenInformation(hToken, TokenGroupsInfoClass, pBuf, needed, out _))
-                {
-                    int err = Marshal.GetLastWin32Error();
-                    throw new HvRdpProtocolException(HvRdpErrorCode.FbrSharedMemoryFailed, $"GetTokenInformation(TokenGroups) failed (Win32 error {err}).");
-                }
-
-                uint groupCount = *(uint*)pBuf;
-                // TOKEN_GROUPS: DWORD GroupCount followed by pointer-aligned SID_AND_ATTRIBUTES[]
-                int arrayOffset = IntPtr.Size;
-                var groups = (SID_AND_ATTRIBUTES*)(pBuf + arrayOffset);
-                long maxPossible = (buf.Length - arrayOffset) / sizeof(SID_AND_ATTRIBUTES);
-                if (groupCount > maxPossible)
-                    groupCount = (uint)maxPossible;
-
-                for (uint i = 0; i < groupCount; i++)
-                {
-                    if ((groups[i].Attributes & SeGroupLogonId) == SeGroupLogonId &&
-                        groups[i].Sid != 0 &&
-                        IsValidSid(groups[i].Sid))
-                    {
-                        uint sidLen = GetLengthSid(groups[i].Sid);
-                        if (sidLen is 0 or > SecurityMaxSidSize)
-                            break;
-
-                        uint totalLen = 14u + sidLen;
-                        byte[] hello = new byte[totalLen];
-                        BinaryPrimitives.WriteUInt32LittleEndian(hello.AsSpan(0, 4), totalLen);
-                        BinaryPrimitives.WriteUInt32LittleEndian(hello.AsSpan(4, 4), 1u); // msgType = 1 (Hello)
-                        hello[8] = 0;
-                        BinaryPrimitives.WriteUInt32LittleEndian(hello.AsSpan(9, 4), sidLen);
-                        new ReadOnlySpan<byte>((void*)groups[i].Sid, (int)sidLen).CopyTo(hello.AsSpan(13));
-                        hello[13 + (int)sidLen] = 0;
-                        return hello;
-                    }
-                }
-            }
-
-            throw new HvRdpProtocolException(HvRdpErrorCode.FbrSharedMemoryFailed, "Current process token does not contain a valid SE_GROUP_LOGON_ID SID.");
+            return BuildClientSidHelloPduFromToken(hToken, includeLogonSid: true);
         }
         finally
         {
             _ = CloseHandle(hToken);
+        }
+    }
+
+    internal static byte[] BuildClientSidHelloPduFromToken(nint hToken, bool includeLogonSid)
+    {
+        // Interactive user sessions have a SE_GROUP_LOGON_ID SID (S-1-5-5-x-y).
+        // Non-interactive Session 0 services (such as LocalSystem / SYSTEM_LUID 0x3e7) do not carry
+        // SE_GROUP_LOGON_ID in TokenGroups; rdpcore.dll (CRdpFbrProtocol::HandleClientHello &
+        // CFbrProcessor::AddSidToObjectsSecurityDescriptor) only validates IsValidSid and grants the
+        // submitted SID an ACE on the Global\Microsoft::Windows::RDS::FBR-<guid> objects, so falling
+        // back to TokenUser (e.g., S-1-5-18) enables Basic Session video under Windows Services.
+        if (includeLogonSid && TryReadLogonSid(hToken, out byte[] logonSid))
+            return BuildHelloPduFromSid(logonSid);
+
+        if (TryReadTokenUserSid(hToken, out byte[] userSid))
+            return BuildHelloPduFromSid(userSid);
+
+        throw new HvRdpProtocolException(HvRdpErrorCode.FbrSharedMemoryFailed,
+            "Current process token does not contain a valid SE_GROUP_LOGON_ID or TokenUser SID.");
+    }
+
+    internal static byte[] BuildHelloPduFromSid(ReadOnlySpan<byte> sidBytes)
+    {
+        if (sidBytes.Length is 0 or > SecurityMaxSidSize)
+            throw new HvRdpProtocolException(HvRdpErrorCode.FbrSharedMemoryFailed, $"Invalid SID length {sidBytes.Length} for FBR Hello PDU.");
+
+        uint sidLen = (uint)sidBytes.Length;
+        uint totalLen = 14u + sidLen;
+        byte[] hello = new byte[totalLen];
+        BinaryPrimitives.WriteUInt32LittleEndian(hello.AsSpan(0, 4), totalLen);
+        BinaryPrimitives.WriteUInt32LittleEndian(hello.AsSpan(4, 4), 1u); // msgType = 1 (Hello)
+        hello[8] = 0;
+        BinaryPrimitives.WriteUInt32LittleEndian(hello.AsSpan(9, 4), sidLen);
+        sidBytes.CopyTo(hello.AsSpan(13));
+        hello[13 + (int)sidLen] = 0;
+        return hello;
+    }
+
+    private static bool TryReadLogonSid(nint hToken, out byte[] sidBytes)
+    {
+        sidBytes = [];
+        _ = GetTokenInformation(hToken, TokenGroupsInfoClass, null, 0, out uint needed);
+        if (needed == 0 || needed > 1024 * 1024)
+            return false;
+
+        byte[] buf = new byte[needed];
+        fixed (byte* pBuf = buf)
+        {
+            if (!GetTokenInformation(hToken, TokenGroupsInfoClass, pBuf, needed, out _))
+                return false;
+
+            uint groupCount = *(uint*)pBuf;
+            // TOKEN_GROUPS: DWORD GroupCount followed by pointer-aligned SID_AND_ATTRIBUTES[]
+            int arrayOffset = IntPtr.Size;
+            var groups = (SID_AND_ATTRIBUTES*)(pBuf + arrayOffset);
+            long maxPossible = (buf.Length - arrayOffset) / sizeof(SID_AND_ATTRIBUTES);
+            if (groupCount > maxPossible)
+                groupCount = (uint)maxPossible;
+
+            for (uint i = 0; i < groupCount; i++)
+            {
+                if ((groups[i].Attributes & SeGroupLogonId) == SeGroupLogonId &&
+                    groups[i].Sid != 0 &&
+                    IsValidSid(groups[i].Sid))
+                {
+                    uint sidLen = GetLengthSid(groups[i].Sid);
+                    if (sidLen is 0 or > SecurityMaxSidSize)
+                        break;
+
+                    sidBytes = new ReadOnlySpan<byte>((void*)groups[i].Sid, (int)sidLen).ToArray();
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryReadTokenUserSid(nint hToken, out byte[] sidBytes)
+    {
+        sidBytes = [];
+        _ = GetTokenInformation(hToken, TokenUserInfoClass, null, 0, out uint needed);
+        if (needed < (uint)sizeof(SID_AND_ATTRIBUTES) || needed > 64 * 1024)
+            return false;
+
+        byte[] buf = new byte[needed];
+        fixed (byte* pBuf = buf)
+        {
+            if (!GetTokenInformation(hToken, TokenUserInfoClass, pBuf, needed, out _))
+                return false;
+
+            var user = (SID_AND_ATTRIBUTES*)pBuf;
+            if (user->Sid == 0 || !IsValidSid(user->Sid))
+                return false;
+
+            uint sidLen = GetLengthSid(user->Sid);
+            if (sidLen is 0 or > SecurityMaxSidSize)
+                return false;
+
+            sidBytes = new ReadOnlySpan<byte>((void*)user->Sid, (int)sidLen).ToArray();
+            return true;
         }
     }
 

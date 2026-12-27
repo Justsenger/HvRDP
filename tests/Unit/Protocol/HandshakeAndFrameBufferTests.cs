@@ -425,6 +425,47 @@ public sealed unsafe partial class HandshakeAndFrameBufferTests
         }
     }
 
+    [LibraryImport("advapi32.dll", EntryPoint = "OpenProcessToken", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetCurrentProcess")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint GetCurrentProcess();
+
+    [TestMethod]
+    public void FbrBasicChannel_HelloPduSupportsLocalSystemSidAndTokenUserFallback()
+    {
+        // S-1-5-18 (NT AUTHORITY\SYSTEM) binary SID: rev=1, subAuthCount=1, auth=5, subAuth[0]=18
+        byte[] localSystemSid = [0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x12, 0x00, 0x00, 0x00];
+        byte[] hello = FbrBasicChannel.BuildHelloPduFromSid(localSystemSid);
+        Assert.AreEqual(14 + localSystemSid.Length, hello.Length);
+        Assert.AreEqual((uint)hello.Length, BinaryPrimitives.ReadUInt32LittleEndian(hello.AsSpan(0, 4)));
+        Assert.AreEqual(1u, BinaryPrimitives.ReadUInt32LittleEndian(hello.AsSpan(4, 4)));
+        Assert.AreEqual((byte)0, hello[8]);
+        Assert.AreEqual((uint)localSystemSid.Length, BinaryPrimitives.ReadUInt32LittleEndian(hello.AsSpan(9, 4)));
+        CollectionAssert.AreEqual(localSystemSid, hello.AsSpan(13, localSystemSid.Length).ToArray());
+        Assert.AreEqual((byte)0, hello[^1]);
+
+        // Verify TokenUser fallback path when SE_GROUP_LOGON_ID is absent (Session 0 LocalSystem service)
+        Assert.IsTrue(OpenProcessToken(GetCurrentProcess(), 0x0008u, out nint hToken));
+        try
+        {
+            byte[] fallbackHello = FbrBasicChannel.BuildClientSidHelloPduFromToken(hToken, includeLogonSid: false);
+            Assert.IsGreaterThanOrEqualTo(22, fallbackHello.Length);
+            Assert.AreEqual((uint)fallbackHello.Length, BinaryPrimitives.ReadUInt32LittleEndian(fallbackHello.AsSpan(0, 4)));
+            Assert.AreEqual(1u, BinaryPrimitives.ReadUInt32LittleEndian(fallbackHello.AsSpan(4, 4)));
+            uint sidLen = BinaryPrimitives.ReadUInt32LittleEndian(fallbackHello.AsSpan(9, 4));
+            Assert.AreEqual((uint)(fallbackHello.Length - 14), sidLen);
+            Assert.AreEqual((byte)1, fallbackHello[13], "Valid Windows SID revision must be 1.");
+        }
+        finally
+        {
+            _ = CloseHandle(hToken);
+        }
+    }
+
     private sealed class TestDynamicChannelListener(string name) : IDynamicChannelListener, IDynamicChannelInstance
     {
         public string ChannelName { get; } = name;
