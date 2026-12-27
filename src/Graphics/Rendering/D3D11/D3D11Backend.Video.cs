@@ -21,6 +21,8 @@ internal sealed unsafe partial class D3D11Backend
 
     internal void DecodeAvc420(GfxSurface s, ReadOnlySpan<HvRdpRect> regionRects, ReadOnlySpan<byte> annexB)
     {
+        // AVC420 复用主纹理，后续单独的辅助更新不能再引用上一幅 AVC444 主图。
+        s.SharedV1Stream = null;
         s.MainDecoder ??= new DxgiVideoMftDecoder();
         int dec = s.MainDecoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.MainNv12, (uint)s.Width, (uint)s.Height, annexB);
         VerifyDecodeResult(s.MainDecoder, dec, RdpgfxCodecIds.Avc420, s);
@@ -61,7 +63,8 @@ internal sealed unsafe partial class D3D11Backend
             int mh = Math.Min(s.Height, (int)s.HevcNv12.Height);
 
             DrawShaderBegin(_psAvc420, 1, &rtv, 2, srvs, (uint)s.Width, (uint)s.Height);
-            BindSampling((uint)s.Width, (uint)s.Height, 0, 0);
+            // 共用 420 着色器。HEVC 保留原来的整数截断，AVC 使用最近整数。
+            BindSampling((uint)s.Width, (uint)s.Height, 0, 1);
             for (int i = 0; i < regionRects.Length; i++)
             {
                 if (!CheckedRect.TryClamp(regionRects[i].Left, regionRects[i].Top, regionRects[i].Right, regionRects[i].Bottom, mw, mh, out HvRdpRect cr))
@@ -77,8 +80,7 @@ internal sealed unsafe partial class D3D11Backend
         return painted;
     }
 
-    // 实测 AVC444 v1 的两路更新可共用一条 H.264 参考帧序列。首个辅助包
-    // 只有非 IDR 切片时，空解码器既没有参数集也没有历史参考帧。
+    // 仅保留旧字节扫描入口，解码器选择不再检查首个 NAL。
     internal static bool ContinuesPrimarySequence(ReadOnlySpan<byte> payload)
     {
         while (payload.Length >= 5)
@@ -97,143 +99,120 @@ internal sealed unsafe partial class D3D11Backend
         return false;
     }
 
+    // 旧管线的兼容入口。两个版本都在同一表面上使用一条有序的 H.264 序列。
     internal static bool SharedAuxiliary(ref bool? shared, bool isV2, bool hasMain, ReadOnlySpan<byte> stream)
     {
-        if (isV2) return false;
-        return shared ??= hasMain && ContinuesPrimarySequence(stream);
+        shared = true;
+        return true;
     }
 
     internal static uint AuxiliaryWidth(uint surfaceWidth, uint textureWidth) =>
-        Math.Min((surfaceWidth + 15u) & ~15u, textureWidth);
+        AuxiliaryWidth(surfaceWidth, textureWidth, isV2: false);
+
+    internal static uint AuxiliaryWidth(uint surfaceWidth, uint textureWidth, bool isV2)
+    {
+        uint mask = isV2 ? 31u : 15u;
+        return Math.Min((surfaceWidth + mask) & ~mask, textureWidth);
+    }
 
     internal void DecodeAvc444(GfxSurface s, bool isV2, byte lc,
         ReadOnlySpan<HvRdpRect> rects0, ReadOnlySpan<byte> stream0,
         ReadOnlySpan<HvRdpRect> rects1, ReadOnlySpan<byte> stream1)
     {
-        if (!EnsureSurfaceYuv444Locked(s)) return;
-        int decMain = 0;
-        int decAux = 0;
+        bool dual = lc is 0 or 3;
+        bool sendMain = (dual || lc == 1) && !stream0.IsEmpty;
+        ReadOnlySpan<byte> auxiliary = dual ? stream1 : stream0;
+        bool sendAux = (dual || lc == 2) && !auxiliary.IsEmpty;
+        if (!sendMain && !sendAux) return;
 
-        ushort avc444CodecId = isV2 ? RdpgfxCodecIds.Avc444V2 : RdpgfxCodecIds.Avc444;
-        if (lc is 0 or 1 && !stream0.IsEmpty)
+        ushort codec = isV2 ? RdpgfxCodecIds.Avc444V2 : RdpgfxCodecIds.Avc444;
+        if (!EnsureSurfaceYuv444Locked(s))
         {
-            s.MainDecoder ??= new DxgiVideoMftDecoder();
-            decMain = s.MainDecoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.MainNv12, (uint)s.Width, (uint)s.Height, stream0);
-            VerifyDecodeResult(s.MainDecoder, decMain, avc444CodecId, s);
+            // 创建接口只返回布尔值。保留实际设备错误，不伪造创建纹理的 HRESULT。
+            int status = DeviceStatus;
+            IHvRdpDiagnosticSink.Report(_diagnostics, HvRdpDiagnosticKind.VideoDecoderFailed,
+                HvRdpDiagnosticSeverity.Warning, state: codec,
+                value: ((long)s.Width << 32) | (uint)s.Height, hresult: status);
+            var failure = new DxgiVideoMftDecoder.VideoDecodeFailure(status < 0 ? status : null, VideoCodecMask.H264);
+            throw new HvRdpProtocolException(HvRdpErrorCode.CodecError, "Unable to create AVC444 render targets.", failure);
         }
 
-        ReadOnlySpan<HvRdpRect> auxRects = lc == 0 ? rects1 : rects0;
-        ReadOnlySpan<byte> auxStream = lc == 0 ? stream1 : stream0;
-        if (lc is 0 or 2 && !auxStream.IsEmpty)
+        // 辅流可以先到。只共享解码历史，输出必须各自持有独立 NV12。
+        var decoder = s.MainDecoder ??= new DxgiVideoMftDecoder();
+        uint codedWidth = AuxiliaryWidth((uint)s.Width, uint.MaxValue, isV2);
+        // 兼容字段记录可供辅流使用的主图版本。true 为 v1，false 为 v2，null 为无主图。
+        // 即使解码器仍持有参考帧，跨版本或主图未出帧也不能沿用之前的输出。
+        ref bool? mainIsV1 = ref s.SharedV1Stream;
+        bool isV1 = !isV2;
+        if (sendMain || mainIsV1 != isV1)
+            mainIsV1 = null;
+
+        if (sendMain)
         {
-            // 只共享解码历史。两份 NV12 输出保持独立，避免同一更新内互相覆盖。
-            var decoder = SharedAuxiliary(ref s.SharedV1Stream, isV2, s.MainDecoder != null, auxStream)
-                ? s.MainDecoder!
-                : (s.AuxDecoder ??= new DxgiVideoMftDecoder());
-            decAux = decoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.AuxNv12, (uint)s.Width, (uint)s.Height, auxStream);
-            VerifyDecodeResult(decoder, decAux, avc444CodecId, s);
+            int result = decoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.MainNv12, codedWidth, (uint)s.Height, stream0);
+            VerifyDecodeResult(decoder, result, codec, s);
+            if (result > 0 && HasPlanes(in s.MainNv12))
+                mainIsV1 = isV1;
         }
 
-        bool haveMain = decMain > 0 && s.MainNv12.SrvY != null && s.MainNv12.SrvUV != null;
-        bool haveAux = decAux > 0 && s.AuxNv12.SrvY != null && s.AuxNv12.SrvUV != null;
-
-        if (haveMain && !rects0.IsEmpty)
+        bool haveAux = false;
+        if (sendAux)
         {
-            void** rtvs = stackalloc void*[3] { s.RtvY444, s.RtvU444, s.RtvV444 };
-            void** srvs = stackalloc void*[2] { s.MainNv12.SrvY, s.MainNv12.SrvUV };
-            int mw = Math.Min(s.Width, (int)s.MainNv12.Width);
-            int mh = Math.Min(s.Height, (int)s.MainNv12.Height);
-
-            DrawShaderBegin(_psAvc444Luma, 3, rtvs, 2, srvs, (uint)s.Width, (uint)s.Height);
-            BindSampling((uint)s.Width, (uint)s.Height, 0, 0);
-            for (int i = 0; i < rects0.Length; i++)
-            {
-                if (CheckedRect.TryClamp(rects0[i].Left, rects0[i].Top, rects0[i].Right, rects0[i].Bottom, mw, mh, out HvRdpRect cr))
-                    DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
-            }
-            DrawShaderEnd();
+            int result = decoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.AuxNv12, codedWidth, (uint)s.Height, auxiliary);
+            VerifyDecodeResult(decoder, result, codec, s);
+            haveAux = result > 0 && HasPlanes(in s.AuxNv12);
         }
 
-        if (haveAux && !auxRects.IsEmpty)
+        if (!mainIsV1.HasValue || !HasPlanes(in s.MainNv12)) return;
+
+        uint width = Math.Min((uint)s.Width, s.MainNv12.Width);
+        uint height = Math.Min((uint)s.Height, s.MainNv12.Height);
+        ReadOnlySpan<HvRdpRect> auxRects = dual ? rects1 : rects0;
+        if (!haveAux || auxRects.IsEmpty)
         {
-            // Inverse averaging reads the other three samples of a 2x2 cell.
-            // If a cell straddles a dirty edge, finish the main image before
-            // replacing its chroma. Only paint the exact auxiliary rectangles.
-            if (haveMain)
-            {
-                foreach (var r in auxRects)
-                {
-                    if (((r.Left | r.Top | r.Right | r.Bottom) & 1) == 0) continue;
-                    DrawAvc444Bgra(s, rects0, []);
-                    haveMain = false;
-                    break;
-                }
-            }
-            void** rtvs2 = stackalloc void*[2] { s.RtvU444, s.RtvV444 };
-            void** srvs2 = stackalloc void*[2] { s.AuxNv12.SrvY, s.AuxNv12.SrvUV };
-            int aw = Math.Min(s.Width, (int)s.AuxNv12.Width);
-            int ah = Math.Min(s.Height, (int)s.AuxNv12.Height);
-            uint alignedW = AuxiliaryWidth((uint)s.Width, s.AuxNv12.Width);
-
-            if (isV2)
-            {
-                DrawShaderBegin(_psAvc444ChromaV2, 2, rtvs2, 2, srvs2, (uint)s.Width, (uint)s.Height);
-                BindSampling((uint)s.Width, (uint)s.Height, alignedW, 0);
-                for (int i = 0; i < auxRects.Length; i++)
-                {
-                    if (CheckedRect.TryClamp(auxRects[i].Left, auxRects[i].Top, auxRects[i].Right, auxRects[i].Bottom, aw, ah, out HvRdpRect cr))
-                        DrawShaderQuad(ChromaFootprint(cr, aw, ah), (uint)s.Width, (uint)s.Height, alignedW, 0);
-                }
-                DrawShaderEnd();
-            }
-            else
-            {
-                void* rtvU = s.RtvU444;
-                for (int i = 0; i < auxRects.Length; i++)
-                {
-                    if (!CheckedRect.TryClamp(auxRects[i].Left, auxRects[i].Top, auxRects[i].Right, auxRects[i].Bottom, aw, ah, out HvRdpRect cr))
-                        continue;
-
-                    cr = ChromaFootprint(cr, aw, ah);
-                    DrawChromaV1Rect(2, rtvs2, srvs2, cr, (uint)s.Width, (uint)s.Height, alignedW, 0, s.AuxNv12.Height);
-                    if (cr.Bottom > (s.Height & ~15))
-                        DrawChromaV1Rect(1, &rtvU, srvs2, cr, (uint)s.Width, (uint)s.Height, alignedW, 1, s.AuxNv12.Height);
-                }
-            }
+            if (sendMain) DrawAvc444Bgra(s, rects0, width, height, 0, Avc444Pass.Main);
+            return;
         }
 
-        if (haveMain || haveAux)
-            DrawAvc444Bgra(s, haveMain ? rects0 : [], haveAux ? auxRects : []);
+        uint alignedWidth = AuxiliaryWidth((uint)s.Width, s.AuxNv12.Width, isV2);
+        uint aw = Math.Min(width, s.AuxNv12.Width);
+        uint ah = Math.Min(height, s.AuxNv12.Height);
+        var pass = isV2 ? Avc444Pass.V2 : lc == 3 ? Avc444Pass.FixedV1 : Avc444Pass.V1;
+        // v2 的 UV 左右两区和固定质量 v1 的 V 按四列分组。短纹理不得跨组读取。
+        if (isV2)
+            aw = Math.Min(aw, alignedWidth & ~3u);
+        else if (pass == Avc444Pass.FixedV1)
+            aw = Math.Min(aw, Math.Min(s.MainNv12.Width, s.AuxNv12.Width) & ~3u);
+
+        // 两路矩形和裁剪范围完全相同时只需合成一次。否则先画主图，再精确覆盖辅助区。
+        if (sendMain && (aw != width || ah != height || !rects0.SequenceEqual(auxRects)))
+            DrawAvc444Bgra(s, rects0, width, height, 0, Avc444Pass.Main);
+        DrawAvc444Bgra(s, auxRects, aw, ah, alignedWidth, pass);
     }
 
-    private static HvRdpRect ChromaFootprint(HvRdpRect r, int width, int height) =>
-        new(r.Left, r.Top, Math.Min(width, (r.Right + 1) & ~1), Math.Min(height, (r.Bottom + 1) & ~1));
+    private static bool HasPlanes(in Nv12GpuTexture texture) =>
+        texture.SrvY != null && texture.SrvUV != null && texture.Width != 0 && texture.Height != 0;
 
-    private void DrawAvc444Bgra(GfxSurface s, ReadOnlySpan<HvRdpRect> main, ReadOnlySpan<HvRdpRect> auxiliary)
+    private enum Avc444Pass : uint { Main, V1, V2, FixedV1 }
+
+    // 一次绘制同时输出 BGRA 和三个 R8 分量。主图只展开自己的 UV，辅助图直接从
+    // 同一对 NV12 取齐逆均值所需邻点。取样可跨脏边，写入和标脏都限于裁剪后的区域。
+    private void DrawAvc444Bgra(GfxSurface s, ReadOnlySpan<HvRdpRect> rects,
+        uint width, uint height, uint alignedWidth, Avc444Pass pass)
     {
-        void** yuvSrvs = stackalloc void*[3] { s.SrvY444, s.SrvU444, s.SrvV444 };
-        void* rtvBgra = s.RtvBgra;
-        DrawShaderBegin(_psAvc444ToBgra, 1, &rtvBgra, 3, yuvSrvs, (uint)s.Width, (uint)s.Height);
-        BindSampling((uint)s.Width, (uint)s.Height, 0, 0);
-        int compareBudget = 256;
-        for (int i = 0; i < main.Length + auxiliary.Length; i++)
+        if (rects.IsEmpty || width == 0 || height == 0) return;
+        void** targets = stackalloc void*[4] { s.RtvBgra, s.RtvY444, s.RtvU444, s.RtvV444 };
+        void** inputs = stackalloc void*[4] { s.MainNv12.SrvY, s.MainNv12.SrvUV, s.AuxNv12.SrvY, s.AuxNv12.SrvUV };
+        uint surfaceWidth = (uint)s.Width, surfaceHeight = (uint)s.Height;
+        DrawShaderBegin(_psAvc444ToBgra, 4, targets, pass == Avc444Pass.Main ? 2u : 4u, inputs, surfaceWidth, surfaceHeight);
+        BindSampling(width, height, alignedWidth, (uint)pass, pass == Avc444Pass.Main ? 0 : s.AuxNv12.Height);
+        foreach (var rect in rects)
         {
-            var rect = i < main.Length ? main[i] : auxiliary[i - main.Length];
-            if (!CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, s.Width, s.Height, out var cr))
+            if (!CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, (int)width, (int)height, out var clipped))
                 continue;
-            bool covered = false;
-            if (i >= main.Length)
-            {
-                for (int j = 0; j < main.Length && compareBudget > 0; j++)
-                {
-                    compareBudget--;
-                    if (main[j].Contains(cr)) { covered = true; break; }
-                }
-            }
-            if (covered) continue;
-            DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
-            s.MarkGpuAhead(cr);
-            s.RecordDirty(cr);
+            DrawShaderQuad(clipped, surfaceWidth, surfaceHeight, 0, 0);
+            s.MarkGpuAhead(clipped);
+            s.RecordDirty(clipped);
         }
         DrawShaderEnd();
     }
