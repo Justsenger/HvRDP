@@ -6,6 +6,11 @@
     <Description>Managed RDP client and Direct3D 11 graphics pipeline for local Windows Hyper-V VMMS console connections.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/Justsenger/HvRDP</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/Justsenger/HvRDP</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <PackageTags>hyper-v;rdp;vmms;vmconnect;direct3d11;nativeaot</PackageTags>
     <RootNamespace>HvRDP</RootNamespace>
     <AssemblyName>HvRDP</AssemblyName>
     <PathMap Condition="'$(Configuration)' == 'Release'">$(MSBuildProjectDirectory)=/_/src</PathMap>

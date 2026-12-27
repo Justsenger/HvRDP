@@ -4,7 +4,7 @@ using HvRDP.Transport;
 
 namespace HvRDP;
 
-internal sealed partial class SessionRuntime : IAsyncDisposable
+internal sealed partial class SessionRuntime : IAsyncDisposable, IHvRdpDiagnosticSink
 {
     private readonly HvRdpSessionOptions _options;
     private readonly FrameCompositor _compositor;
@@ -41,11 +41,11 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         options.Validate();
         _options = options;
         _desktop = new(options);
-        _run = new(_desktop.Initial, _stopCts.Token);
+        _run = new(_desktop.Initial, _stopCts.Token, this);
         _quality = (int)options.Quality;
         _compositor = new FrameCompositor(options.NativeCursorMode, SignalDispatcher);
         _inputSink = new InputSinkImpl(this);
-        Graphics = new(options, _compositor, SignalDispatcher, RecordObservedCodecMaskInternal, PresentDesktop);
+        Graphics = new(options, _compositor, SignalDispatcher, RecordObservedCodecMaskInternal, PresentDesktop, this);
         InitializeEndpoints();
     }
 
@@ -57,6 +57,29 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
     public event Action<uint>? ResizeRejected;
     public event Action? DesktopScaleModeChanged;
     public event Action<uint>? GfxCapsConfirmed;
+    public event Action<HvRdpDiagnosticEvent>? DiagnosticReported;
+
+    void IHvRdpDiagnosticSink.OnDiagnostic(in HvRdpDiagnosticEvent diagnostic)
+    {
+        if (_options.DiagnosticSink is { } sink)
+        {
+            try { sink.OnDiagnostic(in diagnostic); }
+            catch { }
+        }
+        EventDispatch.Raise(DiagnosticReported, diagnostic);
+    }
+
+    internal void EmitDiagnostic(
+        HvRdpDiagnosticKind kind,
+        HvRdpDiagnosticSeverity severity,
+        long state = 0,
+        long value = 0,
+        int hresult = 0)
+    {
+        if (_options.DiagnosticSink is null && DiagnosticReported is null)
+            return;
+        IHvRdpDiagnosticSink.Report(this, kind, severity, state, value, hresult);
+    }
 
     public IHvRdpInputSink Input => _inputSink;
 
@@ -279,7 +302,17 @@ internal sealed partial class SessionRuntime : IAsyncDisposable
         => _dispChannel?.RejectResize(errorCode);
 
     internal void RecordObservedCodecMaskInternal(uint maskBit)
-        => Interlocked.Or(ref _run.ObservedCodecs, maskBit);
+    {
+        uint previous = Interlocked.Or(ref _run.ObservedCodecs, maskBit);
+        if ((previous & maskBit) == 0)
+        {
+            EmitDiagnostic(
+                HvRdpDiagnosticKind.GfxCodecObserved,
+                HvRdpDiagnosticSeverity.Information,
+                state: maskBit,
+                value: previous | maskBit);
+        }
+    }
 
     private bool FastInputAvailable => (Volatile.Read(ref _run.InputFlags) & 0x0028) != 0;
 

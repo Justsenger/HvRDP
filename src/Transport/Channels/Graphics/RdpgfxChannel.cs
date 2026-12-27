@@ -54,6 +54,7 @@ internal sealed partial class RdpgfxChannel : ISingleInstanceChannel
     private ChannelInstance? _active;
     private readonly Action<uint, bool> _onCapsUpdated;
     private readonly Action<int, int>? _onGraphicsReset;
+    private readonly IHvRdpDiagnosticSink? _diagnostics;
 
     public RdpgfxChannel(
         GfxSurfacePipeline pipeline,
@@ -67,12 +68,14 @@ internal sealed partial class RdpgfxChannel : ISingleInstanceChannel
         GfxSurfacePipeline pipeline,
         HvRdpQualityMode qualityMode,
         Action<uint, bool> onCapsUpdated,
-        Action<int, int>? onGraphicsReset = null)
+        Action<int, int>? onGraphicsReset = null,
+        IHvRdpDiagnosticSink? diagnostics = null)
     {
         _pipeline = pipeline;
         _qualityMode = qualityMode;
         _onCapsUpdated = onCapsUpdated;
         _onGraphicsReset = onGraphicsReset;
+        _diagnostics = diagnostics;
     }
 
     public string ChannelName => DvcChannelName;

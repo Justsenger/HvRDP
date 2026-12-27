@@ -102,7 +102,7 @@ public sealed class ArchitectureTests
             }
         }
 
-        Assert.AreEqual(33, publicTypes);
+        Assert.AreEqual(37, publicTypes);
         CollectionAssert.AreEquivalent(Allowed.Keys.ToArray(), modules.Values.Distinct().ToArray());
         foreach (var (source, targets) in graph)
         {

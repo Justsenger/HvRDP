@@ -8,6 +8,8 @@ internal sealed partial class CliprdrChannel
         TaskCompletionSource<bool>? expired = null;
         ushort chId = 0;
         bool signal = false;
+        int timeoutKind = 0;
+        int expiredCount = 0;
         int waitMs = Timeout.Infinite;
 
         lock (_gate)
@@ -22,6 +24,8 @@ internal sealed partial class CliprdrChannel
                 {
                     _waitingListAck = false;
                     _expiredListReplies++;
+                    timeoutKind |= 1;
+                    expiredCount = _expiredListReplies;
                     if (_sentFileAck is not null && _sentFileAck == _pendingFileAnnounceAck)
                     {
                         expired = _sentFileAck;
@@ -71,6 +75,8 @@ internal sealed partial class CliprdrChannel
                 {
                     // Quarantine unanswered slot until a late response drains it.
                     _remoteTimedOut = true;
+                    timeoutKind |= 2;
+                    expiredCount = _expiredListReplies;
                     signal = UpdateAvailabilityEventLocked();
                 }
                 else
@@ -81,6 +87,15 @@ internal sealed partial class CliprdrChannel
             }
         }
 
+        if (timeoutKind != 0)
+        {
+            IHvRdpDiagnosticSink.Report(
+                _diagnostics,
+                HvRdpDiagnosticKind.ClipboardTimeoutRecovered,
+                HvRdpDiagnosticSeverity.Warning,
+                state: timeoutKind,
+                value: expiredCount);
+        }
         expired?.TrySetResult(false);
         if (unWedgedListPdu is not null && chId != 0)
             _staticMux.SendChannelPdu(chId, unWedgedListPdu);

@@ -8,7 +8,8 @@ namespace HvRDP;
 // The subscriber and device outlive individual connections. The worker is joined
 // only after the active reader and dispatcher have both stopped.
 internal sealed class SessionGraphics(HvRdpSessionOptions options, FrameCompositor compositor,
-    Action signalDispatcher, Action<uint> recordCodecMask, Action<int, int> present) : IAsyncDisposable
+    Action signalDispatcher, Action<uint> recordCodecMask, Action<int, int> present,
+    IHvRdpDiagnosticSink? diagnostics = null) : IAsyncDisposable
 {
     private readonly object _gate = new();
     private GfxSurfacePipeline? _pipeline;
@@ -50,7 +51,8 @@ internal sealed class SessionGraphics(HvRdpSessionOptions options, FrameComposit
                 softwareCodecs: new GfxSoftwareCodecProvider(),
                 forceSoftwareRendering: options.ForceSoftwareRendering,
                 forceDisableH264: options.ForceDisableH264,
-                forceDisableHevc: options.ForceDisableHevc);
+                forceDisableHevc: options.ForceDisableHevc,
+                diagnostics: diagnostics);
 
             Volatile.Write(ref _pipeline, created);
             return created;

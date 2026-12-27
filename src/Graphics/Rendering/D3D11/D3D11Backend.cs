@@ -6,6 +6,7 @@ internal sealed unsafe partial class D3D11Backend
 {
     private readonly bool _forceDisableH264;
     private readonly bool _forceDisableHevc;
+    private readonly IHvRdpDiagnosticSink? _diagnostics;
 
     private void* _dev;
     private void* _ctx;
@@ -13,6 +14,9 @@ internal sealed unsafe partial class D3D11Backend
     private uint _resetToken;
     private bool _mfStarted;
     private bool _canDxgiMft;
+    private uint _vendorId;
+    private uint _deviceId;
+    private int _lastInitHResult;
     private long _adapterLuid;
     private volatile bool _isHardwareD3D11;
 
@@ -43,12 +47,15 @@ internal sealed unsafe partial class D3D11Backend
     internal void* Context => _ctx;
     internal bool IsHardwareD3D11 => _isHardwareD3D11;
     internal long AdapterLuid => _adapterLuid;
+    internal int DeviceLossCount => _deviceLosses;
 
-    internal D3D11Backend(object gate, bool forceSoftwareRendering, bool forceDisableH264, bool forceDisableHevc)
+    internal D3D11Backend(object gate, bool forceSoftwareRendering, bool forceDisableH264, bool forceDisableHevc,
+        IHvRdpDiagnosticSink? diagnostics = null)
     {
         _lock = gate;
         _forceDisableH264 = forceDisableH264;
         _forceDisableHevc = forceDisableHevc;
+        _diagnostics = diagnostics;
 
         if (!forceSoftwareRendering && TryInitD3D11())
         {
@@ -59,6 +66,26 @@ internal sealed unsafe partial class D3D11Backend
             ReleaseD3D11Objects();
             _isHardwareD3D11 = false;
         }
+
+        ReportDeviceInitialized();
+    }
+
+    private void ReportDeviceInitialized()
+    {
+        if (_diagnostics is null)
+            return;
+
+        long caps = (_isHardwareD3D11 ? 1L : 0L) |
+                    (_canDxgiMft ? 2L : 0L) |
+                    (_isHardwareD3D11 && !_forceDisableH264 && _canDxgiMft ? 4L : 0L) |
+                    (_isHardwareD3D11 && !_forceDisableHevc && _canDxgiMft ? 8L : 0L);
+        IHvRdpDiagnosticSink.Report(
+            _diagnostics,
+            HvRdpDiagnosticKind.GraphicsDeviceInitialized,
+            _isHardwareD3D11 ? HvRdpDiagnosticSeverity.Information : HvRdpDiagnosticSeverity.Warning,
+            state: caps,
+            value: ((long)_vendorId << 32) | _deviceId,
+            hresult: _isHardwareD3D11 ? 0 : _lastInitHResult);
     }
 
     internal void Suspend() => _isHardwareD3D11 = false;
@@ -66,8 +93,15 @@ internal sealed unsafe partial class D3D11Backend
     internal bool Recreate()
     {
         ReleaseD3D11Objects();
-        if (++_deviceLosses == 1 && TryInitD3D11()) return true;
+        if (++_deviceLosses == 1 && TryInitD3D11())
+        {
+            _isHardwareD3D11 = true;
+            ReportDeviceInitialized();
+            return true;
+        }
         ReleaseD3D11Objects();
+        _isHardwareD3D11 = false;
+        ReportDeviceInitialized();
         return false;
     }
 
@@ -126,7 +160,10 @@ internal sealed unsafe partial class D3D11Backend
             hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out _dev, out _, out _ctx);
 
         if (Failed(hr) || _dev == null || _ctx == null)
+        {
+            _lastInitHResult = hr;
             return false;
+        }
 
         if (Succeeded(QueryInterface(_dev, IID_ID3D10Multithread, out void* mt)) && mt != null)
         {
@@ -139,7 +176,11 @@ internal sealed unsafe partial class D3D11Backend
             if (Succeeded(DxgiDevice_GetAdapter(dxgiDev, out void* adapter)) && adapter != null)
             {
                 if (Succeeded(Adapter_GetDesc(adapter, out DXGI_ADAPTER_DESC desc)))
+                {
                     _adapterLuid = desc.AdapterLuid.ToInt64();
+                    _vendorId = desc.VendorId;
+                    _deviceId = desc.DeviceId;
+                }
                 SafeRelease(ref adapter);
             }
             SafeRelease(ref dxgiDev);
@@ -172,7 +213,10 @@ internal sealed unsafe partial class D3D11Backend
         hr |= Device_CreateBuffer(_dev, in cbd, out _samplingCb);
 
         if (Failed(hr))
+        {
+            _lastInitHResult = hr;
             return false;
+        }
 
         bool videoDevice = Succeeded(QueryInterface(_dev, IID_ID3D11VideoDevice, out void* video)) && video != null;
         SafeRelease(ref video);
@@ -193,6 +237,8 @@ internal sealed unsafe partial class D3D11Backend
     internal void ReleaseD3D11Objects()
     {
         _canDxgiMft = false;
+        _vendorId = 0;
+        _deviceId = 0;
         _adapterLuid = 0;
         _stagingW = _stagingH = 0;
         SafeRelease(ref _stagingTex);

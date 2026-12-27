@@ -238,6 +238,12 @@ internal sealed partial class RdpgfxChannel
             _confirmedFlags = flags;
             _capsConfirmed = true;
             _owner._pipeline.SetConfirmedCaps(version, flags);
+            IHvRdpDiagnosticSink.Report(
+                _owner._diagnostics,
+                HvRdpDiagnosticKind.GfxCapabilitiesConfirmed,
+                HvRdpDiagnosticSeverity.Information,
+                state: version,
+                value: flags);
             _owner._onCapsUpdated(version, true);
         }
 

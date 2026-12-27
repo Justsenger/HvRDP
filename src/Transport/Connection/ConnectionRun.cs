@@ -9,6 +9,7 @@ namespace HvRDP.Transport;
 internal sealed class ConnectionRun : IAsyncDisposable
 {
     internal HvRdpSessionOptions Options { get; }
+    internal IHvRdpDiagnosticSink? Diagnostics { get; }
     internal CancellationTokenSource Lifetime { get; }
     internal VmConnectTransport Transport { get; private set; } = null!;
     internal ConnectionWriter Writer => Transport.Writer;
@@ -60,9 +61,10 @@ internal sealed class ConnectionRun : IAsyncDisposable
         Transport?.Abort();
     }
 
-    internal ConnectionRun(HvRdpSessionOptions options, CancellationToken stop)
+    internal ConnectionRun(HvRdpSessionOptions options, CancellationToken stop, IHvRdpDiagnosticSink? diagnostics = null)
     {
         Options = options;
+        Diagnostics = diagnostics;
         ClassicWidth = options.Width;
         ClassicHeight = options.Height;
         Quality = options.Quality;

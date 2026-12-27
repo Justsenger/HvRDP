@@ -73,6 +73,13 @@ public sealed partial class HvRdpSession : IAsyncDisposable
         remove => Runtime.GfxCapsConfirmed -= value;
     }
 
+    /// <summary>Fires when a low-frequency structured diagnostic milestone, fallback, or error occurs.</summary>
+    public event Action<HvRdpDiagnosticEvent>? DiagnosticReported
+    {
+        add => Runtime.DiagnosticReported += value;
+        remove => Runtime.DiagnosticReported -= value;
+    }
+
     /// <summary>Keyboard, pointer, and display resize sink.</summary>
     public IHvRdpInputSink Input => Runtime.Input;
 

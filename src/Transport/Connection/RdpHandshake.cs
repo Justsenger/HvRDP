@@ -28,6 +28,12 @@ internal static class RdpHandshake
                 {
                     await transport.ConnectAndUpgradeTlsAsync(options.VmId, options.EnhancedMode, options.PacketTap, hsToken).ConfigureAwait(false);
                     await CredSspClient.AuthenticateTransportAsync(transport, options.PacketTap, hsToken).ConfigureAwait(false);
+                    IHvRdpDiagnosticSink.Report(
+                        run.Diagnostics,
+                        HvRdpDiagnosticKind.TransportConnected,
+                        HvRdpDiagnosticSeverity.Information,
+                        state: options.EnhancedMode ? 1L : 0L,
+                        value: (long)transport.OuterTlsProtocol);
                 }
 
                 // Inner X.224 Connection Request (strictly no PROTOCOL_HYBRID_EX over VMMS)
@@ -73,6 +79,15 @@ internal static class RdpHandshake
 
                 if (!McsSession.TryParseConnectResponseTpkt(mcsConnectResp.Span, out ServerGccConferenceInfo gccResp))
                     throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Failed to parse MCS Connect-Response / GCC ConferenceCreateResponse.");
+
+                IHvRdpDiagnosticSink.Report(
+                    run.Diagnostics,
+                    HvRdpDiagnosticKind.SecurityNegotiated,
+                    HvRdpDiagnosticSeverity.Information,
+                    state: selectedProtocol,
+                    value: ((long)gccResp.EncryptionMethod << 16) |
+                           ((long)gccResp.EncryptionLevel << 8) |
+                           (gccResp.SkipChannelJoinSupported ? 1L : 0L));
 
                 ioChannelId = gccResp.IoChannelId;
                 messageChannelId = gccResp.MessageChannelId;

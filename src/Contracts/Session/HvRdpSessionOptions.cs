@@ -31,6 +31,8 @@ public sealed record HvRdpSessionOptions
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(15);
     /// <summary>Optional diagnostic observer for protocol packets and committed frames.</summary>
     public IHvRdpPacketTap? PacketTap { get; init; }
+    /// <summary>Optional observer receiving low-frequency, privacy-safe structured diagnostic events.</summary>
+    public IHvRdpDiagnosticSink? DiagnosticSink { get; init; }
     internal bool ForceSoftwareRendering { get; init; }
     internal bool ForceDisableHevc { get; init; }
     internal bool ForceDisableH264 { get; init; }

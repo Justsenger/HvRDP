@@ -22,7 +22,8 @@ internal sealed partial class SessionRuntime
             if (gfx is null) return null;
             var channel = _channel ??= new RdpgfxChannel(
                 gfx, run.Quality, session.OnGfxCapsUpdatedInternal,
-                session._dispChannel is { } disp ? disp.OnGraphicsReset : null);
+                session._dispChannel is { } disp ? disp.OnGraphicsReset : null,
+                session);
             return channel.AcceptChannel(dynamicChannelId, sendCallback);
         }
     }
@@ -30,11 +31,21 @@ internal sealed partial class SessionRuntime
     private void InitializeEndpoints()
     {
         if (!_options.EnhancedMode) return;
-        _dispChannel = new(SignalDispatcher, error => EventDispatch.Raise(ResizeRejected, error),
+        _dispChannel = new(
+            SignalDispatcher,
+            error =>
+            {
+                EmitDiagnostic(
+                    HvRdpDiagnosticKind.DisplayResizeRejected,
+                    HvRdpDiagnosticSeverity.Warning,
+                    state: error,
+                    value: ((long)Volatile.Read(ref _desktop.Width) << 32) | (uint)Volatile.Read(ref _desktop.Height));
+                EventDispatch.Raise(ResizeRejected, error);
+            },
             () => (NegotiatedGfxVersion, Graphics.Current?.ActiveHevc == true, _desktop.BudgetLimited));
         if (_options.RedirectClipboard)
             _cliprdrChannel = new(_run.Channels, SignalDispatcher, InjectPasteCtrlV, _options.RedirectFileClipboard,
-                _dispChannel.OnInteractiveDesktopReady);
+                _dispChannel.OnInteractiveDesktopReady, this);
         if (_options.RedirectAudioOutput)
             _rdpsndChannel = new(_run.Channels, SignalDispatcher);
         if (_options.RedirectAudioInput)

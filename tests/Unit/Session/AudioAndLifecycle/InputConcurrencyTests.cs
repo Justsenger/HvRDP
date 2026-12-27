@@ -171,6 +171,10 @@ public sealed class InputConcurrencyTests
                 if (g == 0) run.Peer.OpenInput(Id(g), (uint)first);
                 ConcurrentRun.Until(() => input.ActiveFormat == Active(g), $"Opening generation {g}");
                 meet();
+                byte expectedGen = (byte)g;
+                ConcurrentRun.Until(
+                    () => run.Writes.DynamicData.Count(p => p.Length == 11 && p[2] == AudinChannel.MsgSndinData && p[3] == expectedGen && p[5] == 0) == 8,
+                    $"Flushing stable blocks for generation {g}");
                 meet();
                 if (g < generations - 1)
                 {

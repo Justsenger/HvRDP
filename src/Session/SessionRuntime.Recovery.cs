@@ -68,7 +68,16 @@ internal sealed partial class SessionRuntime
             await _run.DisposeAsync().ConfigureAwait(false);
         }
 
-        EventDispatch.Raise(Disconnected, ClassifyDisconnect(disconnectInfo));
+        var finalInfo = ClassifyDisconnect(disconnectInfo);
+        EmitDiagnostic(
+            HvRdpDiagnosticKind.SessionDisconnected,
+            (finalInfo.CancelledByCaller || finalInfo.ErrorCode == HvRdpErrorCode.None)
+                ? HvRdpDiagnosticSeverity.Information
+                : HvRdpDiagnosticSeverity.Warning,
+            state: (long)finalInfo.ErrorCode,
+            value: finalInfo.CancelledByCaller ? 1L : 0L,
+            hresult: unchecked((int)finalInfo.NativeSubCode));
+        EventDispatch.Raise(Disconnected, finalInfo);
     }
 
     private HvRdpDisconnectInfo ClassifyDisconnect(HvRdpDisconnectInfo result)
@@ -112,13 +121,25 @@ internal sealed partial class SessionRuntime
     internal async ValueTask<bool> PrepareNextAsync(ReconnectReason reason)
     {
         var previous = _run;
+        HvRdpSessionOptions? plan;
         lock (_desktop.Gate)
         {
-            var plan = _desktop.Prepare(previous, _dispChannel!, reason);
+            plan = _desktop.Prepare(previous, _dispChannel!, reason);
             if (plan is null) return false;
             lock (_qualityGate)
-                _run = new ConnectionRun(plan, _stopCts.Token);
+                _run = new ConnectionRun(plan, _stopCts.Token, this);
         }
+
+        EmitDiagnostic(
+            HvRdpDiagnosticKind.SessionReconnecting,
+            reason == ReconnectReason.QualityChanged
+                ? HvRdpDiagnosticSeverity.Information
+                : HvRdpDiagnosticSeverity.Warning,
+            state: (long)reason,
+            value: ((long)plan.Width << 32) | (uint)plan.Height,
+            hresult: reason == ReconnectReason.VideoDecoderFailed
+                ? Volatile.Read(ref _firstVideoError)
+                : unchecked((int)Volatile.Read(ref previous.LastError)));
 
         bool hadLiveWorkers = previous.Transport?.HasLiveIoWorkers == true;
         await previous.DisposeAsync().ConfigureAwait(false);

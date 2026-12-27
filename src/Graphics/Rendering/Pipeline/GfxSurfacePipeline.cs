@@ -8,6 +8,7 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
     private readonly object _lock = new();
     private readonly Action<uint> _recordCodecMask;
     private readonly IGfxSoftwareCodecProvider? _softwareCodecs;
+    private readonly IHvRdpDiagnosticSink? _diagnostics;
     private readonly SurfaceStore _store;
     private readonly D3D11Backend _backend;
     private readonly FramePublisher _publisher;
@@ -31,11 +32,13 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
         IGfxSoftwareCodecProvider? softwareCodecs = null,
         bool forceSoftwareRendering = false,
         bool forceDisableH264 = false,
-        bool forceDisableHevc = false)
+        bool forceDisableHevc = false,
+        IHvRdpDiagnosticSink? diagnostics = null)
     {
         _recordCodecMask = recordCodecMask;
         _softwareCodecs = softwareCodecs;
-        _backend = new(_lock, forceSoftwareRendering, forceDisableH264, forceDisableHevc);
+        _diagnostics = diagnostics;
+        _backend = new(_lock, forceSoftwareRendering, forceDisableH264, forceDisableHevc, diagnostics);
         _store = new(_lock, _backend, softwareCodecs);
         _publisher = new(_lock, _store, _backend, compositor, signalDispatcher, onGpuOutputDimensionsReady);
     }
@@ -54,20 +57,31 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
     // Only the receive worker may replace the device, after all loops have stopped.
     internal bool RecoverDevice(int status)
     {
+        bool recreated;
+        int lossCount;
         lock (_lock)
         {
             if (_disposed || !IsHardwareD3D11 || !IsDeviceLoss(status)) return false;
             _backend.Suspend();
             DropAllSurfacesAndCache();
             _publisher.ResetDevice(0);
-            if (_backend.Recreate())
+            recreated = _backend.Recreate();
+            lossCount = _backend.DeviceLossCount;
+            if (recreated)
             {
                 _publisher.ResetDevice(_backend.AdapterLuid);
                 _backend.Resume();
             }
             else _publisher.UseCpu();
-            return true;
         }
+        IHvRdpDiagnosticSink.Report(
+            _diagnostics,
+            HvRdpDiagnosticKind.GraphicsDeviceLost,
+            HvRdpDiagnosticSeverity.Warning,
+            state: recreated ? 1L : 0L,
+            value: lossCount,
+            hresult: status);
+        return true;
     }
 
     public bool IsHardwareD3D11 => _backend.IsHardwareD3D11;

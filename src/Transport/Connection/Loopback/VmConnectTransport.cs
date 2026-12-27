@@ -58,6 +58,7 @@ internal sealed partial class VmConnectTransport : IAsyncDisposable
     public ReadOnlySpan<byte> ServerCertificateDer => _serverCertificateDer;
     public uint VerifiedVmmsPid => _verifiedVmmsPid;
     public int LocalPort => _localPort;
+    internal SslProtocols OuterTlsProtocol => _sslStream?.SslProtocol ?? SslProtocols.None;
     internal bool HasLiveIoWorkers => Volatile.Read(ref _usedLiveWorkers) != 0;
 
     /// <summary>

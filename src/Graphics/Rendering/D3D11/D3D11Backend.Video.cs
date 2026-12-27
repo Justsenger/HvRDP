@@ -4,11 +4,26 @@ namespace HvRDP.Graphics;
 
 internal sealed unsafe partial class D3D11Backend
 {
+    private void VerifyDecodeResult(DxgiVideoMftDecoder decoder, int dec, ushort codecId, GfxSurface surface)
+    {
+        if (dec < 0)
+        {
+            IHvRdpDiagnosticSink.Report(
+                _diagnostics,
+                HvRdpDiagnosticKind.VideoDecoderFailed,
+                HvRdpDiagnosticSeverity.Warning,
+                state: codecId,
+                value: ((long)surface.Width << 32) | (uint)surface.Height,
+                hresult: decoder.FirstFailureHResult ?? unchecked((int)0x80004005));
+        }
+        decoder.CheckDecodeResult(dec);
+    }
+
     internal void DecodeAvc420(GfxSurface s, ReadOnlySpan<HvRdpRect> regionRects, ReadOnlySpan<byte> annexB)
     {
         s.MainDecoder ??= new DxgiVideoMftDecoder();
         int dec = s.MainDecoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.MainNv12, (uint)s.Width, (uint)s.Height, annexB);
-        s.MainDecoder.CheckDecodeResult(dec);
+        VerifyDecodeResult(s.MainDecoder, dec, RdpgfxCodecIds.Avc420, s);
         if (dec > 0 && s.MainNv12.SrvY != null && s.MainNv12.SrvUV != null && !regionRects.IsEmpty)
         {
             void** srvs = stackalloc void*[2] { s.MainNv12.SrvY, s.MainNv12.SrvUV };
@@ -36,7 +51,7 @@ internal sealed unsafe partial class D3D11Backend
         bool painted = false;
         s.HevcDecoder ??= new DxgiVideoMftDecoder();
         int dec = s.HevcDecoder.DecodeHevcToNv12(_dev, _ctx, _dxgiMgr, ref s.HevcNv12, (uint)s.Width, (uint)s.Height, annexB);
-        s.HevcDecoder.CheckDecodeResult(dec);
+        VerifyDecodeResult(s.HevcDecoder, dec, RdpgfxCodecIds.Hevc420, s);
         if (dec > 0 && s.HevcNv12.SrvY != null && s.HevcNv12.SrvUV != null && !regionRects.IsEmpty)
         {
             void** srvs = stackalloc void*[2] { s.HevcNv12.SrvY, s.HevcNv12.SrvUV };
@@ -98,11 +113,12 @@ internal sealed unsafe partial class D3D11Backend
         int decMain = 0;
         int decAux = 0;
 
+        ushort avc444CodecId = isV2 ? RdpgfxCodecIds.Avc444V2 : RdpgfxCodecIds.Avc444;
         if (lc is 0 or 1 && !stream0.IsEmpty)
         {
             s.MainDecoder ??= new DxgiVideoMftDecoder();
             decMain = s.MainDecoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.MainNv12, (uint)s.Width, (uint)s.Height, stream0);
-            s.MainDecoder.CheckDecodeResult(decMain);
+            VerifyDecodeResult(s.MainDecoder, decMain, avc444CodecId, s);
         }
 
         ReadOnlySpan<HvRdpRect> auxRects = lc == 0 ? rects1 : rects0;
@@ -114,7 +130,7 @@ internal sealed unsafe partial class D3D11Backend
                 ? s.MainDecoder!
                 : (s.AuxDecoder ??= new DxgiVideoMftDecoder());
             decAux = decoder.DecodeH264ToNv12(_dev, _ctx, _dxgiMgr, ref s.AuxNv12, (uint)s.Width, (uint)s.Height, auxStream);
-            decoder.CheckDecodeResult(decAux);
+            VerifyDecodeResult(decoder, decAux, avc444CodecId, s);
         }
 
         bool haveMain = decMain > 0 && s.MainNv12.SrvY != null && s.MainNv12.SrvUV != null;

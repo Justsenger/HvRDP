@@ -32,6 +32,14 @@ internal sealed partial class SessionRuntime
             var router = CreateRouter();
             var info = await RdpHandshake.ActivateAsync(run, router, CreateUpdates(),
                 streams is null, token).ConfigureAwait(false);
+            EmitDiagnostic(
+                HvRdpDiagnosticKind.SessionActivated,
+                HvRdpDiagnosticSeverity.Information,
+                state: (info.EnhancedMode ? 1L : 0L) |
+                       (info.SupportsUnicodeInput ? 2L : 0L) |
+                       (info.SupportsRelativePointer ? 4L : 0L) |
+                       ((long)info.SelectedProtocol << 8),
+                value: ((long)run.ClassicWidth << 32) | (uint)run.ClassicHeight);
             OnConnectedInternal(info);
             return await RunActiveConnectionAsync(run, router).ConfigureAwait(false);
         }
