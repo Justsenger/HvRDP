@@ -20,7 +20,7 @@ public sealed partial class AutoDetectAndEdgeCaseTests
         }
     }
 
-    [TestMethod, DoNotParallelize]
+    [TestMethod, DoNotParallelize, TestCategory("HardwareGpu")]
     public async Task RepeatedSessionLifecycle_ReleasesHandlesAndChannels()
     {
         using var process = Process.GetCurrentProcess();

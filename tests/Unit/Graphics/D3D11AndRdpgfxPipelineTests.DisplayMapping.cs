@@ -94,11 +94,16 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
     }
 
     [TestMethod]
-    [DataRow(false, false)]
-    [DataRow(true, false)]
-    [DataRow(false, true)]
-    [DataRow(true, true)]
-    public void ScaledMappingsMatchOnCpuSharedTextureAndCapture(bool gpu, bool window)
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ScaledMappingsMatchOnCpu(bool window) => VerifyScaledMappingsMatch(gpu: false, window);
+
+    [TestMethod, TestCategory("HardwareGpu")]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ScaledMappingsMatchOnSharedTextureAndCapture(bool window) => VerifyScaledMappingsMatch(gpu: true, window);
+
+    private static void VerifyScaledMappingsMatch(bool gpu, bool window)
     {
         using var compositor = new FrameCompositor();
         using var pipeline = new GfxSurfacePipeline(compositor, () => { }, _ => { }, forceSoftwareRendering: !gpu);

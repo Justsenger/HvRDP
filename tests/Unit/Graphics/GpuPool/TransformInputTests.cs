@@ -6,7 +6,7 @@ using static HvRDP.Tests.GpuMemory.Inspect;
 
 namespace HvRDP.Tests.GpuMemory;
 
-[TestClass, DoNotParallelize]
+[TestClass, DoNotParallelize, TestCategory("HardwareGpu")]
 public sealed unsafe class TransformInputTests : TrackResources
 {
     private const int NotAccepting = unchecked((int)0xC00D36B5);

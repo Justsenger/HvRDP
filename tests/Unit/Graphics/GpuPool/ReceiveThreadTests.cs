@@ -116,7 +116,7 @@ public sealed partial class ReceiveThreadTests : TrackResources
         Assert.ThrowsExactly<ObjectDisposedException>(() => { _ = worker.InvokeAsync(() => 1); });
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false)]
     [DataRow(true)]
     public async Task NativeThreadHandleIsReleasedWhenSessionWorkerIsCollected(bool throughReceiver)
@@ -158,7 +158,7 @@ public sealed partial class ReceiveThreadTests : TrackResources
         }
     }
 
-    [TestMethod]
+    [TestMethod, TestCategory("HardwareGpu")]
     [DataRow(false, 9, 9, true)]
     [DataRow(false, 0, 0, false)]
     [DataRow(false, 8, 9, false)]

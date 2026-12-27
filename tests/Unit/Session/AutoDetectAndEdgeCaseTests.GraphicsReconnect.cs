@@ -232,9 +232,14 @@ public sealed partial class AutoDetectAndEdgeCaseTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task GraphicsFailureReplaysLatestTargetOnceAndKeepsSessionIdentity(bool gpu)
+    public Task GraphicsFailureReplaysLatestTargetOnceAndKeepsSessionIdentity() =>
+        VerifyGraphicsFailureReplaysLatestTargetOnceAndKeepsSessionIdentity(gpu: false);
+
+    [TestMethod, TestCategory("HardwareGpu")]
+    public Task GraphicsFailureReplaysLatestTargetOnceAndKeepsSessionIdentityOnGpu() =>
+        VerifyGraphicsFailureReplaysLatestTargetOnceAndKeepsSessionIdentity(gpu: true);
+
+    private static async Task VerifyGraphicsFailureReplaysLatestTargetOnceAndKeepsSessionIdentity(bool gpu)
     {
         var tap = new DisplayTap();
         using var first = new AsyncPipeStream();
