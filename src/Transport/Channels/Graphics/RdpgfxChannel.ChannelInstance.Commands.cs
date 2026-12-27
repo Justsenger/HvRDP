@@ -7,6 +7,9 @@ internal sealed partial class RdpgfxChannel
 {
     internal sealed partial class ChannelInstance
     {
+        // Keep the first unrecognized byte for channel diagnostics without assigning meaning to its bits.
+        internal byte? FirstUnknownHevcFrameAttributes { get; private set; }
+
         private void HandleWireToSurface1(ReadOnlySpan<byte> body)
         {
             if (body.Length < 17)
@@ -37,7 +40,8 @@ internal sealed partial class RdpgfxChannel
                 case RdpgfxCodecIds.Avc420:
                 {
                     HvRdpRect[] rects = ReadH264Metablock(ref payload);
-                    _owner._pipeline.WireToSurfaceAvc420(surfaceId, rects, payload);
+                    if (!payload.IsEmpty)
+                        _owner._pipeline.WireToSurfaceAvc420(surfaceId, rects, payload);
                     break;
                 }
 
@@ -51,6 +55,10 @@ internal sealed partial class RdpgfxChannel
                         out ReadOnlySpan<byte> stream0,
                         out HvRdpRect[] rects1,
                         out ReadOnlySpan<byte> stream1);
+                    if (stream0.IsEmpty && stream1.IsEmpty)
+                        break;
+
+                    // Keep LC=3 and the original slots even when only one block has video.
                     _owner._pipeline.WireToSurfaceAvc444(
                         surfaceId,
                         isV2: codecId == RdpgfxCodecIds.Avc444V2,
@@ -64,8 +72,13 @@ internal sealed partial class RdpgfxChannel
 
                 case RdpgfxCodecIds.Hevc420:
                 {
-                    ParseHevc420Stream(payload, _confirmedVersion, out HvRdpRect[] rects, out ReadOnlySpan<byte> annexB);
-                    _owner._pipeline.WireToSurfaceHevc420(surfaceId, rects, annexB);
+                    ParseHevc420Stream(payload, _confirmedVersion, out HvRdpRect[] rects, out ReadOnlySpan<byte> annexB,
+                        out ReadOnlySpan<byte> nalLengths, out bool hasFrameAttributes, out byte frameAttributes);
+                    if (hasFrameAttributes && frameAttributes > 1)
+                        FirstUnknownHevcFrameAttributes ??= frameAttributes;
+
+                    if (!annexB.IsEmpty)
+                        _owner._pipeline.WireToSurfaceHevc420(surfaceId, rects, annexB, nalLengths, hasFrameAttributes, frameAttributes);
                     break;
                 }
 
@@ -325,41 +338,46 @@ internal sealed partial class RdpgfxChannel
             out ReadOnlySpan<byte> stream0,
             out HvRdpRect[] rects1,
             out ReadOnlySpan<byte> stream1)
+            => ParseAvc444Stream(payload, out lc, out _, out rects0, out stream0, out rects1, out stream1);
+
+        internal static void ParseAvc444Stream(
+            ReadOnlySpan<byte> payload,
+            out byte lc,
+            out bool fixedQuality,
+            out HvRdpRect[] rects0,
+            out ReadOnlySpan<byte> stream0,
+            out HvRdpRect[] rects1,
+            out ReadOnlySpan<byte> stream1)
         {
             if (payload.Length < 4)
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Truncated RDPGFX_AVC444_BITMAP_STREAM header.");
 
-            uint tmp = BinaryPrimitives.ReadUInt32LittleEndian(payload[0..4]);
-            uint cbBitstream1 = tmp & 0x3FFFFFFFu;
-            lc = (byte)((tmp >> 30) & 0x03u);
-            if (lc == 3)
-                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Invalid LC=3 in RDPGFX_AVC444_BITMAP_STREAM.");
-
-            ReadOnlySpan<byte> cursor = payload[4..];
-            int lenBeforeMeta0 = cursor.Length;
-            rects0 = ReadH264Metablock(ref cursor);
-            int meta0Bytes = lenBeforeMeta0 - cursor.Length;
-
-            if (lc == 0)
+            uint header = BinaryPrimitives.ReadUInt32LittleEndian(payload);
+            uint cbBitstream1 = header & 0x3FFFFFFFu;
+            lc = (byte)(header >> 30);
+            fixedQuality = lc == 3;
+            ReadOnlySpan<byte> blocks = payload[4..];
+            if (cbBitstream1 > (uint)blocks.Length ||
+                (lc == 1 && cbBitstream1 != (uint)blocks.Length) ||
+                (lc == 2 && cbBitstream1 != 0))
             {
-                if (cbBitstream1 < (uint)meta0Bytes)
-                    throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "cbAvc420EncodedBitstream1 smaller than stream[0] metablock.");
-
-                int annexB0Len = (int)(cbBitstream1 - (uint)meta0Bytes);
-                if (cursor.Length < annexB0Len)
-                    throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "cbAvc420EncodedBitstream1 exceeds AVC444 payload.");
-
-                stream0 = cursor[..annexB0Len];
-                ReadOnlySpan<byte> cursor1 = cursor[annexB0Len..];
-                rects1 = ReadH264Metablock(ref cursor1);
-                stream1 = cursor1;
+                throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation,
+                    $"Invalid AVC444 cbAvc420EncodedBitstream1 {cbBitstream1} for LC={lc} and {blocks.Length} bytes.");
             }
-            else
+
+            // Bound each block before reading its metadata. LC=2 carries only auxiliary data in slot 0.
+            bool dual = lc == 0 || fixedQuality;
+            stream0 = dual ? blocks[..(int)cbBitstream1] : blocks;
+            rects0 = ReadH264Metablock(ref stream0);
+            if (dual)
             {
-                stream0 = cursor;
-                rects1 = [];
-                stream1 = default;
+                stream1 = blocks[(int)cbBitstream1..];
+                rects1 = ReadH264Metablock(ref stream1);
+                return;
             }
+
+            rects1 = [];
+            stream1 = default;
         }
 
         internal static void ParseHevc420Stream(
@@ -367,6 +385,16 @@ internal sealed partial class RdpgfxChannel
             uint negotiatedVersion,
             out HvRdpRect[] rects,
             out ReadOnlySpan<byte> annexB)
+            => ParseHevc420Stream(payload, negotiatedVersion, out rects, out annexB, out _, out _, out _);
+
+        internal static void ParseHevc420Stream(
+            ReadOnlySpan<byte> payload,
+            uint negotiatedVersion,
+            out HvRdpRect[] rects,
+            out ReadOnlySpan<byte> annexB,
+            out ReadOnlySpan<byte> nalLengths,
+            out bool hasFrameAttributes,
+            out byte frameAttributes)
         {
             ReadOnlySpan<byte> cursor = payload;
             rects = ReadH264Metablock(ref cursor);
@@ -378,20 +406,19 @@ internal sealed partial class RdpgfxChannel
             if (cbNalSizes == 0 || cbNalSizes > 2048 || (cbNalSizes & 3u) != 0 || cursor.Length < 4 + (int)cbNalSizes)
                 throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, $"Invalid HEVC420 NAL size table length {cbNalSizes}.");
 
+            nalLengths = cursor.Slice(4, (int)cbNalSizes);
             long sumNalBytes = 0;
-            int nalCount = (int)(cbNalSizes / 4u);
-            int pos = 4;
-            for (int i = 0; i < nalCount; i++)
-            {
-                sumNalBytes += BinaryPrimitives.ReadUInt32LittleEndian(cursor.Slice(pos, 4));
-                pos += 4;
-            }
+            for (int pos = 0; pos < nalLengths.Length; pos += 4)
+                sumNalBytes += BinaryPrimitives.ReadUInt32LittleEndian(nalLengths[pos..]);
 
-            cursor = cursor[pos..];
-            if (negotiatedVersion is RdpgfxCapVersions.V113 or RdpgfxCapVersions.V115)
+            cursor = cursor[(4 + nalLengths.Length)..];
+            hasFrameAttributes = negotiatedVersion is RdpgfxCapVersions.V113 or RdpgfxCapVersions.V115;
+            frameAttributes = 0;
+            if (hasFrameAttributes)
             {
                 if (cursor.Length < 1)
                     throw new HvRdpProtocolException(HvRdpErrorCode.ProtocolViolation, "Missing HEVC420 frameAttributes byte on RDPGFX 11.3/11.5.");
+                frameAttributes = cursor[0];
                 cursor = cursor[1..];
             }
 
