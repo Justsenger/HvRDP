@@ -136,6 +136,12 @@ internal sealed partial class SessionRuntime : IAsyncDisposable, IHvRdpDiagnosti
         return Graphics.SubscribeGpuFrames(onGpuFrameAvailable, out reader);
     }
 
+    public IDisposable SubscribeDirectGpuFrames(Action onGpuFrameAvailable, out IHvRdpDirectGpuFrameReader reader)
+    {
+        ArgumentNullException.ThrowIfNull(onGpuFrameAvailable);
+        return Graphics.SubscribeDirectGpuFrames(onGpuFrameAvailable, out reader);
+    }
+
     public HvRdpFrame? CaptureFrame()
     {
         if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _connected) == 0)

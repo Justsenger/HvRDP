@@ -103,22 +103,16 @@ internal sealed unsafe partial class FrameCompositor
         int rowBytes = rect.Width * 4;
         if (!bottomUp && rect.Left == 0 && dstStride == rowBytes && srcStride == rowBytes)
         {
-            Buffer.MemoryCopy(
-                srcPixels + (long)rect.Top * rowBytes,
-                dstPixels + (long)rect.Top * rowBytes,
-                (long)rect.Height * rowBytes,
-                (long)rect.Height * rowBytes);
+            CopyOpaque(srcPixels + (long)rect.Top * rowBytes,
+                dstPixels + (long)rect.Top * rowBytes, rect.Height * rowBytes);
             return;
         }
 
         for (int y = rect.Top; y < rect.Bottom; y++)
         {
             int srcY = bottomUp ? (dstHeight - 1 - y) : y;
-            Buffer.MemoryCopy(
-                srcPixels + (long)srcY * srcStride + (long)rect.Left * 4,
-                dstPixels + (long)y * dstStride + (long)rect.Left * 4,
-                rowBytes,
-                rowBytes);
+            CopyOpaque(srcPixels + (long)srcY * srcStride + (long)rect.Left * 4,
+                dstPixels + (long)y * dstStride + (long)rect.Left * 4, rowBytes);
         }
     }
 
@@ -127,6 +121,13 @@ internal sealed unsafe partial class FrameCompositor
         if (rect.IsEmpty)
             return;
         int rowBytes = rect.Width * 4;
+        if (rect.Left == 0 && rowBytes == dstStride && dstStride == srcStride)
+        {
+            long offset = (long)rect.Top * dstStride;
+            long bytes = (long)rect.Height * dstStride;
+            Buffer.MemoryCopy(src + offset, dst + offset, bytes, bytes);
+            return;
+        }
         for (int y = rect.Top; y < rect.Bottom; y++)
         {
             Buffer.MemoryCopy(
@@ -304,55 +305,33 @@ internal sealed unsafe partial class FrameCompositor
         return true;
     }
 
-    internal static void FillOpaqueAlphaRect(byte* pixels, int stride, HvRdpRect rect)
-    {
-        if (rect.IsEmpty || pixels == null)
-            return;
-
-        if (rect.Left == 0 && rect.Width * 4 == stride)
-        {
-            FillOpaqueAlphaContiguous(pixels + (long)rect.Top * stride, rect.Height * stride);
-            return;
-        }
-
-        int rowBytes = rect.Width * 4;
-        for (int y = rect.Top; y < rect.Bottom; y++)
-        {
-            FillOpaqueAlphaContiguous(pixels + (long)y * stride + (long)rect.Left * 4, rowBytes);
-        }
-    }
-
-    private static void FillOpaqueAlphaContiguous(byte* ptr, int byteCount)
+    // All pending pixels enter the compositor through this copy (or opaque black).
+    // Unaligned rows and tails must never touch padding or the following scanline.
+    internal static void CopyOpaque(byte* src, byte* dst, int byteCount)
     {
         int offset = 0;
-        if (Vector256.IsHardwareAccelerated && byteCount >= 32)
+        if (Vector256.IsHardwareAccelerated)
         {
-            Vector256<uint> mask = Vector256.Create(0xFF000000u);
+            var mask = Vector256.Create(0xFF000000u);
             for (; offset <= byteCount - 32; offset += 32)
             {
-                var v = Vector256.Load((uint*)(ptr + offset));
-                Vector256.BitwiseOr(v, mask).Store((uint*)(ptr + offset));
+                var pixel = Vector256.Load((uint*)(src + offset)) | mask;
+                pixel.Store((uint*)(dst + offset));
             }
         }
-        else if (Vector128.IsHardwareAccelerated && byteCount >= 16)
+        if (Vector128.IsHardwareAccelerated)
         {
-            Vector128<uint> mask = Vector128.Create(0xFF000000u);
+            var mask = Vector128.Create(0xFF000000u);
             for (; offset <= byteCount - 16; offset += 16)
             {
-                var v = Vector128.Load((uint*)(ptr + offset));
-                Vector128.BitwiseOr(v, mask).Store((uint*)(ptr + offset));
+                var pixel = Vector128.Load((uint*)(src + offset)) | mask;
+                pixel.Store((uint*)(dst + offset));
             }
         }
-
-        for (; offset <= byteCount - 8; offset += 8)
+        for (; offset < byteCount; offset += 4)
         {
-            ulong* p64 = (ulong*)(ptr + offset);
-            *p64 |= 0xFF000000FF000000UL;
-        }
-
-        for (int i = offset + 3; i < byteCount; i += 4)
-        {
-            ptr[i] = 255;
+            uint pixel = *(uint*)(src + offset) | 0xFF000000u;
+            *(uint*)(dst + offset) = pixel;
         }
     }
 }

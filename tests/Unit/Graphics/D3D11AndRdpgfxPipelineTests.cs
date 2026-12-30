@@ -202,11 +202,11 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
     internal static void VerifySharedGpuTexturePixels(HvRdpGpuFrame gf, Action<ReadOnlySpan<byte>, int>? verify = null)
     {
         Span<uint> levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
-        int hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out void* cdev, out _, out void* cctx);
-        if (Failed(hr))
-            hr = D3D11CreateDevice(null, D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out cdev, out _, out cctx);
-
-        Assert.IsTrue(Succeeded(hr) && cdev != null && cctx != null);
+        // A shared resource must be opened on its producer's physical adapter.
+        // The default adapter may differ on a multi-GPU host.
+        nint[] adapters = EnumerateHardwareAdapterCandidates(gf.AdapterLuid);
+        void* cdev = null;
+        void* cctx = null;
         void* dev1 = null;
         void* sharedTex = null;
         void* mutex = null;
@@ -214,8 +214,19 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
 
         try
         {
+            foreach (var adapter in adapters)
+            {
+                if (Failed(Adapter1_GetDesc1((void*)adapter, out var desc)) ||
+                    desc.AdapterLuid.ToInt64() != gf.AdapterLuid) continue;
+                Assert.AreEqual(S_OK, D3D11CreateDevice((void*)adapter, D3D_DRIVER_TYPE_UNKNOWN,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, out cdev, out _, out cctx));
+                break;
+            }
+            Assert.IsTrue(cdev != null && cctx != null, $"Missing frame adapter {gf.AdapterLuid:X}.");
             Assert.IsTrue(Succeeded(QueryInterface(cdev, IID_ID3D11Device1, out dev1)) && dev1 != null);
-            Assert.IsTrue(Succeeded(Device1_OpenSharedResource1(dev1, gf.TextureHandle.DangerousGetHandle(), IID_ID3D11Texture2D, out sharedTex)) && sharedTex != null);
+            Assert.AreEqual(S_OK, Device1_OpenSharedResource1(dev1, gf.TextureHandle.DangerousGetHandle(),
+                IID_ID3D11Texture2D, out sharedTex), $"Shared frame adapter {gf.AdapterLuid:X}.");
+            Assert.IsTrue(sharedTex != null);
             Assert.IsTrue(Succeeded(QueryInterface(sharedTex, IID_IDXGIKeyedMutex, out mutex)) && mutex != null);
 
             Texture2D_GetDesc(sharedTex, out D3D11_TEXTURE2D_DESC sd);
@@ -265,6 +276,7 @@ public sealed unsafe partial class D3D11AndRdpgfxPipelineTests
             SafeRelease(ref sharedTex);
             SafeRelease(ref dev1);
             SafeRelease(ref cctx);
+            foreach (var adapter in adapters) ReleaseRaw((void*)adapter);
             SafeRelease(ref cdev);
         }
     }

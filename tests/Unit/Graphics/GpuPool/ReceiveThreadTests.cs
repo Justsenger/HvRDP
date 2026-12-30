@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using HvRDP.Graphics;
@@ -58,7 +57,6 @@ public sealed partial class ReceiveThreadTests : TrackResources
     public async Task TwoProducersKeepOneApartmentThroughFaultsAndReentry(int faultEvery, int cancelEvery)
     {
         var worker = new GraphicsReceiveThread();
-        var queue = Read<BlockingCollection<Action>>(worker, "_next");
         Thread? owner = null;
         try
         {
@@ -112,7 +110,7 @@ public sealed partial class ReceiveThreadTests : TrackResources
             await worker.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(8));
         }
         Assert.IsFalse(owner.IsAlive);
-        Assert.ThrowsExactly<ObjectDisposedException>(() => _ = queue.Count);
+        Assert.ThrowsExactly<ObjectDisposedException>(() => worker.UnsafeOnCompleted(static () => { }));
         Assert.ThrowsExactly<ObjectDisposedException>(() => { _ = worker.InvokeAsync(() => 1); });
     }
 

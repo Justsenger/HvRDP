@@ -50,10 +50,10 @@ internal static class RlgrDecoder
                     vk += cnt;
                 }
 
-                bs.Shift(vk % 32u);
-                if (bs.RemainingBits < 1)
+                if (bs.RemainingBits <= cnt)
                     break;
-                bs.Shift(1);
+                if (cnt == 31) bs.Shift32();
+                else bs.Shift(cnt + 1);
 
                 while (vk > 0)
                 {
@@ -97,7 +97,7 @@ internal static class RlgrDecoder
                     vk += cnt;
                 }
 
-                bs.Shift(vk % 32u);
+                if (vk != 0) bs.Shift(cnt);
                 if (bs.RemainingBits < 1)
                     return false;
                 bs.Shift(1);
@@ -142,7 +142,14 @@ internal static class RlgrDecoder
                 int zeroCount = (int)Math.Min(run, (uint)(dstLen - outPos));
                 if (zeroCount > 0)
                 {
-                    dst.Slice(outPos, zeroCount).Clear();
+                    if (zeroCount <= 4)
+                    {
+                        dst[outPos] = 0;
+                        if (zeroCount >= 2) dst[outPos + 1] = 0;
+                        if (zeroCount >= 3) dst[outPos + 2] = 0;
+                        if (zeroCount == 4) dst[outPos + 3] = 0;
+                    }
+                    else dst.Slice(outPos, zeroCount).Clear();
                     outPos += zeroCount;
                 }
 
@@ -168,7 +175,7 @@ internal static class RlgrDecoder
                     vk += cnt;
                 }
 
-                bs.Shift(vk % 32u);
+                if (vk != 0) bs.Shift(cnt);
                 if (bs.RemainingBits < 1)
                 {
                     if (vk != 0) return false;

@@ -1,10 +1,54 @@
+using System.Buffers;
 using HvRDP.Codecs;
+using HvRDP.Memory;
 
 namespace HvRDP.Graphics;
 
 internal sealed partial class GfxSurfacePipeline
 {
-    public void WireToSurfaceUncompressed(ushort surfaceId, GfxSurfacePixelFormat format, HvRdpRect destRect, ReadOnlySpan<byte> bitmapData)
+    private readonly Region16 _invalid = new();
+
+    // External providers and classic RemoteFX can write pixels before rejecting a
+    // later block. Protect only the overlap with an earlier, unflushed command.
+    private readonly ref struct PendingPixels : IDisposable
+    {
+        private readonly byte[]? _saved;
+        private readonly HvRdpRect _bounds;
+        private readonly GfxSurface _surface;
+
+        internal PendingPixels(GfxSurface surface, HvRdpRect write)
+        {
+            _surface = surface;
+            if (surface.PendingUpload is not { Count: > 0 } pending) return;
+            foreach (var r in pending)
+                _bounds = _bounds.UnionBounds(write.Intersect(r));
+            if (_bounds.IsEmpty) return;
+            _saved = ArrayPool<byte>.Shared.Rent(_bounds.Width * _bounds.Height * 4);
+            Transfer(restore: false);
+        }
+
+        internal void Restore() => Transfer(restore: true);
+
+        private void Transfer(bool restore)
+        {
+            if (_saved == null) return;
+            int bytes = _bounds.Width * 4;
+            for (int y = 0; y < _bounds.Height; y++)
+            {
+                var row = _surface.CpuMirror.AsSpan((_bounds.Top + y) * _surface.CpuStride + _bounds.Left * 4, bytes);
+                var copy = _saved.AsSpan(y * bytes, bytes);
+                if (restore) copy.CopyTo(row);
+                else row.CopyTo(copy);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_saved != null) ArrayPool<byte>.Shared.Return(_saved);
+        }
+    }
+
+    public unsafe void WireToSurfaceUncompressed(ushort surfaceId, GfxSurfacePixelFormat format, HvRdpRect destRect, ReadOnlySpan<byte> bitmapData)
     {
         _activeHevc = false;
         _recordCodecMask(RdpgfxObservedCodecBits.Uncompressed);
@@ -39,16 +83,20 @@ internal sealed partial class GfxSurfacePipeline
             int offX = cr.Left - destRect.Left;
             int offY = cr.Top - destRect.Top;
 
+            bool opaqueInput = format == GfxSurfacePixelFormat.Xrgb8888 || s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888;
             for (int y = 0; y < copyH; y++)
             {
-                bitmapData.Slice((offY + y) * srcStride32 + offX * 4, rowBytes)
-                    .CopyTo(s.CpuMirror.AsSpan((cr.Top + y) * s.CpuStride + cr.Left * 4, rowBytes));
+                var src = bitmapData.Slice((offY + y) * srcStride32 + offX * 4, rowBytes);
+                var dst = s.CpuMirror.AsSpan((cr.Top + y) * s.CpuStride + cr.Left * 4, rowBytes);
+                if (!opaqueInput) src.CopyTo(dst);
+                else
+                {
+                    fixed (byte* input = src, output = dst)
+                        FrameCompositor.CopyOpaque(input, output, rowBytes);
+                }
             }
 
-            if (format == GfxSurfacePixelFormat.Xrgb8888 || s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888)
-                D3D11Backend.ForceOpaqueAlpha(s.CpuMirror, s.CpuStride, cr);
-
-            _backend.UploadCpuRectLocked(s, cr);
+            _backend.UploadCpuRectLocked(s, cr, _inFrame);
             s.RecordDirty(cr);
             _frameHasNewContent = true;
         }
@@ -70,6 +118,7 @@ internal sealed partial class GfxSurfacePipeline
             if (s is null)
                 return;
 
+            _backend.FlushUploadsLocked();
             _frameHasNewContent = true;
             try
             {
@@ -102,6 +151,7 @@ internal sealed partial class GfxSurfacePipeline
             if (s is null)
                 return;
 
+            _backend.FlushUploadsLocked();
             _frameHasNewContent = true;
             try
             {
@@ -152,6 +202,7 @@ internal sealed partial class GfxSurfacePipeline
             GfxSurface? s = _store.FindSurfaceLocked(surfaceId);
             if (s is null) return;
 
+            _backend.FlushUploadsLocked();
             _frameHasNewContent = true;
             try
             {
@@ -182,7 +233,9 @@ internal sealed partial class GfxSurfacePipeline
                 return;
 
             _recordCodecMask(RdpgfxObservedCodecBits.NsCodec);
-            _backend.UploadCpuRectLocked(s, clipped);
+            s.CpuMirrorNeedsAlphaFix |= s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888 &&
+                format == GfxSurfacePixelFormat.Argb8888;
+            _backend.UploadCpuRectLocked(s, clipped, _inFrame);
             s.RecordDirty(clipped);
             _frameHasNewContent = true;
         }
@@ -222,6 +275,13 @@ internal sealed partial class GfxSurfacePipeline
         if (_softwareCodecs is null || data.IsEmpty)
             return;
 
+        if (codecId is RdpgfxCodecIds.CaProgressive or RdpgfxCodecIds.CaProgressiveV2 &&
+            _softwareCodecs is GfxSoftwareCodecProvider provider)
+        {
+            DecodeProgressive(provider.Progressive, surfaceId, contextId, data, destRect);
+            return;
+        }
+
         lock (_lock)
         {
             if (_disposed)
@@ -243,14 +303,18 @@ internal sealed partial class GfxSurfacePipeline
                     if (!_backend.EnsureCpuMirrorLocked(s, cr, syncExisting) || s.CpuMirror is null)
                         return;
 
+                    using var prior = _softwareCodecs is GfxSoftwareCodecProvider ? default : new PendingPixels(s, cr);
                     if (_softwareCodecs.TryDecodeClearCodec(data, destRect.Width, destRect.Height, s.CpuMirror, s.CpuStride, format, cr.Left, cr.Top, s.Width, s.Height))
                     {
-                        _backend.UploadCpuRectLocked(s, cr);
+                        s.CpuMirrorNeedsAlphaFix |= s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888 &&
+                            (format == GfxSurfacePixelFormat.Argb8888 || _softwareCodecs is not GfxSoftwareCodecProvider);
+                        _backend.UploadCpuRectLocked(s, cr, _inFrame);
                         s.RecordDirty(cr);
                         _frameHasNewContent = true;
                     }
                     else
                     {
+                        prior.Restore();
                         s.MarkGpuAhead(cr);
                     }
                     break;
@@ -266,7 +330,8 @@ internal sealed partial class GfxSurfacePipeline
                     if (!_backend.EnsureCpuMirrorLocked(s, fullR, syncExisting: true) || s.CpuMirror is null)
                         return;
 
-                    var invalid = new Region16();
+                    var invalid = _invalid;
+                    invalid.Clear();
                     if (_softwareCodecs.TryDecodeProgressive(
                         surfaceId,
                         _activeFrameId,
@@ -279,9 +344,11 @@ internal sealed partial class GfxSurfacePipeline
                         s.Height,
                         destRect.Left,
                         destRect.Top,
-                            invalid, contextId))
+                        invalid, contextId))
                     {
-                        _backend.UploadRegion16Locked(s, invalid);
+                        s.CpuMirrorNeedsAlphaFix |= s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888 &&
+                            _softwareCodecs is not GfxSoftwareCodecProvider;
+                        _backend.UploadRegion16Locked(s, invalid, _inFrame);
                         if (_softwareCodecs.LastProgressiveWasUpgradeOnly)
                             _frameHasProgressiveUpgrade = true;
                         else
@@ -305,7 +372,9 @@ internal sealed partial class GfxSurfacePipeline
 
                     if (_softwareCodecs.TryDecodePlanar(data, destRect.Width, destRect.Height, s.CpuMirror, s.CpuStride, format, cr))
                     {
-                        _backend.UploadCpuRectLocked(s, cr);
+                        s.CpuMirrorNeedsAlphaFix |= s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888 &&
+                            (format == GfxSurfacePixelFormat.Argb8888 || _softwareCodecs is not GfxSoftwareCodecProvider);
+                        _backend.UploadCpuRectLocked(s, cr, _inFrame);
                         s.RecordDirty(cr);
                         _frameHasNewContent = true;
                     }
@@ -324,14 +393,21 @@ internal sealed partial class GfxSurfacePipeline
                     if (!_backend.EnsureCpuMirrorLocked(s, cr, syncExisting: true) || s.CpuMirror is null)
                         return;
 
-                    var invalid = new Region16();
+                    var invalid = _invalid;
+                    invalid.Clear();
+                    using var prior = new PendingPixels(s, new(cr.Left, cr.Top, s.Width, s.Height));
                     if (_softwareCodecs.TryDecodeRemoteFx(data, s.CpuMirror, s.CpuStride, format, s.Width, s.Height, destRect.Left, destRect.Top, invalid))
                     {
-                        _backend.UploadRegion16Locked(s, invalid);
+                        s.CpuMirrorNeedsAlphaFix |= s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888 &&
+                            _softwareCodecs is not GfxSoftwareCodecProvider;
+                        _backend.UploadRegion16Locked(s, invalid, _inFrame);
                         _frameHasNewContent = true;
                     }
                     else
+                    {
+                        prior.Restore();
                         s.MarkGpuAhead(cr);
+                    }
                     break;
                 }
             }

@@ -14,6 +14,7 @@ internal sealed class GfxSoftwareCodecProvider : IGfxSoftwareCodecProvider
     private readonly ProgressiveDecoder _progressive = new();
     private readonly RemoteFxDecoder _rfx = new();
 
+    internal ProgressiveDecoder Progressive => _progressive;
     internal int ProgressiveContexts => _progressive.ContextCount;
     public bool LastProgressiveWasUpgradeOnly => _progressive.LastFrameWasUpgradeOnly;
 
@@ -147,5 +148,10 @@ internal sealed class GfxSoftwareCodecProvider : IGfxSoftwareCodecProvider
             invalidRegion);
     }
 
-    public void Dispose() => ResetCodecs(resetClearCodec: true);
+    public void Dispose()
+    {
+        _progressive.Dispose();
+        _clear.Reset();
+        _rfx.Reset();
+    }
 }

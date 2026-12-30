@@ -1,13 +1,13 @@
 using System.Runtime.Intrinsics;
+using System.Runtime.InteropServices;
 
 namespace HvRDP.Codecs;
 
 internal sealed partial class ProgressiveDecoder
 {
-    private bool DecompressTileFirst(ReadOnlySpan<byte> fullStream, ProgressiveTile tile)
+    private bool DecompressTileFirst(ReadOnlySpan<byte> fullStream, ProgressiveTile tile, Scratch scratch)
     {
         tile.Pass = 1;
-        bool coeffDiff = (tile.Flags & RfxTileDifference) != 0;
         bool extrapolate = (_regionFlags & RfxDwtReduceExtrapolate) != 0;
         _ = _contextFlags & RfxSubbandDiffing;
 
@@ -46,68 +46,64 @@ internal sealed partial class ProgressiveDecoder
             return false;
         }
 
-        if (!DecodeFirstComponent(fullStream.Slice(tile.YOff, tile.YLen), in shiftY, _bufY, tile.CurrentY, tile.SignY, coeffDiff, extrapolate) ||
-            !DecodeFirstComponent(fullStream.Slice(tile.CbOff, tile.CbLen), in shiftCb, _bufCb, tile.CurrentCb, tile.SignCb, coeffDiff, extrapolate) ||
-            !DecodeFirstComponent(fullStream.Slice(tile.CrOff, tile.CrLen), in shiftCr, _bufCr, tile.CurrentCr, tile.SignCr, coeffDiff, extrapolate))
+        if (!DecodeFirstComponent(fullStream.Slice(tile.YOff, tile.YLen), in shiftY, scratch.Y, tile.CurrentY, tile.SignY, tile.Base?.CurrentY, scratch.Temp, extrapolate) ||
+            !DecodeFirstComponent(fullStream.Slice(tile.CbOff, tile.CbLen), in shiftCb, scratch.Cb, tile.CurrentCb, tile.SignCb, tile.Base?.CurrentCb, scratch.Temp, extrapolate) ||
+            !DecodeFirstComponent(fullStream.Slice(tile.CrOff, tile.CrLen), in shiftCr, scratch.Cr, tile.CurrentCr, tile.SignCr, tile.Base?.CurrentCr, scratch.Temp, extrapolate))
         {
             return false;
         }
 
-        RfxMathPrimitives.YCbCrToBgra64x64(_bufY, _bufCb, _bufCr, tile.Bgra);
+        RfxMathPrimitives.YCbCrToBgra64x64(scratch.Y, scratch.Cb, scratch.Cr, tile.Bgra);
         return true;
     }
 
-    private bool DecodeFirstComponent(
+    private static bool DecodeFirstComponent(
         ReadOnlySpan<byte> data,
         in ComponentQuant shift,
         Span<short> buffer,
         Span<short> current,
         Span<short> sign,
-        bool coeffDiff,
+        ReadOnlySpan<short> previous,
+        Span<short> temp,
         bool extrapolate)
     {
         if (!RlgrDecoder.TryDecode(RlgrMode.Rlgr1, data, buffer))
             return false;
 
-        buffer.CopyTo(sign);
-
         if (!extrapolate)
         {
-            RfxMathPrimitives.DifferentialDecode(buffer.Slice(4032, 64));
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(0, 1024), shift.HL1);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(1024, 1024), shift.LH1);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(2048, 1024), shift.HH1);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3072, 256), shift.HL2);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3328, 256), shift.LH2);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3584, 256), shift.HH2);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3840, 64), shift.HL3);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3904, 64), shift.LH3);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3968, 64), shift.HH3);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(4032, 64), shift.LL3);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 0, 1024, shift.HL1);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 1024, 1024, shift.LH1);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 2048, 1024, shift.HH1);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 3072, 256, shift.HL2);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 3328, 256, shift.LH2);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 3584, 256, shift.HH2);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 3840, 64, shift.HL3);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 3904, 64, shift.LH3);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 3968, 64, shift.HH3);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 4032, 64, shift.LL3, ll: true);
         }
         else
         {
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(0, 1023), shift.HL1);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(1023, 1023), shift.LH1);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(2046, 961), shift.HH1);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3007, 272), shift.HL2);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3279, 272), shift.LH2);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3551, 256), shift.HH2);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3807, 72), shift.HL3);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3879, 72), shift.LH3);
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(3951, 64), shift.HH3);
-            RfxMathPrimitives.DifferentialDecode(buffer.Slice(4015, 81));
-            RfxMathPrimitives.LeftShiftInPlace(buffer.Slice(4015, 81), shift.LL3);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 0, 1023, shift.HL1);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 1023, 1023, shift.LH1);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 2046, 961, shift.HH1);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 3007, 272, shift.HL2);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 3279, 272, shift.LH2);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 3551, 256, shift.HH2);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 3807, 72, shift.HL3);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 3879, 72, shift.LH3);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 3951, 64, shift.HH3);
+            RfxMathPrimitives.ExpandBand(buffer, sign, current, previous, 4015, 81, shift.LL3, ll: true);
         }
 
-        ApplyDwt2D(buffer, current, coeffDiff, extrapolate, reverse: false);
+        ApplyDwt2D(buffer, temp, extrapolate);
         return true;
     }
 
-    private bool DecompressTileUpgrade(ReadOnlySpan<byte> fullStream, ProgressiveTile tile)
+    private bool DecompressTileUpgrade(ReadOnlySpan<byte> fullStream, ProgressiveTile tile, Scratch scratch)
     {
         tile.Pass++;
-        bool coeffDiff = (tile.Flags & RfxTileDifference) != 0;
         bool extrapolate = (_regionFlags & RfxDwtReduceExtrapolate) != 0;
 
         if (tile.QuantIdxY >= _numQuant || tile.QuantIdxCb >= _numQuant || tile.QuantIdxCr >= _numQuant)
@@ -157,42 +153,42 @@ internal sealed partial class ProgressiveDecoder
         if (!UpgradeComponent(
                 in shiftY,
                 in yNumBits,
-                _bufY,
+                scratch.Y,
                 tile.CurrentY,
                 tile.SignY,
                 fullStream.Slice(tile.YSrlOff, tile.YSrlLen),
                 fullStream.Slice(tile.YRawOff, tile.YRawLen),
-                coeffDiff,
+                scratch.Temp,
                 extrapolate) ||
             !UpgradeComponent(
                 in shiftCb,
                 in cbNumBits,
-                _bufCb,
+                scratch.Cb,
                 tile.CurrentCb,
                 tile.SignCb,
                 fullStream.Slice(tile.CbSrlOff, tile.CbSrlLen),
                 fullStream.Slice(tile.CbRawOff, tile.CbRawLen),
-                coeffDiff,
+                scratch.Temp,
                 extrapolate) ||
             !UpgradeComponent(
                 in shiftCr,
                 in crNumBits,
-                _bufCr,
+                scratch.Cr,
                 tile.CurrentCr,
                 tile.SignCr,
                 fullStream.Slice(tile.CrSrlOff, tile.CrSrlLen),
                 fullStream.Slice(tile.CrRawOff, tile.CrRawLen),
-                coeffDiff,
+                scratch.Temp,
                 extrapolate))
         {
             return false;
         }
 
-        RfxMathPrimitives.YCbCrToBgra64x64(_bufY, _bufCb, _bufCr, tile.Bgra);
+        RfxMathPrimitives.YCbCrToBgra64x64(scratch.Y, scratch.Cb, scratch.Cr, tile.Bgra);
         return true;
     }
 
-    private bool UpgradeComponent(
+    private static bool UpgradeComponent(
         in ComponentQuant shift,
         in ComponentQuant numBits,
         Span<short> buffer,
@@ -200,7 +196,7 @@ internal sealed partial class ProgressiveDecoder
         Span<short> sign,
         ReadOnlySpan<byte> srlData,
         ReadOnlySpan<byte> rawData,
-        bool coeffDiff,
+        Span<short> temp,
         bool extrapolate)
     {
         var state = new UpgradeState
@@ -256,7 +252,8 @@ internal sealed partial class ProgressiveDecoder
                 return false;
         }
 
-        ApplyDwt2D(buffer, current, coeffDiff, extrapolate, reverse: true);
+        current.CopyTo(buffer);
+        ApplyDwt2D(buffer, temp, extrapolate);
         return true;
     }
 
@@ -273,6 +270,13 @@ internal sealed partial class ProgressiveDecoder
         int scale = 1 << shift;
         for (int i = 0; i < current.Length; i++)
         {
+            if (Vector256.IsHardwareAccelerated && state.NonLL && state.Nz >= 16 && i <= current.Length - 16 &&
+                Vector256.LoadUnsafe(ref sign[i]) == Vector256<short>.Zero)
+            {
+                state.Nz -= 16;
+                i += 15;
+                continue;
+            }
             if (Vector128.IsHardwareAccelerated && i <= current.Length - 4 && numBits <= 8)
             {
                 var signs = state.NonLL ? Vector64.LoadUnsafe(ref sign[i]) : Vector64.Create((short)1);
@@ -320,7 +324,10 @@ internal sealed partial class ProgressiveDecoder
     internal static bool RefineFour(ref RfxBitStream raw, scoped Span<short> values, Vector64<short> signs, int bits, int shift)
     {
         uint word = raw.Accumulator;
-        var fields = Vector128.Create(word, word << bits, word << (2 * bits), word << (3 * bits));
+        var fields = System.Runtime.Intrinsics.X86.Avx2.IsSupported
+            ? System.Runtime.Intrinsics.X86.Avx2.ShiftLeftLogicalVariable(Vector128.Create(word),
+                Vector128.Create(0u, (uint)bits, (uint)(2 * bits), (uint)(3 * bits)))
+            : Vector128.Create(word, word << bits, word << (2 * bits), word << (3 * bits));
         var magnitude = (fields >>> (32 - bits)).AsInt32();
         var negative = Vector128.WidenLower(signs.ToVector128Unsafe()) >> 31;
         var signed = (magnitude ^ negative) - negative;
@@ -404,24 +411,12 @@ internal sealed partial class ProgressiveDecoder
         return sign ? (short)(-(int)mag) : (short)mag;
     }
 
-    private void ApplyDwt2D(
-        Span<short> buffer,
-        Span<short> current,
-        bool coeffDiff,
-        bool extrapolate,
-        bool reverse)
+    private static void ApplyDwt2D(Span<short> buffer, Span<short> temp, bool extrapolate)
     {
-        if (reverse)
-            current.CopyTo(buffer);
-        else if (!coeffDiff)
-            buffer.CopyTo(current);
-        else
-            RfxMathPrimitives.AddInPlaceDual(buffer, current);
-
         if (!extrapolate)
-            RfxMathPrimitives.Dwt2DDecodeStandard(buffer, _dwtTemp);
+            RfxMathPrimitives.Dwt2DDecodeStandard(buffer, temp);
         else
-            RfxMathPrimitives.Dwt2DDecodeExtrapolated(buffer, _dwtTemp);
+            RfxMathPrimitives.Dwt2DDecodeExtrapolated(buffer, temp);
     }
 
     private bool UpdateTiles(
@@ -429,7 +424,7 @@ internal sealed partial class ProgressiveDecoder
         int dstLength, int dstStride, int destX, int destY, List<Blit> draws)
     {
         var clippingRects = _clip;
-        clippingRects.Clear();
+        _unions.Clear();
         for (int i = 0; i < _regionRects.Count; i++)
         {
             var (rx, ry, rw, rh) = _regionRects[i];
@@ -439,9 +434,10 @@ internal sealed partial class ProgressiveDecoder
             long cb = Math.Min(cy + rh, surface.Height);
 
             if (cr > cx && cb > cy)
-                clippingRects.UnionRect(new HvRdpRect((int)cx, (int)cy, (int)cr, (int)cb));
+                _unions.Add(new HvRdpRect((int)cx, (int)cy, (int)cr, (int)cb));
         }
 
+        clippingRects.SetUnion(CollectionsMarshal.AsSpan(_unions));
         var updateRegion = _update;
         updateRegion.Clear();
         foreach (ProgressiveTile tile in surface.Frame.Tiles.Values)

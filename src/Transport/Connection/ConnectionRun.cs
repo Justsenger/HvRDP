@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using HvRDP.Channels;
 using HvRDP.Memory;
@@ -21,7 +22,7 @@ internal sealed class ConnectionRun : IAsyncDisposable
     internal IRdpSecurityLayer? Security;
     internal ushort UserId, IoId, MessageId;
     internal uint ShareId, LastError;
-    internal int InputFlags;
+    internal int InputFlags, ShareDeactivated;
     // 0 = idle, 1 = login awaiting dispatch, 2 = a frame was also presented before dispatch.
     internal int LoginPending;
     internal int LoginDispatched;
@@ -105,6 +106,7 @@ internal sealed class ConnectionRun : IAsyncDisposable
     {
         ClassicWidth = demand.DesktopWidth > 0 ? demand.DesktopWidth : Options.Width;
         ClassicHeight = demand.DesktopHeight > 0 ? demand.DesktopHeight : Options.Height;
+        Volatile.Write(ref ShareDeactivated, 0);
         SetInputFlags(demand.ServerSupportsFastPathInput ? demand.ServerInputFlags : (ushort)0);
     }
 
@@ -114,7 +116,7 @@ internal sealed class ConnectionRun : IAsyncDisposable
     internal void Acknowledge(uint frameId)
     {
         uint share = Volatile.Read(ref ShareId);
-        if (share != 0 && UserId != 0 && IoId != 0)
+        if (share != 0 && Volatile.Read(ref ShareDeactivated) == 0 && UserId != 0 && IoId != 0)
         {
             Span<byte> payload = stackalloc byte[22];
             int length = RdpActivationAndPdu.WriteSurfaceFrameAcknowledge(share, UserId, frameId, payload);
@@ -150,6 +152,14 @@ internal sealed class ConnectionRun : IAsyncDisposable
             return;
         if (item.InlineLength != 0)
         {
+            // Never transmit a stale-ShareId Slow-Path Data PDU (e.g. frame ack) during DeactivateAll/reactivation.
+            if (item.ChannelId == IoId && item.InlineLength >= 10)
+            {
+                uint activeShare = Volatile.Read(ref ShareId);
+                if (Volatile.Read(ref ShareDeactivated) != 0 || activeShare == 0 ||
+                    BinaryPrimitives.ReadUInt32LittleEndian(item.Inline[6..10]) != activeShare)
+                    return;
+            }
             item.Inline[..item.InlineLength].CopyTo(_chunk);
             await Write(_chunk.AsMemory(0, item.InlineLength)).ConfigureAwait(false);
             return;
@@ -185,19 +195,12 @@ internal sealed class ConnectionRun : IAsyncDisposable
     internal async Task SendActivationFinalizationAsync(DemandActiveInfo demand, CancellationToken cancellationToken)
     {
         byte[] confirm = RdpActivationAndPdu.BuildConfirmActiveMcsPayload(demand, UserId, Options, Security, wrapWithSecurityLayer: false);
-        await Writer.WriteMcsSendDataAsync(UserId, IoId, 0, confirm, Security, cancellationToken).ConfigureAwait(false);
-
         byte[] sync = RdpActivationAndPdu.BuildSynchronizeMcsPayload(demand.ShareId, UserId, securityLayer: null);
-        await Writer.WriteMcsSendDataAsync(UserId, IoId, 0, sync, Security, cancellationToken).ConfigureAwait(false);
-
         byte[] coop = RdpActivationAndPdu.BuildControlMcsPayload(demand.ShareId, UserId, action: 0x0004, securityLayer: null);
-        await Writer.WriteMcsSendDataAsync(UserId, IoId, 0, coop, Security, cancellationToken).ConfigureAwait(false);
-
         byte[] reqCtrl = RdpActivationAndPdu.BuildControlMcsPayload(demand.ShareId, UserId, action: 0x0001, securityLayer: null);
-        await Writer.WriteMcsSendDataAsync(UserId, IoId, 0, reqCtrl, Security, cancellationToken).ConfigureAwait(false);
-
         byte[] fontList = RdpActivationAndPdu.BuildFontListMcsPayload(demand.ShareId, UserId, securityLayer: null);
-        await Writer.WriteMcsSendDataAsync(UserId, IoId, 0, fontList, Security, cancellationToken).ConfigureAwait(false);
+        await Writer.WriteMcsSendDataBatchAsync(
+            UserId, IoId, [confirm, sync, coop, reqCtrl, fontList], Security, cancellationToken).ConfigureAwait(false);
     }
 
     internal void CloseChannels()

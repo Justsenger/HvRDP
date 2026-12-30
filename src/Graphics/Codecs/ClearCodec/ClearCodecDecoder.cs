@@ -34,13 +34,19 @@ internal sealed partial class ClearCodecDecoder
     private readonly VBarEntry[] _vBarStorage = new VBarEntry[VBarCacheSize];
     private readonly VBarEntry[] _shortVBarStorage = new VBarEntry[ShortVBarCacheSize];
     private readonly Dictionary<int, VBarEntry> _undo = [];
+    // Keep one generation of displaced storage for transactional cache replacement.
+    private readonly Stack<byte[]>?[] _spareBars = new Stack<byte[]>[MaxBandHeight + 1];
+    private int _spareCount;
     private bool _started;
 
     private void SaveBar(int index, bool small)
     {
         var entries = small ? _shortVBarStorage : _vBarStorage;
-        if (_undo.TryAdd(small ? ~index : index, entries[index]))
-            entries[index] = default;
+        ref var saved = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(
+            _undo, small ? ~index : index, out bool exists);
+        if (!exists) saved = entries[index];
+        // A height-only hit may have recorded the old metadata without detaching pixels.
+        if (entries[index].Pixels == saved.Pixels) entries[index] = default;
     }
     private readonly NsCodecDecoder _nsc = new();
     private byte[] _residualScratch = [];
@@ -54,6 +60,8 @@ internal sealed partial class ClearCodecDecoder
         _seqNumber = 0;
         _vBarCursor = 0;
         _shortVBarCursor = 0;
+        Array.Clear(_spareBars);
+        _spareCount = 0;
         Array.Clear(_glyphCache);
         Array.Clear(_vBarStorage);
         Array.Clear(_shortVBarStorage);
@@ -104,7 +112,7 @@ internal sealed partial class ClearCodecDecoder
         bool committed = false;
         try
         {
-            if (!DecodePacket(src, width, height, dst, dstStride, dstHasAlpha, dstX, dstY, dstWidth, dstHeight))
+            if (!DecodeLayers(src, width, height, dst, dstStride, dstHasAlpha, dstX, dstY, dstWidth, dstHeight))
                 return false;
             _seqNumber = (uint)((sequence + 1) & 255);
             _started = committed = true;
@@ -112,15 +120,18 @@ internal sealed partial class ClearCodecDecoder
         }
         finally
         {
-            if (!committed)
+            foreach (var (slot, entry) in _undo)
             {
-                foreach (var (slot, entry) in _undo)
+                ref var live = ref (slot < 0 ? ref _shortVBarStorage[~slot] : ref _vBarStorage[slot]);
+                var spare = committed ? entry.Pixels : live.Pixels;
+                if (!committed) live = entry;
+                if (spare != null && spare != live.Pixels && _spareCount < VBarCacheSize + ShortVBarCacheSize)
                 {
-                    if (slot < 0) _shortVBarStorage[~slot] = entry;
-                    else _vBarStorage[slot] = entry;
+                    (_spareBars[spare.Length / 4] ??= new()).Push(spare);
+                    _spareCount++;
                 }
-                (_vBarCursor, _shortVBarCursor) = old;
             }
+            if (!committed) (_vBarCursor, _shortVBarCursor) = old;
             _undo.Clear();
         }
     }
@@ -252,7 +263,9 @@ internal sealed partial class ClearCodecDecoder
 
         if (populateGlyphIndex >= 0)
         {
-            var slot = new GlyphEntry { Pixels = new byte[width * height * 4] };
+            var slot = _glyphCache[populateGlyphIndex];
+            int length = width * height * 4;
+            if (slot.Pixels == null || slot.Pixels.Length < length) slot.Pixels = new byte[length];
 
             int glyphStep = width * 4;
             int copyW = Math.Min(width, dstWidth);
@@ -267,12 +280,12 @@ internal sealed partial class ClearCodecDecoder
             else if (dstY + copyH > dstHeight)
                 copyH = dstHeight - dstY;
 
-            slot.Pixels.AsSpan(0, width * height * 4).Clear();
+            if (copyW > 0 && copyH > 0 &&
+                !CheckedRect.TryComputeBufferWindow(dstX, dstY, copyW, copyH, dstStride, dst.Length, out _, out _))
+                return false;
+            if (copyW != width || copyH != height) slot.Pixels.AsSpan(0, length).Clear();
             if (copyW > 0 && copyH > 0)
             {
-                if (!CheckedRect.TryComputeBufferWindow(dstX, dstY, copyW, copyH, dstStride, dst.Length, out _, out _))
-                    return false;
-
                 int rowBytes = copyW * 4;
                 for (int y = 0; y < copyH; y++)
                 {
@@ -306,10 +319,38 @@ internal sealed partial class ClearCodecDecoder
 
         int pixelCount = (int)pixelCountLong;
         int neededBytes = pixelCount * 4;
+        // Validate compact runs before writing contiguous opaque output, including the last run.
+        if (!dstHasAlpha && dstX == 0 && width == dstWidth && dstStride == width * 4 &&
+            height <= dstHeight - dstY && (long)dstY * dstStride + neededBytes <= dst.Length &&
+            residual.Length <= pixelCount && !residual.Overlaps(dst))
+        {
+            if (!ExpandRuns(residual, pixelCount, default)) return false;
+            return ExpandRuns(residual, pixelCount, System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
+                dst.Slice(dstY * dstStride, neededBytes)));
+        }
         if (_residualScratch.Length < neededBytes)
             _residualScratch = new byte[neededBytes];
 
         Span<uint> tempPixels = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(_residualScratch.AsSpan(0, neededBytes));
+        if (!ExpandRuns(residual, pixelCount, tempPixels)) return false;
+
+        CopyBgraClampedKeepDstAlpha(
+            _residualScratch.AsSpan(0, neededBytes),
+            width * 4,
+            width,
+            height,
+            dst,
+            dstStride,
+            dstHasAlpha,
+            dstX,
+            dstY,
+            dstWidth,
+            dstHeight);
+        return true;
+    }
+
+    private static bool ExpandRuns(ReadOnlySpan<byte> residual, int pixelCount, Span<uint> tempPixels)
+    {
         int pos = 0;
         int pixelIndex = 0;
 
@@ -345,25 +386,13 @@ internal sealed partial class ClearCodecDecoder
 
             uint packed = 0xFF000000u | ((uint)r << 16) | ((uint)g << 8) | b;
             int count = (int)runLen;
-            tempPixels.Slice(pixelIndex, count).Fill(packed);
+            if (!tempPixels.IsEmpty) tempPixels.Slice(pixelIndex, count).Fill(packed);
             pixelIndex += count;
         }
 
         if (pixelIndex != pixelCount)
             return false;
 
-        CopyBgraClampedKeepDstAlpha(
-            _residualScratch.AsSpan(0, neededBytes),
-            width * 4,
-            width,
-            height,
-            dst,
-            dstStride,
-            dstHasAlpha,
-            dstX,
-            dstY,
-            dstWidth,
-            dstHeight);
         return true;
     }
 
@@ -400,18 +429,21 @@ internal sealed partial class ClearCodecDecoder
                 dst.Slice((dstY + y) * dstStride + dstX * 4, rowBytes), dstHasAlpha);
     }
 
-    private static void EnsureVBarCapacity(ref VBarEntry entry, int pixelCount)
+    private void EnsureVBarCapacity(ref VBarEntry entry, int pixelCount)
     {
         int needed = Math.Max(4, pixelCount * 4);
         if (entry.Pixels is null)
         {
-            entry.Pixels = new byte[needed];
+            if (_spareBars[needed / 4]?.TryPop(out entry.Pixels) == true)
+                _spareCount--;
+            else
+                entry.Pixels = new byte[needed];
         }
         else if (entry.Pixels.Length < needed)
         {
             int oldLen = entry.Pixels.Length;
             Array.Resize(ref entry.Pixels, needed);
-            entry.Pixels.AsSpan(oldLen).Clear();
+            BgraRows.Fill(entry.Pixels.AsSpan(oldLen), 0, false);
         }
     }
 }

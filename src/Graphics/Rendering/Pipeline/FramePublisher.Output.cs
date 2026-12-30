@@ -102,7 +102,7 @@ internal sealed unsafe partial class FramePublisher
 
         lock (_lock)
         {
-            if (_disposed)
+            if (_disposed || (FrameOpen && _directReaders.Count != 0))
                 return false;
 
             if (_awaitingFullResizeFrame)
@@ -122,7 +122,7 @@ internal sealed unsafe partial class FramePublisher
             if (!_store.HasMappedSurface || _syncedCpuSeq == seq)
                 goto exit;
 
-            GfxSurface? s = _store.GetActiveMappingLocked();
+            GfxSurface? s = PublishedMappingLocked();
             if (s is not { HasContent: true })
                 goto exit;
 
@@ -147,7 +147,7 @@ internal sealed unsafe partial class FramePublisher
         out Action[]? gpuCallbacks,
         out bool wakeCpu,
         out (int W, int H)? gpuDimsReady,
-        bool isRefinement = false)
+        bool isRefinement = false, bool forcePublish = false)
     {
         gpuCallbacks = null;
         wakeCpu = false;
@@ -187,23 +187,54 @@ internal sealed unsafe partial class FramePublisher
             s.FrameDirtyFull = true;
         }
 
+        bool changed = _store.HasMappedChangesLocked(s);
+        if (!changed && !forcePublish && !_directReplay && _gpuRetryAt is null && _pool.CurrentSequence != 0)
+        {
+            if (_directRenotify && !FrameOpen)
+            {
+                _directRenotify = false;
+                gpuCallbacks = DirectCallbacks;
+            }
+            return;
+        }
+
         if (_backend.IsHardwareD3D11)
         {
-            _pool.GetDeliveryMode(outW, outH, out bool useGpu, out bool needsResize);
-            if (useGpu)
+            _backend.FlushUploadsLocked();
+            bool enabled = _pool.GetDeliveryMode(outW, outH, out bool shared, out bool needsResize);
+            bool direct = enabled && _directReaders.Count != 0;
+            if (direct && FrameOpen)
             {
-                if (TryGpuLocked(s, outW, outH, nowMs, needsResize, out gpuCallbacks, isRefinement))
-                {
-                    gpuDimsReady = (outW, outH);
-                    return;
-                }
-                s.FrameDirtyFull = true;
+                _directReplay = true;
+                return;
             }
-            else CancelGpuRetry();
+            _directReplay = _directRenotify = false;
+            if (!shared) CancelGpuRetry();
+            bool published = shared && TryGpuLocked(s, outW, outH, nowMs, needsResize, out gpuCallbacks, isRefinement);
+            if (direct)
+            {
+                // Direct-only publication never acquires a shared slot or a keyed mutex.
+                // Advance the common sequence so a screenshot sees each new publication.
+                long sequence = published ? _pool.CurrentSequence :
+                    _pool.AdvanceSequenceOnly(_directWidth != outW || _directHeight != outH);
+                if (!published)
+                {
+                    if (shared) _pool.DiscardPendingFrame(); // The shared retry will do a full copy.
+                    _store.ClearMappedDirtyLocked(s);
+                }
+                RecordDirectLocked(s, outW, outH, sequence, isRefinement);
+                gpuCallbacks = gpuCallbacks == null ? DirectCallbacks : [.. gpuCallbacks, .. DirectCallbacks];
+            }
+            if (direct || published)
+            {
+                gpuDimsReady = (outW, outH);
+                return;
+            }
+            if (shared) s.FrameDirtyFull = true;
         }
 
         // Keep the dirty-rectangle fast path for a direct desktop mapping.
-        if (!_store.HasMappedChangesLocked(s))
+        if (!changed && !s.FrameDirtyFull)
             return;
 
         if (s.FrameDirtyFull || !_store.IsDirectMappingLocked(s, outW, outH))
@@ -226,14 +257,16 @@ internal sealed unsafe partial class FramePublisher
         for (int i = 1; i < rcCount; i++)
             bounds = bounds.UnionBounds(rects[i]);
 
+        bool mirrorCurrent = !s.GpuAheadValid && s.CpuMirror is not null;
         if (_backend.EnsureCpuMirrorLocked(s, bounds, syncExisting: false) && s.CpuMirror is not null)
         {
             // Read the union once when it also covers all GPU-only pixels, including gaps.
             bool cover = s.GpuAheadValid && bounds.Contains(s.GpuAheadBox);
             bool readbackOk = true;
             if (cover) readbackOk = _backend.ReadbackRectToCpuLocked(s, bounds);
-            else for (int i = 0; i < rcCount && readbackOk; i++)
-                readbackOk = _backend.ReadbackRectToCpuLocked(s, rects[i]);
+            else if (!mirrorCurrent)
+                for (int i = 0; i < rcCount && readbackOk; i++)
+                    readbackOk = _backend.ReadbackRectToCpuLocked(s, rects[i]);
 
             if (readbackOk && _compositor.SubmitFrameRegions(s.CpuMirror.AsSpan(0, s.CpuStride * s.Height),
                 s.Width, s.Height, s.CpuStride, bottomUp: false, rects, forceFull: false, isRefinement))
@@ -248,8 +281,11 @@ internal sealed unsafe partial class FramePublisher
 
     private bool ReadSourceLocked(GfxSurface s)
     {
+        _backend.FlushUploadsLocked();
         var full = new HvRdpRect(0, 0, s.Width, s.Height);
-        if (!_backend.EnsureCpuMirrorLocked(s, full, syncExisting: false) || !_backend.ReadbackRectToCpuLocked(s, full))
+        bool current = !s.GpuAheadValid && s.CpuMirror is not null;
+        if (!_backend.EnsureCpuMirrorLocked(s, full, syncExisting: false) ||
+            (!current && !_backend.ReadbackRectToCpuLocked(s, full)))
             return false;
         s.GpuAheadValid = false;
         return s.CpuMirror is not null;

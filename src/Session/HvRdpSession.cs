@@ -122,6 +122,14 @@ public sealed partial class HvRdpSession : IAsyncDisposable
     /// <summary>Subscribes to shared Direct3D 11 GPU frame notifications in enhanced mode.</summary>
     public IDisposable SubscribeGpuFrames(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader) => Runtime.SubscribeGpuFrames(onGpuFrameAvailable, out reader);
 
+    /// <summary>Subscribes to same-device GPU presentations in enhanced mode.</summary>
+    /// <remarks>
+    /// The callback can run synchronously and also signals device replacement. Schedule rendering on the
+    /// presentation thread and return promptly. Check the device generation before reusing a swap chain.
+    /// </remarks>
+    public IDisposable SubscribeDirectGpuFrames(Action onGpuFrameAvailable, out IHvRdpDirectGpuFrameReader reader) =>
+        Runtime.SubscribeDirectGpuFrames(onGpuFrameAvailable, out reader);
+
     /// <summary>Captures an immutable lease to the latest desktop frame, synchronizing GPU output to CPU memory if needed.</summary>
     public HvRdpFrame? CaptureFrame() => Runtime.CaptureFrame();
 

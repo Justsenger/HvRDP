@@ -7,6 +7,9 @@ namespace HvRDP.Codecs;
 internal sealed class Region16
 {
     private HvRdpRect[] _rects = [];
+    private int[] _boundaries = [];
+    private readonly List<HvRdpRect> _bands = [];
+    private readonly List<(int Left, int Right)> _spans = [];
     private int _count;
     private HvRdpRect _extents;
 
@@ -51,14 +54,29 @@ internal sealed class Region16
             return;
         }
 
-        // Collect all Y-band split boundaries from existing rectangles and the new rectangle.
-        int maxBoundaries = (_count + 1) * 2;
-        int[] ys = new int[maxBoundaries];
+        Combine(Rectangles, rect);
+    }
+
+    // The caller has already validated and clipped each rectangle. One band
+    // sweep handles all outstanding frames without rebuilding after every insert.
+    internal void SetUnion(ReadOnlySpan<HvRdpRect> rects)
+    {
+        if (rects.IsEmpty) Clear();
+        else if (rects.Length == 1) SetRect(rects[0]);
+        else Combine(rects[1..], rects[0]);
+    }
+
+    private void Combine(ReadOnlySpan<HvRdpRect> existing, HvRdpRect rect)
+    {
+        int maxBoundaries = (existing.Length + 1) * 2;
+        if (_boundaries.Length < maxBoundaries)
+            _boundaries = new int[Math.Max(maxBoundaries, _boundaries.Length * 2)];
+        int[] ys = _boundaries;
         int yCount = 0;
-        for (int i = 0; i < _count; i++)
+        for (int i = 0; i < existing.Length; i++)
         {
-            ys[yCount++] = _rects[i].Top;
-            ys[yCount++] = _rects[i].Bottom;
+            ys[yCount++] = existing[i].Top;
+            ys[yCount++] = existing[i].Bottom;
         }
         ys[yCount++] = rect.Top;
         ys[yCount++] = rect.Bottom;
@@ -71,8 +89,9 @@ internal sealed class Region16
                 ys[uniqueY++] = ys[i];
         }
 
-        var output = new List<HvRdpRect>(_count + 4);
-        var xSpans = new List<(int Left, int Right)>(_count + 1);
+        var output = _bands;
+        output.Clear();
+        var xSpans = _spans;
 
         for (int b = 0; b + 1 < uniqueY; b++)
         {
@@ -82,9 +101,9 @@ internal sealed class Region16
                 continue;
 
             xSpans.Clear();
-            for (int i = 0; i < _count; i++)
+            for (int i = 0; i < existing.Length; i++)
             {
-                var r = _rects[i];
+                var r = existing[i];
                 if (r.Top <= bandTop && r.Bottom >= bandBottom)
                     xSpans.Add((r.Left, r.Right));
             }

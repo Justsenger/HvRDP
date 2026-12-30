@@ -1,6 +1,8 @@
 using System.Buffers;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace HvRDP.Codecs;
 
@@ -105,6 +107,53 @@ internal static class RfxMathPrimitives
             buffer[i] = current[i] = ClampI16(buffer[i] + current[i]);
     }
 
+    // Source coefficients are still signed RLGR values. LL3 needs a prefix sum
+    // before scaling, but refinement always uses its original (pre-sum) signs.
+    internal static void ExpandBand(Span<short> buffer, Span<short> signs, Span<short> current,
+        ReadOnlySpan<short> previous, int offset, int length, int shift, bool ll = false)
+    {
+        int end = offset + length;
+        if (end > buffer.Length || end > signs.Length || end > current.Length ||
+            (!previous.IsEmpty && end > previous.Length)) throw new ArgumentException("Incomplete band.");
+        if (ll)
+        {
+            var low = buffer.Slice(offset, length);
+            low.CopyTo(signs[offset..]);
+            DifferentialDecode(low);
+        }
+        int i = offset;
+        if (Avx2.IsSupported)
+        {
+            for (; i <= end - 16; i += 16)
+            {
+                var raw = Vector256.LoadUnsafe(ref buffer[i]);
+                if (!ll) raw.StoreUnsafe(ref signs[i]);
+                var value = raw << shift;
+                if (!previous.IsEmpty) value = Avx2.AddSaturate(value, Vector256.LoadUnsafe(in previous[i]));
+                value.StoreUnsafe(ref current[i]);
+                value.StoreUnsafe(ref buffer[i]);
+            }
+        }
+        if (Vector128.IsHardwareAccelerated)
+        {
+            for (; i <= end - 8; i += 8)
+            {
+                var raw = Vector128.LoadUnsafe(ref buffer[i]);
+                if (!ll) raw.StoreUnsafe(ref signs[i]);
+                var value = raw << shift;
+                if (!previous.IsEmpty) value = Vector128.AddSaturate(value, Vector128.LoadUnsafe(in previous[i]));
+                value.StoreUnsafe(ref current[i]);
+                value.StoreUnsafe(ref buffer[i]);
+            }
+        }
+        for (; i < end; i++)
+        {
+            if (!ll) signs[i] = buffer[i];
+            short value = (short)(buffer[i] << shift);
+            buffer[i] = current[i] = previous.IsEmpty ? value : ClampI16(previous[i] + value);
+        }
+    }
+
     public static void Dwt2DDecodeStandard(Span<short> buffer, Span<short> temp)
     {
         Dwt2DDecodeStandardBlock(buffer[3840..], temp, 8);
@@ -112,78 +161,8 @@ internal static class RfxMathPrimitives
         Dwt2DDecodeStandardBlock(buffer, temp, 32);
     }
 
-    private static void Dwt2DDecodeStandardBlock(Span<short> buffer, Span<short> idwt, int subbandWidth)
-    {
-        int totalWidth = subbandWidth << 1;
-        int bandArea = subbandWidth * subbandWidth;
-
-        int hlBase = 0;
-        int lhBase = bandArea;
-        int hhBase = bandArea * 2;
-        int llBase = bandArea * 3;
-
-        int lDstBase = 0;
-        int hDstBase = bandArea * 2;
-
-        for (int y = 0; y < subbandWidth; y++)
-        {
-            ReadOnlySpan<short> ll = buffer.Slice(llBase + y * subbandWidth, subbandWidth);
-            ReadOnlySpan<short> hl = buffer.Slice(hlBase + y * subbandWidth, subbandWidth);
-            ReadOnlySpan<short> lh = buffer.Slice(lhBase + y * subbandWidth, subbandWidth);
-            ReadOnlySpan<short> hh = buffer.Slice(hhBase + y * subbandWidth, subbandWidth);
-
-            Span<short> lDst = idwt.Slice(lDstBase + y * totalWidth, totalWidth);
-            Span<short> hDst = idwt.Slice(hDstBase + y * totalWidth, totalWidth);
-
-            lDst[0] = ClampI16(ll[0] - ((hl[0] + hl[0] + 1) >> 1));
-            hDst[0] = ClampI16(lh[0] - ((hh[0] + hh[0] + 1) >> 1));
-
-            for (int n = 1; n < subbandWidth; n++)
-            {
-                int x = n << 1;
-                lDst[x] = ClampI16(ll[n] - ((hl[n - 1] + hl[n] + 1) >> 1));
-                hDst[x] = ClampI16(lh[n] - ((hh[n - 1] + hh[n] + 1) >> 1));
-            }
-
-            int k = 0;
-            for (; k < subbandWidth - 1; k++)
-            {
-                int x = k << 1;
-                lDst[x + 1] = ClampI16((hl[k] << 1) + ((lDst[x] + lDst[x + 2]) >> 1));
-                hDst[x + 1] = ClampI16((hh[k] << 1) + ((hDst[x] + hDst[x + 2]) >> 1));
-            }
-
-            int lastX = k << 1;
-            lDst[lastX + 1] = ClampI16((hl[k] << 1) + lDst[lastX]);
-            hDst[lastX + 1] = ClampI16((hh[k] << 1) + hDst[lastX]);
-        }
-
-        for (int x = 0; x < totalWidth; x++)
-        {
-            int lIdx = x;
-            int hIdx = x + subbandWidth * totalWidth;
-            int dstIdx = x;
-
-            buffer[dstIdx] = ClampI16(idwt[lIdx] - ((idwt[hIdx] * 2 + 1) >> 1));
-
-            for (int n = 1; n < subbandWidth; n++)
-            {
-                lIdx += totalWidth;
-                hIdx += totalWidth;
-
-                int d2 = idwt[lIdx] - ((idwt[hIdx - totalWidth] + idwt[hIdx] + 1) >> 1);
-                buffer[dstIdx + 2 * totalWidth] = ClampI16(d2);
-
-                int d = (idwt[hIdx - totalWidth] << 1) + ((buffer[dstIdx] + buffer[dstIdx + 2 * totalWidth]) >> 1);
-                buffer[dstIdx + totalWidth] = ClampI16(d);
-
-                dstIdx += 2 * totalWidth;
-            }
-
-            int dEnd = (idwt[hIdx] << 1) + ((buffer[dstIdx] * 2) >> 1);
-            buffer[dstIdx + totalWidth] = ClampI16(dEnd);
-        }
-    }
+    private static void Dwt2DDecodeStandardBlock(Span<short> buffer, Span<short> temp, int subbandWidth)
+        => DecodeBlock(buffer, temp, subbandWidth, subbandWidth);
 
     public static void Dwt2DDecodeExtrapolated(Span<short> buffer, Span<short> temp)
     {
@@ -197,163 +176,186 @@ internal static class RfxMathPrimitives
         int nBandL = (64 >> level) + 1;
         int nBandH = level == 1 ? ((64 >> 1) - 1) : ((64 + (1 << (level - 1))) >> level);
 
-        int off = 0;
-        ReadOnlySpan<short> hl = buffer.Slice(off, nBandH * nBandL);
-        off += nBandH * nBandL;
-        ReadOnlySpan<short> lh = buffer.Slice(off, nBandL * nBandH);
-        off += nBandL * nBandH;
-        ReadOnlySpan<short> hh = buffer.Slice(off, nBandH * nBandH);
-        off += nBandH * nBandH;
-        ReadOnlySpan<short> ll = buffer.Slice(off, nBandL * nBandL);
-
-        int dstStep = nBandL + nBandH;
-        Span<short> lTemp = temp.Slice(0, nBandL * dstStep);
-        Span<short> hTemp = temp.Slice(nBandL * dstStep, nBandH * dstStep);
-
-        ProgressiveIdwtX(ll, nBandL, hl, nBandH, lTemp, dstStep, nBandL, nBandH, nBandL);
-        ProgressiveIdwtX(lh, nBandL, hh, nBandH, hTemp, dstStep, nBandL, nBandH, nBandH);
-        ProgressiveIdwtY(lTemp, dstStep, hTemp, dstStep, buffer, dstStep, nBandL, nBandH, dstStep);
+        DecodeBlock(buffer, temp, nBandL, nBandH);
     }
 
-    private static void ProgressiveIdwtX(
-        ReadOnlySpan<short> pLowBand,
-        int nLowStep,
-        ReadOnlySpan<short> pHighBand,
-        int nHighStep,
-        Span<short> pDstBand,
-        int nDstStep,
-        int nLowCount,
-        int nHighCount,
-        int nDstCount)
+    private static void DecodeBlock(Span<short> buffer, Span<short> temp, int low, int high)
     {
-        for (int i = 0; i < nDstCount; i++)
+        int width = low + high;
+        int area = low * high;
+        var hl = buffer[..area];
+        var lh = buffer.Slice(area, area);
+        var hh = buffer.Slice(2 * area, high * high);
+        var ll = buffer.Slice(2 * area + high * high, low * low);
+        var rows = temp[..(width * width)];
+        ProgressiveIdwtX(ll, hl, rows[..(low * width)], low, high);
+        ProgressiveIdwtX(lh, hh, rows[(low * width)..], low, high);
+        ProgressiveIdwtY(rows, buffer[..rows.Length], low, high);
+    }
+
+    // floor((a+b)/2) without overflowing a signed short. An odd sum needs
+    // +1 for ceil, or only for negative sums when truncating toward zero.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<short> Half(Vector256<short> a, Vector256<short> b, bool extrapolate, bool update)
+    {
+        var xor = a ^ b;
+        var floor = (a & b) + (xor >> 1);
+        if (extrapolate) return floor + (xor & (floor >>> 15));
+        return update ? floor + (xor & Vector256<short>.One) : floor;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<short> Half(Vector128<short> a, Vector128<short> b, bool extrapolate, bool update)
+    {
+        var xor = a ^ b;
+        var floor = (a & b) + (xor >> 1);
+        if (extrapolate) return floor + (xor & (floor >>> 15));
+        return update ? floor + (xor & Vector128<short>.One) : floor;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector<short> Half(Vector<short> a, Vector<short> b, bool extrapolate, bool update)
+    {
+        var xor = a ^ b;
+        var floor = (a & b) + (xor >> 1);
+        if (extrapolate) return floor + (xor & (floor >>> 15));
+        return update ? floor + (xor & Vector<short>.One) : floor;
+    }
+
+    private static void ProgressiveIdwtX(ReadOnlySpan<short> low, ReadOnlySpan<short> high,
+        Span<short> dst, int l, int h)
+    {
+        bool ext = l != h;
+        int width = l + h;
+        Span<short> even = stackalloc short[33];
+        for (int row = 0; row < dst.Length; row += width)
         {
-            int pL = i * nLowStep;
-            int pH = i * nHighStep;
-            int pX = i * nDstStep;
-
-            short h0 = pHighBand[pH++];
-            short l0 = pLowBand[pL++];
-            short x0 = ClampI16(l0 - h0);
-            short x2 = x0;
-
-            for (int j = 0; j < nHighCount - 1; j++)
+            if (!Vector128.IsHardwareAccelerated)
             {
-                short h1 = pHighBand[pH++];
-                l0 = pLowBand[pL++];
-                // Note: C integer division toward zero (/ 2), NOT arithmetic right-shift!
-                x2 = ClampI16(l0 - ((h0 + h1) / 2));
-                short x1 = ClampI16(((x0 + x2) / 2) + (2 * h0));
-                pDstBand[pX] = x0;
-                pDstBand[pX + 1] = x1;
-                pX += 2;
-                x0 = x2;
-                h0 = h1;
+                LiftScalar(low, high, dst[row..], l, h, 1);
             }
-
-            if (nLowCount <= nHighCount + 1)
+            else if (Avx2.IsSupported && h >= 16)
             {
-                if (nLowCount <= nHighCount)
+                for (int x = 0; ; x = h - 16)
                 {
-                    pDstBand[pX] = x2;
-                    pDstBand[pX + 1] = ClampI16(x2 + (2 * h0));
+                    var hi = Vector256.LoadUnsafe(in high[x]);
+                    // Duplicate the left endpoint, carrying element 7 across the 128-bit lane.
+                    var prev = x == 0
+                        ? Avx2.AlignRight(hi.AsByte(), Avx2.Permute2x128(
+                            Vector256.Create(high[0]), hi, 0x20).AsByte(), 14).AsInt16()
+                        : Vector256.LoadUnsafe(in high[x - 1]);
+                    Avx2.SubtractSaturate(Vector256.LoadUnsafe(in low[x]), Half(prev, hi, ext, true))
+                        .StoreUnsafe(ref even[x]);
+                    if (x == h - 16) break;
                 }
-                else
+
+                even[h] = !ext ? even[h - 1] : ClampI16(low[h] - (l == h + 1 ? high[h - 1] : high[h - 1] / 2));
+                for (int x = 0; ; x = h - 16)
                 {
-                    l0 = pLowBand[pL];
-                    x0 = ClampI16(l0 - h0);
-                    pDstBand[pX] = x2;
-                    pDstBand[pX + 1] = ClampI16(((x0 + x2) / 2) + (2 * h0));
-                    pDstBand[pX + 2] = x0;
+                    var hi = Vector256.LoadUnsafe(in high[x]);
+                    var a = Vector256.LoadUnsafe(ref even[x]);
+                    var predict = Half(a, Vector256.LoadUnsafe(ref even[x + 1]), ext, false);
+                    var odd = Avx2.AddSaturate(Avx2.AddSaturate(predict, hi), hi);
+                    a = Avx2.Permute4x64(a.AsInt64(), 0xD8).AsInt16();
+                    odd = Avx2.Permute4x64(odd.AsInt64(), 0xD8).AsInt16();
+                    Avx2.UnpackLow(a, odd).StoreUnsafe(ref dst[row + 2 * x]);
+                    Avx2.UnpackHigh(a, odd).StoreUnsafe(ref dst[row + 2 * x + 16]);
+                    if (x == h - 16) break;
                 }
+                if (ext) dst[row + 2 * h] = even[h];
+                if (l == h + 2) dst[row + 2 * h + 1] = (short)((even[h] + low[h + 1]) / 2);
             }
             else
             {
-                l0 = pLowBand[pL++];
-                x0 = ClampI16(l0 - (h0 / 2));
-                pDstBand[pX] = x2;
-                pDstBand[pX + 1] = ClampI16(((x0 + x2) / 2) + (2 * h0));
-                pDstBand[pX + 2] = x0;
-                l0 = pLowBand[pL];
-                pDstBand[pX + 3] = ClampI16((x0 + l0) / 2);
+                // h is 8, 16, 31 or 32. Overlap the last vector for 31.
+                for (int x = 0; ; x = Math.Min(x + 8, h - 8))
+                {
+                    var hi = Vector128.LoadUnsafe(in high[x]);
+                    var prev = x == 0
+                        ? Vector128.Shuffle(hi, Vector128.Create((short)0, 0, 1, 2, 3, 4, 5, 6))
+                        : Vector128.LoadUnsafe(in high[x - 1]);
+                    Vector128.SubtractSaturate(Vector128.LoadUnsafe(in low[x]), Half(prev, hi, ext, true))
+                        .StoreUnsafe(ref even[x]);
+                    if (x == h - 8) break;
+                }
+
+                even[h] = !ext ? even[h - 1] : ClampI16(low[h] - (l == h + 1 ? high[h - 1] : high[h - 1] / 2));
+                for (int x = 0; ; x = Math.Min(x + 8, h - 8))
+                {
+                    var hi = Vector128.LoadUnsafe(in high[x]);
+                    var a = Vector128.LoadUnsafe(ref even[x]);
+                    var predict = Half(a, Vector128.LoadUnsafe(ref even[x + 1]), ext, false);
+                    // Both additions move in the same direction, so saturation
+                    // after each one is equivalent to clamp(predict + 2*hi).
+                    var odd = Vector128.AddSaturate(Vector128.AddSaturate(predict, hi), hi);
+                    var first = Vector128.WidenLower(a.AsUInt16()) | (Vector128.WidenLower(odd.AsUInt16()) << 16);
+                    var last = Vector128.WidenUpper(a.AsUInt16()) | (Vector128.WidenUpper(odd.AsUInt16()) << 16);
+                    first.AsInt16().StoreUnsafe(ref dst[row + 2 * x]);
+                    last.AsInt16().StoreUnsafe(ref dst[row + 2 * x + 8]);
+                    if (x == h - 8) break;
+                }
+                if (ext) dst[row + 2 * h] = even[h];
+                if (l == h + 2) dst[row + 2 * h + 1] = (short)((even[h] + low[h + 1]) / 2);
             }
+            low = low[l..];
+            high = high[h..];
         }
     }
 
-    private static void ProgressiveIdwtY(
-        ReadOnlySpan<short> pLowBand,
-        int nLowStep,
-        ReadOnlySpan<short> pHighBand,
-        int nHighStep,
-        Span<short> pDstBand,
-        int nDstStep,
-        int nLowCount,
-        int nHighCount,
-        int nDstCount)
+    private static void ProgressiveIdwtY(ReadOnlySpan<short> rows, Span<short> dst, int l, int h)
     {
-        for (int i = 0; i < nDstCount; i++)
+        int width = l + h;
+        var high = rows[(l * width)..];
+        if (!Vector.IsHardwareAccelerated || width < Vector<short>.Count)
         {
-            int pL = i;
-            int pH = i;
-            int pX = i;
-
-            short h0 = pHighBand[pH];
-            pH += nHighStep;
-            short l0 = pLowBand[pL];
-            pL += nLowStep;
-            short x0 = ClampI16(l0 - h0);
-            short x2 = x0;
-
-            for (int j = 0; j < nHighCount - 1; j++)
-            {
-                short h1 = pHighBand[pH];
-                pH += nHighStep;
-                l0 = pLowBand[pL];
-                pL += nLowStep;
-                x2 = ClampI16(l0 - ((h0 + h1) / 2));
-                short x1 = ClampI16(((x0 + x2) / 2) + (2 * h0));
-                pDstBand[pX] = x0;
-                pX += nDstStep;
-                pDstBand[pX] = x1;
-                pX += nDstStep;
-                x0 = x2;
-                h0 = h1;
-            }
-
-            if (nLowCount <= nHighCount + 1)
-            {
-                if (nLowCount <= nHighCount)
-                {
-                    pDstBand[pX] = x2;
-                    pX += nDstStep;
-                    pDstBand[pX] = ClampI16(x2 + (2 * h0));
-                }
-                else
-                {
-                    l0 = pLowBand[pL];
-                    x0 = ClampI16(l0 - h0);
-                    pDstBand[pX] = x2;
-                    pX += nDstStep;
-                    pDstBand[pX] = ClampI16(((x0 + x2) / 2) + (2 * h0));
-                    pX += nDstStep;
-                    pDstBand[pX] = x0;
-                }
-            }
-            else
-            {
-                l0 = pLowBand[pL];
-                pL += nLowStep;
-                x0 = ClampI16(l0 - (h0 / 2));
-                pDstBand[pX] = x2;
-                pX += nDstStep;
-                pDstBand[pX] = ClampI16(((x0 + x2) / 2) + (2 * h0));
-                pX += nDstStep;
-                pDstBand[pX] = x0;
-                pX += nDstStep;
-                l0 = pLowBand[pL];
-                pDstBand[pX] = ClampI16((x0 + l0) / 2);
-            }
+            for (int x = 0; x < width; x++)
+                LiftScalar(rows[x..], high[x..], dst[x..], l, h, width);
+            return;
         }
+
+        // Native vector width across adjacent columns (256 or 128 bits).
+        bool ext = l != h;
+        int last = width - Vector<short>.Count;
+        for (int x = 0; ; x = Math.Min(x + Vector<short>.Count, last))
+        {
+            var hi = new Vector<short>(high[x..]);
+            var even = Vector.SubtractSaturate(new Vector<short>(rows[x..]), hi);
+            int d = x;
+            for (int y = 1; y <= h; y++)
+            {
+                var nextHi = y < h ? new Vector<short>(high[(x + y * width)..])
+                    : l == h + 2 ? Vector<short>.Zero : hi;
+                var next = y == l ? even : Vector.SubtractSaturate(
+                    new Vector<short>(rows[(x + y * width)..]), Half(hi, nextHi, ext, true));
+                var odd = Vector.AddSaturate(Vector.AddSaturate(Half(even, next, ext, false), hi), hi);
+                even.CopyTo(dst[d..]);
+                odd.CopyTo(dst[(d + width)..]);
+                d += 2 * width;
+                even = next;
+                hi = nextHi;
+            }
+            if (ext) even.CopyTo(dst[d..]);
+            if (l == h + 2)
+                Half(even, new Vector<short>(rows[(x + (l - 1) * width)..]), true, false).CopyTo(dst[(d + width)..]);
+            if (x == last) break;
+        }
+    }
+
+    private static void LiftScalar(ReadOnlySpan<short> low, ReadOnlySpan<short> high, Span<short> dst,
+        int l, int h, int step)
+    {
+        int even = ClampI16(low[0] - high[0]);
+        for (int i = 0; i < h; i++)
+        {
+            int hi = high[i * step];
+            int sum = hi + (i + 1 < h ? high[(i + 1) * step] : l == h + 2 ? 0 : hi);
+            int next = i + 1 == l ? even : ClampI16(low[(i + 1) * step] - (l == h ? (sum + 1) >> 1 : sum / 2));
+            dst[2 * i * step] = (short)even;
+            dst[(2 * i + 1) * step] = ClampI16(2 * hi + (l == h ? (even + next) >> 1 : (even + next) / 2));
+            even = next;
+        }
+        if (l > h) dst[2 * h * step] = (short)even;
+        if (l == h + 2) dst[(2 * h + 1) * step] = (short)((even + low[(l - 1) * step]) / 2);
     }
 
     /// <summary>
@@ -378,6 +380,16 @@ internal static class RfxMathPrimitives
         {
             if (Vector256.IsHardwareAccelerated)
             {
+                for (; i <= count - 16; i += 16)
+                {
+                    var y = Vector256.Load(py + i);
+                    var cb = Vector256.Load(pcb + i);
+                    var cr = Vector256.Load(pcr + i);
+                    Pack(Vector256.WidenLower(y), Vector256.WidenLower(cb), Vector256.WidenLower(cr))
+                        .AsByte().Store(dst + i * 4);
+                    Pack(Vector256.WidenUpper(y), Vector256.WidenUpper(cb), Vector256.WidenUpper(cr))
+                        .AsByte().Store(dst + i * 4 + 32);
+                }
                 for (; i <= count - 8; i += 8)
                 {
                     var y = Vector256.WidenLower(Vector128.Load(py + i).ToVector256Unsafe());

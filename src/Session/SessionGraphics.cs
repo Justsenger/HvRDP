@@ -154,6 +154,14 @@ internal sealed class SessionGraphics(HvRdpSessionOptions options, FrameComposit
         return sub;
     }
 
+    internal IDisposable SubscribeDirectGpuFrames(Action onGpuFrameAvailable, out IHvRdpDirectGpuFrameReader reader)
+    {
+        if (EnsurePipeline() is { } gfx)
+            return gfx.SubscribeDirectGpuFrames(onGpuFrameAvailable, out reader);
+        reader = FramePublisher.InactiveDirectReader;
+        return reader;
+    }
+
     internal static int DeviceFailureStatus(Exception error, GfxSurfacePipeline gfx)
     {
         int first = gfx.FirstDeviceLoss;

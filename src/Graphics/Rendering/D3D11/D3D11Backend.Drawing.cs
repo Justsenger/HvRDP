@@ -5,71 +5,6 @@ namespace HvRDP.Graphics;
 
 internal sealed unsafe partial class D3D11Backend
 {
-    internal void UploadRegion16Locked(GfxSurface s, Region16 region)
-    {
-        ReadOnlySpan<HvRdpRect> rects = region.Rectangles;
-        if (rects.IsEmpty)
-            return;
-
-        long sumArea = 0;
-        HvRdpRect bbox = default;
-        int valid = 0;
-
-        for (int i = 0; i < rects.Length; i++)
-        {
-            if (!CheckedRect.TryClamp(rects[i].Left, rects[i].Top, rects[i].Right, rects[i].Bottom, s.Width, s.Height, out HvRdpRect r))
-                continue;
-
-            sumArea += (long)r.Width * r.Height;
-            bbox = valid == 0 ? r : bbox.UnionBounds(r);
-            valid++;
-        }
-
-        if (valid == 0)
-            return;
-
-        long bboxArea = (long)bbox.Width * bbox.Height;
-        if (valid == 1 || sumArea == bboxArea)
-        {
-            UploadCpuRectLocked(s, bbox);
-            s.RecordDirty(bbox);
-            return;
-        }
-
-        bool havePending = false;
-        HvRdpRect pending = default;
-        for (int i = 0; i < rects.Length; i++)
-        {
-            if (!CheckedRect.TryClamp(rects[i].Left, rects[i].Top, rects[i].Right, rects[i].Bottom, s.Width, s.Height, out HvRdpRect rr))
-                continue;
-
-            if (havePending && rr.Left == pending.Left && rr.Right == pending.Right && rr.Top == pending.Bottom)
-            {
-                pending = new HvRdpRect(pending.Left, pending.Top, pending.Right, rr.Bottom);
-            }
-            else if (havePending && rr.Top == pending.Top && rr.Bottom == pending.Bottom && rr.Left == pending.Right)
-            {
-                pending = new HvRdpRect(pending.Left, pending.Top, rr.Right, pending.Bottom);
-            }
-            else
-            {
-                if (havePending)
-                {
-                    UploadCpuRectLocked(s, pending);
-                    s.RecordDirty(pending);
-                }
-                pending = rr;
-                havePending = true;
-            }
-        }
-
-        if (havePending)
-        {
-            UploadCpuRectLocked(s, pending);
-            s.RecordDirty(pending);
-        }
-    }
-
     private bool EnsureStagingLocked(int w, int h)
     {
         if (_stagingTex != null && _stagingW >= w && _stagingH >= h)
@@ -106,6 +41,11 @@ internal sealed unsafe partial class D3D11Backend
 
     private bool EnsureSurfaceYuv444Locked(GfxSurface s)
     {
+        if (_psAvc444Diagnostic == null &&
+            (Failed(Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ToBgra, out _psAvc444Diagnostic)) ||
+             _psAvc444Diagnostic == null))
+            return false;
+
         if (s.TexY444 != null && s.TexU444 != null && s.TexV444 != null &&
             s.RtvY444 != null && s.RtvU444 != null && s.RtvV444 != null &&
             s.SrvY444 != null && s.SrvU444 != null && s.SrvV444 != null)

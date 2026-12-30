@@ -1,10 +1,13 @@
 using HvRDP.Codecs;
+using HvRDP.Memory;
 using static HvRDP.Graphics.D3D11ComInterop;
 
 namespace HvRDP.Graphics;
 
 internal sealed unsafe partial class D3D11Backend
 {
+    internal int HardwareReadbackCount { get; private set; }
+
     internal bool SurfaceLooksTransitionalBlackLocked(GfxSurface s)
     {
         if (s.Width < 8 || s.Height < 8 || s.Width > HvRdpLimits.MaxSurfaceDimension ||
@@ -29,8 +32,9 @@ internal sealed unsafe partial class D3D11Backend
         Span<bool> qLit = stackalloc bool[4];
         qLit.Clear();
 
-        if (_isHardwareD3D11)
+        if (_isHardwareD3D11 && (s.CpuMirror is null || s.GpuAheadValid))
         {
+            FlushUploadsLocked();
             if (s.TexBgra == null)
                 return false;
 
@@ -119,6 +123,36 @@ internal sealed unsafe partial class D3D11Backend
         return false;
     }
 
+    // A fresh texture and a fresh mirror have the same opaque black background.
+    // Never fabricate a background for an existing hardware video surface.
+    internal bool CanWriteMirrorLocked(GfxSurface dst) =>
+        !dst.GpuAheadValid && (dst.CpuMirror is not null ||
+            (!dst.HasContent && EnsureCpuMirrorLocked(dst, default, syncExisting: false)));
+
+    // Source and destination are either disjoint or separated by a snapshot.
+    // Slice each row before entering the unaligned SIMD path.
+    internal static void CopyPixelRows(ReadOnlySpan<byte> source, int srcStride, Span<byte> destination,
+        int dstStride, int width, int height, bool opaque = false)
+    {
+        int bytes = width * 4;
+        if (bytes == srcStride && bytes == dstStride)
+        {
+            bytes *= height;
+            height = 1;
+        }
+        for (int y = 0; y < height; y++)
+        {
+            var src = source.Slice(y * srcStride, bytes);
+            var dst = destination.Slice(y * dstStride, bytes);
+            if (!opaque) src.CopyTo(dst);
+            else
+            {
+                fixed (byte* input = src, output = dst)
+                    FrameCompositor.CopyOpaque(input, output, bytes);
+            }
+        }
+    }
+
     internal bool EnsureCpuMirrorLocked(GfxSurface s, HvRdpRect needRect, bool syncExisting)
     {
         if (s.CpuMirror is null)
@@ -127,7 +161,9 @@ internal sealed unsafe partial class D3D11Backend
                 out int stride, out int bytes))
                 return false;
             s.CpuStride = stride;
-            s.CpuMirror = new byte[bytes];
+            s.CpuMirror = GC.AllocateUninitializedArray<byte>(bytes);
+            // Match the opaque black clear in CreateTexture even for untouched pixels.
+            System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(s.CpuMirror).Fill(0xff000000u);
         }
         else if (!CheckedRect.TryComputeBufferWindow(0, 0, s.Width, s.Height, s.CpuStride,
             s.CpuMirror.Length, out _, out _))
@@ -158,6 +194,7 @@ internal sealed unsafe partial class D3D11Backend
 
     internal bool ReadbackRectToCpuLocked(GfxSurface s, HvRdpRect rect)
     {
+        FlushUploadsLocked();
         if (!_isHardwareD3D11)
             return s.CpuMirror is not null;
         if (s.CpuMirror is null || s.TexBgra == null)
@@ -183,6 +220,7 @@ internal sealed unsafe partial class D3D11Backend
         };
         Context_CopySubresourceRegion(_ctx, _stagingTex, 0, 0, 0, 0, s.TexBgra, 0, &box);
 
+        HardwareReadbackCount++;
         if (Failed(Context_Map(_ctx, _stagingTex, 0, D3D11_MAP_READ, 0, out D3D11_MAPPED_SUBRESOURCE map)))
             return false;
 
@@ -195,8 +233,12 @@ internal sealed unsafe partial class D3D11Backend
             {
                 for (int y = 0; y < rh; y++)
                 {
-                    Buffer.MemoryCopy((byte*)map.pData + (long)y * map.RowPitch,
-                        dstBase + start + (long)y * s.CpuStride, rowBytes, rowBytes);
+                    byte* source = (byte*)map.pData + (long)y * map.RowPitch;
+                    byte* target = dstBase + start + (long)y * s.CpuStride;
+                    if (s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888)
+                        FrameCompositor.CopyOpaque(source, target, rowBytes);
+                    else
+                        Buffer.MemoryCopy(source, target, rowBytes, rowBytes);
                 }
             }
             return true;
@@ -204,38 +246,6 @@ internal sealed unsafe partial class D3D11Backend
         finally
         {
             Context_Unmap(_ctx, _stagingTex, 0);
-        }
-    }
-
-    internal void UploadCpuRectLocked(GfxSurface s, HvRdpRect rect)
-    {
-        if (s.CpuMirror is null)
-            return;
-        if (!CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, s.Width, s.Height, out HvRdpRect r) ||
-            !CheckedRect.TryComputeBufferWindow(r.Left, r.Top, r.Width, r.Height, s.CpuStride,
-                s.CpuMirror.Length, out int start, out _))
-            return;
-
-        if (s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888)
-            ForceOpaqueAlpha(s.CpuMirror, s.CpuStride, r);
-
-        if (!_isHardwareD3D11 || s.TexBgra == null)
-            return;
-
-        D3D11_BOX box = new()
-        {
-            Left = (uint)r.Left,
-            Top = (uint)r.Top,
-            Front = 0,
-            Right = (uint)r.Right,
-            Bottom = (uint)r.Bottom,
-            Back = 1,
-        };
-
-        fixed (byte* basePtr = s.CpuMirror)
-        {
-            byte* src = basePtr + start;
-            Context_UpdateSubresource(_ctx, s.TexBgra, 0, &box, src, (uint)s.CpuStride, 0);
         }
     }
 
@@ -248,23 +258,15 @@ internal sealed unsafe partial class D3D11Backend
 
         fixed (byte* basePtr = buffer)
         {
-            int count = rect.Width;
-            for (int y = rect.Top; y < rect.Bottom; y++)
-            {
-                uint* p32 = (uint*)(basePtr + (long)y * stride + (long)rect.Left * 4);
-                int x = 0;
-                if (((nuint)p32 & 7u) != 0 && x < count)
-                    p32[x++] |= 0xFF000000u;
-
-                ulong* p64 = (ulong*)(p32 + x);
-                int pairs = (count - x) >> 1;
-                for (int i = 0; i < pairs; i++)
-                    p64[i] |= 0xFF000000FF000000UL;
-
-                x += pairs << 1;
-                if (x < count)
-                    p32[x] |= 0xFF000000u;
-            }
+            int bytes = rect.Width * 4;
+            byte* row = basePtr + (long)rect.Top * stride + rect.Left * 4;
+            // Reuse the unaligned Vector256/Vector128 copy with identical input
+            // and output. The scalar tail never crosses the rectangle edge.
+            if (bytes == stride)
+                FrameCompositor.CopyOpaque(row, row, bytes * rect.Height);
+            else
+                for (int y = 0; y < rect.Height; y++, row += stride)
+                    FrameCompositor.CopyOpaque(row, row, bytes);
         }
     }
 }

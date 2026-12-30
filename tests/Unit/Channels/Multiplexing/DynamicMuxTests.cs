@@ -51,6 +51,26 @@ public sealed class DynamicMuxTests
         _outer.BindServerChannelIds([4]);
     }
 
+    [TestMethod]
+    public void OuterDictionaryIsLazyAndMixedSegmentsKeepOneHistoryPerChannel()
+    {
+        var a = Open(1);
+        _ = Open(2, listener: _b);
+        var channels = GpuMemory.Inspect.Read<System.Collections.IDictionary>(_mux, "_channels");
+        ZgfxDecompressor? Decoder(uint id) => GpuMemory.Inspect.Read<ZgfxDecompressor?>(channels[id]!, "_decompressor");
+        Send(0x30, 1, 42);
+        Assert.IsNull(Decoder(1));
+        var data = ZgfxBits.Multi(9, ZgfxBits.Raw([1, 2]), ZgfxBits.Literals([3]), ZgfxBits.Match(3, 6));
+        Send([0x70, 1, .. data]);
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 1, 2, 3, 1, 2, 3 }, a.Messages[^1]);
+        var dictionary = Decoder(1);
+        Assert.IsNotNull(dictionary);
+        Send([0x70, 1, .. ZgfxBits.Match(3, 3)]);
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, a.Messages[^1]);
+        Assert.AreSame(dictionary, Decoder(1));
+        Assert.IsNull(Decoder(2));
+    }
+
     private void Send(params byte[] pdu) => _mux.OnDataReceived(pdu);
 
     private static byte[] Field(uint value, int code)

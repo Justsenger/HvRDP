@@ -17,6 +17,7 @@ internal sealed class FrameLeasePool(Action? onSlotAvailable = null)
     private AutoResetEvent? _slotAvailableEvent;
     private int _poolReferences = 1;
     private bool _closed;
+    private bool _waitingForSlot;
 
     internal static long ActiveUnmanagedAllocations => Interlocked.Read(ref s_activeAllocations);
     internal static long TotalAllocatedUnmanagedBytes => Interlocked.Read(ref s_totalAllocatedBytes);
@@ -36,7 +37,7 @@ internal sealed class FrameLeasePool(Action? onSlotAvailable = null)
         Interlocked.Add(ref s_totalAllocatedBytes, -bytes);
     }
 
-    internal FrameBufferSlot? TryTakeSlot()
+    internal FrameBufferSlot? TryTakeSlot(FrameBufferSlot? front = null)
     {
         lock (_gate)
         {
@@ -64,8 +65,16 @@ internal sealed class FrameLeasePool(Action? onSlotAvailable = null)
                 }
             }
 
-            return null;
+            // A retained front may have become exclusive between the compositor's
+            // check and taking this lock. In that case arrange an immediate retry.
+            if (front?.RefCount != 1)
+            {
+                _waitingForSlot = true;
+                return null;
+            }
         }
+        _onSlotAvailable?.Invoke();
+        return null;
     }
 
     internal void ReleaseSlot(FrameBufferSlot slot, ref int slotRefCount)
@@ -79,23 +88,16 @@ internal sealed class FrameLeasePool(Action? onSlotAvailable = null)
             if (remaining < 0)
                 throw new InvalidOperationException("FrameBufferSlot released more times than retained.");
 
-            if (remaining == 0)
+            if (remaining == 0 && _closed)
             {
-                if (_closed)
-                {
-                    _slots[slot.SlotIndex] = null;
-                    destroySlot = true;
-                }
-                else
-                {
-                    SafeSetAvailable();
-                    notifyAvailable = true;
-                }
+                _slots[slot.SlotIndex] = null;
+                destroySlot = true;
             }
-            else if (remaining == 1 && !_closed)
+            else if (remaining <= 1 && !_closed && _waitingForSlot)
             {
-                SafeSetAvailable();
+                if (_slotAvailableEvent is not null) SafeSetAvailable();
                 notifyAvailable = true;
+                _waitingForSlot = false;
             }
         }
 

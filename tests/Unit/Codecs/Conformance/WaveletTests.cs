@@ -7,6 +7,68 @@ namespace HvRDP.Tests.CodecsConformance;
 public sealed class WaveletTests
 {
     [TestMethod]
+    public void PrefetchedWordsMatchBitwiseWindowAcrossAllTails()
+    {
+        var random = new Random(758);
+        for (int size = 0; size < 96; size++)
+        {
+            byte[] input = new byte[size];
+            random.NextBytes(input);
+            var r = new RfxBitStream(input);
+            for (int pos = 0; pos < size * 8 + 100;)
+            {
+                uint expected = 0;
+                for (int b = pos; b < pos + 32; b++)
+                    expected = (expected << 1) | (b >= size * 8 ? 0u : (uint)(input[b / 8] >> (7 - b % 8) & 1));
+                Assert.AreEqual(expected, r.Accumulator);
+                Assert.AreEqual((uint)pos, r.Position);
+                Assert.AreEqual((uint)size * 8, r.Length);
+                Assert.AreEqual((uint)Math.Max(0, size * 8 - pos), r.RemainingBits);
+                r.Shift(32);
+                r.Shift(0);
+                int n = random.Next(1, 34);
+                if (n > 31) { r.Shift32(); pos += 32; }
+                else
+                {
+                    Assert.AreEqual((short)(expected >> (32 - n)), r.ReadBitsInt16((uint)n));
+                    pos += n;
+                }
+            }
+        }
+    }
+
+    [TestMethod]
+    public void FusedBandsRetainRawSignsBeforeDifferencingAndSaturateAfterWrappingShift()
+    {
+        var random = new Random(802);
+        foreach (int size in new[] { 1, 15, 16, 17, 64, 81, 1023, 1024 })
+        foreach (bool ll in new[] { false, true })
+        foreach (bool delta in new[] { false, true })
+        for (int shift = 0; shift < 16; shift++)
+        {
+            short[] input = new short[size + 2], history = new short[input.Length];
+            random.NextBytes(System.Runtime.InteropServices.MemoryMarshal.AsBytes(input.AsSpan()));
+            random.NextBytes(System.Runtime.InteropServices.MemoryMarshal.AsBytes(history.AsSpan()));
+            var work = input.ToArray();
+            var signs = new short[input.Length];
+            var current = new short[input.Length];
+            RfxMathPrimitives.ExpandBand(work, signs, current, delta ? history : [], 1, size, shift, ll);
+            short sum = 0;
+            for (int i = 1; i <= size; i++)
+            {
+                sum = (short)(input[i] + (ll ? sum : 0));
+                int combined = (short)(sum << shift) + (delta ? history[i] : 0);
+                short value = (short)Math.Clamp(combined, short.MinValue, short.MaxValue);
+                Assert.AreEqual(input[i], signs[i]);
+                Assert.AreEqual(value, current[i]);
+                Assert.AreEqual(value, work[i]);
+            }
+            Assert.AreEqual(input[0], work[0]);
+            Assert.AreEqual(input[^1], work[^1]);
+        }
+    }
+
+    [TestMethod]
     [DataRow(1, 0b10000_110, 1, 1)]
     [DataRow(1, 0b10100_110, -1, 1)]
     [DataRow(3, 0b10000_101, 1, -1)]
@@ -117,6 +179,26 @@ public sealed class WaveletTests
         {
             Assert.AreEqual((short)0x5AA5, buffer[0]);
             Assert.AreEqual((short)-12345, buffer[^1]);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void RandomSignedCoefficientsMatchScalarIncludingOddNegativeSums(bool extrapolate)
+    {
+        var random = new Random(0x5A37);
+        var temp = new short[4096];
+        var block = new short[4096];
+        for (int trial = 0; trial < 24; trial++)
+        {
+            int limit = trial % 2 == 0 ? 32768 : 32;
+            for (int i = 0; i < block.Length; i++)
+                block[i] = (short)random.Next(-limit, limit);
+            short[] expected = Inverse(block, extrapolate);
+            if (extrapolate) RfxMathPrimitives.Dwt2DDecodeExtrapolated(block, temp);
+            else RfxMathPrimitives.Dwt2DDecodeStandard(block, temp);
+            CollectionAssert.AreEqual(expected, block, $"trial={trial}");
         }
     }
 

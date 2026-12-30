@@ -1,3 +1,4 @@
+using System.Buffers;
 using HvRDP.Codecs;
 
 namespace HvRDP.Graphics;
@@ -42,12 +43,13 @@ internal sealed partial class GfxSurfacePipeline
 
     public void CacheToSurface(ushort cacheSlot, ushort surfaceId, ReadOnlySpan<(int X, int Y)> destPoints)
     {
-        if (!destPoints.IsEmpty)
+        if (destPoints.IsEmpty) return;
+        lock (_lock)
         {
-            lock (_lock)
-                _frameHasNewContent = true;
+            if (_disposed) return;
+            _frameHasNewContent = true;
+            _store.CacheToSurface(cacheSlot, surfaceId, destPoints, deferUpload: _inFrame);
         }
-        _store.CacheToSurface(cacheSlot, surfaceId, destPoints);
     }
 
     public void EvictCacheEntry(ushort cacheSlot) => _store.EvictCacheEntry(cacheSlot);
@@ -88,6 +90,7 @@ internal sealed partial class GfxSurfacePipeline
         _ = timestamp;
         lock (_lock)
         {
+            _backend.FlushUploadsLocked();
             _inFrame = true;
             _activeFrameId = frameId;
             _frameHasNewContent = false;
@@ -105,6 +108,7 @@ internal sealed partial class GfxSurfacePipeline
 
         lock (_lock)
         {
+            _backend.FlushUploadsLocked();
             _inFrame = false;
             bool isRefinementOnly = !_frameHasNewContent && _frameHasProgressiveUpgrade;
             _frameHasNewContent = false;
@@ -135,8 +139,9 @@ internal sealed partial class GfxSurfacePipeline
             _frameHasNewContent = true;
             uint packed = 0xFF000000u | ((uint)r << 16) | ((uint)g << 8) | b;
 
-            if (_backend.IsHardwareD3D11)
+            if (_backend.IsHardwareD3D11 && (s.CpuMirror is null || s.GpuAheadValid))
             {
+                _backend.FlushUploadsLocked();
                 _backend.Fill(s, packed, rects);
             }
             else if (s.CpuMirror is not null)
@@ -152,6 +157,8 @@ internal sealed partial class GfxSurfacePipeline
                             s.CpuMirror.AsSpan(y * s.CpuStride + cr.Left * 4, cr.Width * 4));
                         row.Fill(packed);
                     }
+                    if (_backend.IsHardwareD3D11)
+                        _backend.UploadCpuRectLocked(s, cr, _inFrame);
                     s.RecordDirty(cr);
                 }
             }
@@ -176,66 +183,68 @@ internal sealed partial class GfxSurfacePipeline
             if (!CheckedRect.TryClamp(srcRect.Left, srcRect.Top, srcRect.Right, srcRect.Bottom, src.Width, src.Height, out HvRdpRect clampedSrc))
                 return;
 
+            if (!dst.HasContent && !dst.HasCopyDestination(destPoints)) return;
             _frameHasNewContent = true;
-            int sl = clampedSrc.Left;
-            int st = clampedSrc.Top;
-            int sr = clampedSrc.Right;
-            int sb = clampedSrc.Bottom;
-            int copyW = clampedSrc.Width;
-            int copyH = clampedSrc.Height;
-
-            bool anyOverlap = false;
-            if (ReferenceEquals(src, dst))
+            bool same = ReferenceEquals(src, dst);
+            bool overlap = false;
+            if (same)
             {
-                for (int i = 0; i < destPoints.Length; i++)
+                foreach (var (dx, dy) in destPoints)
                 {
-                    var (dx, dy) = destPoints[i];
-                    if (dx < 0 || dy < 0 || dx >= dst.Width || dy >= dst.Height)
+                    if ((uint)dx >= (uint)dst.Width || (uint)dy >= (uint)dst.Height)
                         continue;
-                    int cw = Math.Min(copyW, dst.Width - dx);
-                    int ch = Math.Min(copyH, dst.Height - dy);
-                    if (cw > 0 && ch > 0 && dx < sr && (dx + cw) > sl && dy < sb && (dy + ch) > st)
+                    if (clampedSrc.Intersects(new(dx, dy, dx + clampedSrc.Width, dy + clampedSrc.Height)))
                     {
-                        anyOverlap = true;
+                        overlap = true;
                         break;
                     }
                 }
             }
 
-            if (_backend.IsHardwareD3D11 && _backend.TryCopy(src, dst, clampedSrc, destPoints, anyOverlap))
-                return;
-
-            if (src.CpuMirror is not null && dst.CpuMirror is not null)
+            if (_backend.IsHardwareD3D11 &&
+                (src.CpuMirror is null || src.GpuAheadValid || !_backend.CanWriteMirrorLocked(dst)))
             {
-                int scratchStride = copyW * 4;
-                byte[] scratch = new byte[scratchStride * copyH];
-                for (int y = 0; y < copyH; y++)
+                _backend.FlushUploadsLocked();
+                if (_backend.TryCopy(src, dst, clampedSrc, destPoints, overlap))
+                    return;
+                // The GPU scratch allocation failed. TryCopy synchronized the source.
+            }
+
+            if (src.CpuMirror is null || dst.CpuMirror is null) return;
+            int stride = src.CpuStride;
+            ReadOnlySpan<byte> pixels = src.CpuMirror.AsSpan(clampedSrc.Top * stride + clampedSrc.Left * 4);
+            byte[]? snapshot = null;
+            try
+            {
+                // All destinations see the original pixels, even if an earlier
+                // destination overwrites the source of a later one.
+                if (overlap || (same && destPoints.Length > 1))
                 {
-                    src.CpuMirror.AsSpan((st + y) * src.CpuStride + sl * 4, scratchStride)
-                        .CopyTo(scratch.AsSpan(y * scratchStride, scratchStride));
+                    int scratchStride = clampedSrc.Width * 4;
+                    snapshot = ArrayPool<byte>.Shared.Rent(scratchStride * clampedSrc.Height);
+                    D3D11Backend.CopyPixelRows(pixels, stride, snapshot, scratchStride, clampedSrc.Width, clampedSrc.Height);
+                    pixels = snapshot;
+                    stride = scratchStride;
                 }
 
-                for (int i = 0; i < destPoints.Length; i++)
+                bool opaque = src.CpuMirrorNeedsAlphaFix || src.PixelFormat != dst.PixelFormat &&
+                    (src.PixelFormat == GfxSurfacePixelFormat.Xrgb8888 || dst.PixelFormat == GfxSurfacePixelFormat.Xrgb8888);
+                foreach (var (dx, dy) in destPoints)
                 {
-                    var (dx, dy) = destPoints[i];
-                    if (dx < 0 || dy < 0 || dx >= dst.Width || dy >= dst.Height)
+                    if ((uint)dx >= (uint)dst.Width || (uint)dy >= (uint)dst.Height)
                         continue;
-                    int cw = Math.Min(copyW, dst.Width - dx);
-                    int ch = Math.Min(copyH, dst.Height - dy);
-                    if (cw <= 0 || ch <= 0)
-                        continue;
-
-                    int rowBytes = cw * 4;
-                    for (int y = 0; y < ch; y++)
-                    {
-                        scratch.AsSpan(y * scratchStride, rowBytes)
-                            .CopyTo(dst.CpuMirror.AsSpan((dy + y) * dst.CpuStride + dx * 4, rowBytes));
-                    }
-
+                    int cw = Math.Min(clampedSrc.Width, dst.Width - dx);
+                    int ch = Math.Min(clampedSrc.Height, dst.Height - dy);
+                    D3D11Backend.CopyPixelRows(pixels, stride, dst.CpuMirror.AsSpan(dy * dst.CpuStride + dx * 4),
+                        dst.CpuStride, cw, ch, opaque);
                     var written = new HvRdpRect(dx, dy, dx + cw, dy + ch);
-                    _backend.UploadCpuRectLocked(dst, written);
+                    _backend.UploadCpuRectLocked(dst, written, _inFrame);
                     dst.RecordDirty(written);
                 }
+            }
+            finally
+            {
+                if (snapshot is not null) ArrayPool<byte>.Shared.Return(snapshot);
             }
         }
     }

@@ -175,27 +175,41 @@ public sealed class ConnectionLifetimeTests
             await sess.DisposeAsync();
         }
 
-        for (int w = 0; w < 5; w++)
+        // Process-wide handle counts can step up through the first 30 cycles
+        // even when the CLR worker count is constant. Warm the real workload
+        // and check session-owned resources on every pass before sampling.
+        for (int w = 0; w < 40; w++)
         {
             await OneTlsCycleAsync();
             await OneHardwareSessionCycleAsync();
+            Assert.AreEqual(0L, FrameLeasePool.ActiveLeases);
+            Assert.AreEqual(0L, FrameLeasePool.ActiveUnmanagedAllocations);
         }
 
         // Model G-03 across 50 full cycles while bounding process-wide CLR ThreadPool worker hill-climbing
         // (+/- 1..2 worker threads = +/- 2..4 handles) independently from any monotonic per-cycle handle leak.
-        await OneTlsCycleAsync();
-        await OneHardwareSessionCycleAsync();
         var samples = new List<int>(6) { Handles() };
+        var workers = new List<int>(6) { ThreadPool.ThreadCount };
+        var baselineAssemblies = AppDomain.CurrentDomain.GetAssemblies();
+        var loaded = new List<int>(6) { baselineAssemblies.Length };
 
         for (int i = 1; i <= 50; i++)
         {
             await OneTlsCycleAsync();
             await OneHardwareSessionCycleAsync();
             if (i % 10 == 0)
+            {
                 samples.Add(Handles());
+                workers.Add(ThreadPool.ThreadCount);
+                loaded.Add(AppDomain.CurrentDomain.GetAssemblies().Length);
+            }
         }
 
+        var additions = AppDomain.CurrentDomain.GetAssemblies().Except(baselineAssemblies)
+            .Select(assembly => assembly.GetName().Name);
+        Console.WriteLine($"New assemblies [{string.Join(", ", additions)}]");
         string series = string.Join(", ", samples);
+        Console.WriteLine($"Handles [{series}], workers [{string.Join(", ", workers)}], assemblies [{string.Join(", ", loaded)}]");
         double slope = samples.Select((count, idx) => (10.0 * idx - 25.0) * count).Sum() / 1750.0;
         Assert.IsTrue(
             samples[^1] - samples[0] <= 4 && slope <= 0.08,

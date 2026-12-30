@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+using HvRDP.Memory;
 
 namespace HvRDP.Transport;
 
@@ -9,7 +9,7 @@ namespace HvRDP.Transport;
 /// </summary>
 internal sealed class TransportIoWorker : IDisposable
 {
-    private readonly BlockingCollection<Action> _queue = new();
+    private readonly WorkerQueue _queue = new();
     private Thread? _thread;
     private int _disposed;
 
@@ -27,14 +27,9 @@ internal sealed class TransportIoWorker : IDisposable
 
     private void Pump()
     {
-        try
-        {
-            foreach (Action work in _queue.GetConsumingEnumerable())
-                work();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
+        try { _queue.Drain(); }
+        catch (ObjectDisposedException) { }
+        finally { _queue.Complete(); }
     }
 
     public Task<T> RunAsync<T>(Func<T> action) =>
@@ -47,21 +42,7 @@ internal sealed class TransportIoWorker : IDisposable
     public Task<T> RunInlineAsync<T>(Func<T> action) =>
         RunCoreAsync(action, TaskCreationOptions.None);
 
-    public bool Post(Action action)
-    {
-        if (Volatile.Read(ref _disposed) != 0)
-            return false;
-
-        try
-        {
-            _queue.Add(action);
-            return true;
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
-        {
-            return false;
-        }
-    }
+    public bool Post(Action action) => Volatile.Read(ref _disposed) == 0 && _queue.TryAdd(action);
 
     private Task<T> RunCoreAsync<T>(Func<T> action, TaskCreationOptions options)
     {
@@ -81,45 +62,25 @@ internal sealed class TransportIoWorker : IDisposable
         }
 
         var completion = new TaskCompletionSource<T>(options);
-        try
+        if (!_queue.TryAdd(() =>
         {
-            _queue.Add(() =>
-            {
-                try
-                {
-                    completion.TrySetResult(action());
-                }
-                catch (Exception ex)
-                {
-                    completion.TrySetException(ex);
-                }
-            });
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
-        {
-            return Task.FromException<T>(new ObjectDisposedException(nameof(TransportIoWorker)));
-        }
+            try { completion.TrySetResult(action()); }
+            catch (Exception ex) { completion.TrySetException(ex); }
+        }))
+            completion.TrySetException(new ObjectDisposedException(nameof(TransportIoWorker)));
 
         return completion.Task;
     }
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
-
-        try
-        {
-            _queue.CompleteAdding();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-
-        Thread? thread = Interlocked.Exchange(ref _thread, null);
+        Interlocked.Exchange(ref _disposed, 1);
+        _queue.Complete();
+        Thread? thread = Volatile.Read(ref _thread);
         if (thread is not null && Thread.CurrentThread != thread)
+        {
             thread.Join();
-
-        _queue.Dispose();
+            Interlocked.CompareExchange(ref _thread, null, thread);
+        }
     }
 }

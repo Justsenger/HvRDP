@@ -2,6 +2,20 @@ namespace HvRDP.Memory;
 
 internal sealed unsafe partial class FrameCompositor
 {
+    // Repeated captures often have identical damage. Never mutate a snapshot
+    // after handing it to a frame, even when the previous slot is exclusive.
+    private HvRdpRect[] _singleDamage = [];
+
+    private HvRdpRect[] SingleDamage(HvRdpRect rect)
+    {
+        if (_singleDamage.Length == 0 || _singleDamage[0] != rect)
+            _singleDamage = [rect];
+        return _singleDamage;
+    }
+
+    private HvRdpRect[] SnapshotPending() =>
+        _pendingRects.Count == 1 ? SingleDamage(_pendingRects[0]) : _pendingRects.ToArray();
+
     private HvRdpFrame? ProduceNextFrameUnderFrontGate(bool retainForCaller)
     {
         if (_surfaceFrameOpen) return null;
@@ -69,7 +83,7 @@ internal sealed unsafe partial class FrameCompositor
                     }
                     else
                     {
-                        replacement = _pool.TryTakeSlot();
+                        replacement = _pool.TryTakeSlot(prevFront);
                     }
 
                     if (replacement is not null)
@@ -96,25 +110,39 @@ internal sealed unsafe partial class FrameCompositor
                 }
                 else if (prevFront is not null && prevFront.RefCount == 1)
                 {
-                    // Fast path: in-place delta update onto sole-owned front slot!
+                    // Restore clean pixels before either reusing or exchanging the front.
                     RestoreCursorUnderlay(prevFront, prevFront, targetW * 4);
                     prevFront.UnderlayWidth = 0;
                     prevFront.UnderlayHeight = 0;
 
                     int stride = targetW * 4;
-                    syncRects = _pendingRects.ToArray();
-                    for (int i = 0; i < syncRects.Length; i++)
+                    syncRects = SnapshotPending();
+                    if (syncRects.Length == 1 && (long)syncRects[0].Width * syncRects[0].Height * 2 > (long)targetW * targetH)
                     {
-                        var pr = syncRects[i];
-                        CopyRectPixels(prevFront.Pixels, stride, pend.Pixels, stride, pr);
-                        FillOpaqueAlphaRect(prevFront.Pixels, stride, pr);
+                        // The delta is already in pend. Fill only the four disjoint clean bands.
+                        var pr = syncRects[0];
+                        pend.UnderlayWidth = pend.UnderlayHeight = 0;
+                        CopyRectPixels(pend.Pixels, stride, prevFront.Pixels, stride, new(0, 0, targetW, pr.Top));
+                        CopyRectPixels(pend.Pixels, stride, prevFront.Pixels, stride, new(0, pr.Bottom, targetW, targetH));
+                        CopyRectPixels(pend.Pixels, stride, prevFront.Pixels, stride, new(0, pr.Top, pr.Left, pr.Bottom));
+                        CopyRectPixels(pend.Pixels, stride, prevFront.Pixels, stride, new(pr.Right, pr.Top, targetW, pr.Bottom));
+                        targetSlot = pend;
+                        _pending = prevFront;
+                        prevFront.ValidPixelSeq = 0;
+                        prevFront.ValidWidth = prevFront.ValidHeight = 0;
+                    }
+                    else
+                    {
+                        foreach (var pr in syncRects)
+                            CopyRectPixels(prevFront.Pixels, stride, pend.Pixels, stride, pr);
+                        targetSlot = prevFront;
                     }
 
                     newPixelSeq = ++_pixelSeq;
                     PushDirtyHistory(newPixelSeq, syncRects, dirtyBounds);
-                    prevFront.ValidPixelSeq = newPixelSeq;
-                    prevFront.ValidWidth = targetW;
-                    prevFront.ValidHeight = targetH;
+                    targetSlot.ValidPixelSeq = newPixelSeq;
+                    targetSlot.ValidWidth = targetW;
+                    targetSlot.ValidHeight = targetH;
                     _hasBase = true;
                     _baseWidth = targetW;
                     _baseHeight = targetH;
@@ -124,7 +152,6 @@ internal sealed unsafe partial class FrameCompositor
                     _pendingFull = false;
                     capturedRefinement = !_pendingHasNewContent;
                     _pendingHasNewContent = false;
-                    targetSlot = prevFront;
                     _front = null;
                     _frontFrame = null;
                     captured = true;
@@ -132,10 +159,10 @@ internal sealed unsafe partial class FrameCompositor
                 else if (prevFront is not null)
                 {
                     // External consumer retained prevFront; take a fresh slot from pool and catch up via dirty history.
-                    var replacement = _pool.TryTakeSlot();
+                    var replacement = _pool.TryTakeSlot(prevFront);
                     if (replacement is not null)
                     {
-                        syncRects = _pendingRects.ToArray();
+                        syncRects = SnapshotPending();
                         _pendingRects.Clear();
                         syncFromSeq = pend.ValidPixelSeq;
                         syncToSeq = prevFront.ValidPixelSeq;
@@ -169,47 +196,37 @@ internal sealed unsafe partial class FrameCompositor
         }
 
         int targetStride = targetW * 4;
-        if (captured && targetSlot is not null)
+        if (captured && targetSlot is not null && needsSync && syncSource is not null && syncRects is not null)
         {
-            if (dirtyFull)
+            if (canReplay)
             {
-                FillOpaqueAlphaRect(targetSlot.Pixels, targetStride, new HvRdpRect(0, 0, targetW, targetH));
+                if (targetSlot.UnderlayWidth > 0 && targetSlot.UnderlayHeight > 0)
+                {
+                    var uRect = new HvRdpRect(
+                        targetSlot.UnderlayX,
+                        targetSlot.UnderlayY,
+                        targetSlot.UnderlayX + targetSlot.UnderlayWidth,
+                        targetSlot.UnderlayY + targetSlot.UnderlayHeight);
+                    CopyCleanRectExcluding(targetSlot, targetStride, targetSlot, targetStride, uRect, syncRects);
+                }
+                targetSlot.UnderlayWidth = 0;
+                targetSlot.UnderlayHeight = 0;
+                ReplayDirtyHistory(targetSlot, targetStride, syncSource, targetStride, syncFromSeq, syncToSeq, syncRects);
             }
-            else if (needsSync && syncSource is not null && syncRects is not null)
+            else
             {
-                if (canReplay)
-                {
-                    if (targetSlot.UnderlayWidth > 0 && targetSlot.UnderlayHeight > 0)
-                    {
-                        var uRect = new HvRdpRect(
-                            targetSlot.UnderlayX,
-                            targetSlot.UnderlayY,
-                            targetSlot.UnderlayX + targetSlot.UnderlayWidth,
-                            targetSlot.UnderlayY + targetSlot.UnderlayHeight);
-                        CopyCleanRectExcluding(targetSlot, targetStride, targetSlot, targetStride, uRect, syncRects);
-                    }
-                    targetSlot.UnderlayWidth = 0;
-                    targetSlot.UnderlayHeight = 0;
-                    ReplayDirtyHistory(targetSlot, targetStride, syncSource, targetStride, syncFromSeq, syncToSeq, syncRects);
-                }
-                else
-                {
-                    targetSlot.UnderlayWidth = 0;
-                    targetSlot.UnderlayHeight = 0;
-                    CopyCleanRectExcluding(
-                        targetSlot,
-                        targetStride,
-                        syncSource,
-                        targetStride,
-                        new HvRdpRect(0, 0, targetW, targetH),
-                        syncRects);
-                }
-
-                for (int i = 0; i < syncRects.Length; i++)
-                    FillOpaqueAlphaRect(targetSlot.Pixels, targetStride, syncRects[i]);
-
-                PushDirtyHistory(newPixelSeq, syncRects, dirtyBounds);
+                targetSlot.UnderlayWidth = 0;
+                targetSlot.UnderlayHeight = 0;
+                CopyCleanRectExcluding(
+                    targetSlot,
+                    targetStride,
+                    syncSource,
+                    targetStride,
+                    new HvRdpRect(0, 0, targetW, targetH),
+                    syncRects);
             }
+
+            PushDirtyHistory(newPixelSeq, syncRects, dirtyBounds);
         }
 
         // Software cursor movement or NativeCursorMode 0<->1 toggle without new virtual machine pixels.
@@ -241,7 +258,7 @@ internal sealed unsafe partial class FrameCompositor
             }
             else
             {
-                var copySlot = _pool.TryTakeSlot();
+                var copySlot = _pool.TryTakeSlot(front);
                 if (copySlot is not null)
                 {
                     if (!copySlot.EnsureCapacity(targetStride * targetH))
@@ -304,7 +321,11 @@ internal sealed unsafe partial class FrameCompositor
         HvRdpRect[] dirtyList;
         if (isFullUpdate)
         {
-            dirtyList = [new HvRdpRect(0, 0, targetW, targetH)];
+            dirtyList = SingleDamage(new HvRdpRect(0, 0, targetW, targetH));
+        }
+        else if (oldUnderlayW == 0 && targetSlot.UnderlayWidth == 0)
+        {
+            dirtyList = syncRects ?? [];
         }
         else
         {

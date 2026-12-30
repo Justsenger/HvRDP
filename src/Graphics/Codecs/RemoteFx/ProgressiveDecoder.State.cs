@@ -2,6 +2,76 @@ namespace HvRDP.Codecs;
 
 internal sealed partial class ProgressiveDecoder
 {
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _workers?.Dispose();
+            ResetCore();
+            _free.Clear();
+        }
+    }
+
+    public void Reset()
+    {
+        lock (_gate) ResetCore();
+    }
+
+    private void ResetCore()
+    {
+        Finish();
+        foreach (var context in _surfaces.Values) ReleaseAll(context.Tiles);
+        foreach (var history in _history.Values) ReleaseAll(history.Tiles);
+        _surfaces.Clear();
+        _history.Clear();
+        _regionTiles.Clear();
+        _regionRects.Clear();
+        _contextFlags = 0;
+        _state = 0;
+        _hadNonUpgradeTile = false;
+        _hadUpgradeTile = false;
+        LastFrameWasUpgradeOnly = false;
+    }
+
+    public void CreateSurfaceContext(ushort surfaceId, int width, int height)
+    {
+        if (width <= 0 || height <= 0 || width > HvRdpLimits.MaxSurfaceDimension || height > HvRdpLimits.MaxSurfaceDimension)
+            return;
+        DeleteSurfaceContext(surfaceId);
+    }
+
+    public void DeleteSurfaceContext(ushort surfaceId)
+    {
+        lock (_gate)
+        {
+            if (_prepared?.SurfaceId == surfaceId) Finish();
+            RemoveSurface(surfaceId);
+        }
+    }
+
+    private void RemoveSurface(ushort surfaceId)
+    {
+        if (_history.Remove(surfaceId, out var history)) ReleaseAll(history.Tiles);
+        foreach (var key in _surfaces.Keys.Where(k => k.Surface == surfaceId).ToArray())
+            RemoveContext(key.Surface, key.Context);
+    }
+
+    public void DeleteEncodingContext(ushort surfaceId, uint contextId)
+    {
+        lock (_gate)
+        {
+            if (_prepared?.SurfaceId == surfaceId && _contextId == contextId) Finish();
+            RemoveContext(surfaceId, contextId);
+        }
+    }
+
+    private void RemoveContext(ushort surfaceId, uint contextId)
+    {
+        if (_surfaces.Remove((surfaceId, contextId), out var context)) ReleaseAll(context.Tiles);
+    }
+
     internal struct ComponentQuant
     {
         public byte LL3, HL3, LH3, HH3, HL2, LH2, HH2, HL1, LH1, HH1;
@@ -109,8 +179,37 @@ internal sealed partial class ProgressiveDecoder
         public ComponentQuant Cr;
     }
 
+    // The transaction owns every new version until all blits have finished.
+    // Committed tiles have separate owners in Latest and the encoding context.
+    // Frame coordinates borrow from Latest or this transaction. A failed
+    // packet invalidates the clip list but leaves both coefficient grids intact.
+    private readonly List<ProgressiveTile> _rented = [];
+    private readonly Stack<ProgressiveTile> _free = [];
+    private const int MaxFreeTiles = 1024; // 64 MiB of reusable array payload per decoder.
+
+    private ProgressiveTile RentTile()
+    {
+        if (!_free.TryPop(out var tile)) tile = new();
+        tile.Owners = 1;
+        _rented.Add(tile);
+        return tile;
+    }
+
+    private void Release(ProgressiveTile? tile)
+    {
+        if (tile != null && --tile.Owners == 0 && _free.Count < MaxFreeTiles)
+            _free.Push(tile);
+    }
+
+    private void ReleaseAll(ProgressiveTile?[] tiles)
+    {
+        foreach (var tile in tiles) Release(tile);
+    }
+
     private sealed class ProgressiveTile
     {
+        public int Owners;
+        public ProgressiveTile? Base;
         public ushort BlockType;
         public byte QuantIdxY;
         public byte QuantIdxCb;
@@ -145,7 +244,7 @@ internal sealed partial class ProgressiveDecoder
 
         public readonly byte[] Bgra = new byte[64 * 64 * 4];
 
-        public void Inherit(ProgressiveTile previous)
+        public void InheritUpgrade(ProgressiveTile previous)
         {
             Pass = previous.Pass;
             YBitPos = previous.YBitPos;
@@ -201,9 +300,20 @@ internal sealed partial class ProgressiveDecoder
         public readonly Dictionary<int, ProgressiveTile> Pending = [];
         public void AttachTile(int zIdx, ProgressiveTile tile, bool delta = false)
         {
-            var local = Pending.GetValueOrDefault(zIdx) ?? Tiles[zIdx];
-            var previous = delta ? Pending.GetValueOrDefault(zIdx) ?? Latest[zIdx] : local;
-            if (previous != null) tile.Inherit(previous);
+            bool upgrade = tile.BlockType == WbtTileUpgrade;
+            if (delta || upgrade)
+            {
+                var previous = Pending.GetValueOrDefault(zIdx) ?? (delta ? Latest[zIdx] : Tiles[zIdx]);
+                if (previous != null)
+                    tile.Base = previous;
+                else
+                {
+                    // A delta with no base starts at zero. An orphan upgrade must
+                    // fail the same bit-position checks as a fresh tile.
+                    tile.Pass = 0;
+                    tile.YBitPos = tile.CbBitPos = tile.CrBitPos = default;
+                }
+            }
             Pending[zIdx] = tile;
         }
     }

@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Buffers.Binary;
 
 namespace HvRDP.Codecs;
@@ -9,7 +8,7 @@ namespace HvRDP.Codecs;
 /// <c>TILE_UPGRADE</c> (<c>SRL</c> + <c>RAW</c> bitplane refinement), standard &amp; reduce-extrapolate DWT,
 /// and exact <see cref="Region16"/> non-rectangular tile clipping preserving destination alpha.
 /// </summary>
-internal sealed partial class ProgressiveDecoder
+internal sealed partial class ProgressiveDecoder : IDisposable
 {
     private const ushort WbtSync = 0xCCC0;
     private const ushort WbtFrameBegin = 0xCCC1;
@@ -35,11 +34,8 @@ internal sealed partial class ProgressiveDecoder
     private readonly Dictionary<ushort, (int Width, int Height, ProgressiveTile?[] Tiles, SurfaceFrame Frame)> _history = [];
     internal int ContextCount => _surfaces.Count;
 
-    private readonly short[] _bufY = new short[4096];
-    private readonly short[] _bufCb = new short[4096];
-    private readonly short[] _bufCr = new short[4096];
-    private readonly short[] _dwtTemp = new short[4096];
-
+    private readonly Scratch _scratch = new();
+    private readonly List<HvRdpRect> _unions = [];
     private readonly List<(ushort X, ushort Y, ushort W, ushort H)> _regionRects = [];
     private readonly ComponentQuant[] _regionQuants = new ComponentQuant[8];
     private readonly ProgressiveCodecQuant[] _regionProgQuants = new ProgressiveCodecQuant[256];
@@ -57,121 +53,6 @@ internal sealed partial class ProgressiveDecoder
     private bool _hadNonUpgradeTile;
     private bool _hadUpgradeTile;
     internal bool LastFrameWasUpgradeOnly { get; private set; }
-
-    public void Reset()
-    {
-        _surfaces.Clear();
-        _history.Clear();
-        _regionTiles.Clear();
-        _regionRects.Clear();
-        _contextFlags = 0;
-        _state = 0;
-        _hadNonUpgradeTile = false;
-        _hadUpgradeTile = false;
-        LastFrameWasUpgradeOnly = false;
-    }
-
-    public void CreateSurfaceContext(ushort surfaceId, int width, int height)
-    {
-        if (width <= 0 || height <= 0 || width > HvRdpLimits.MaxSurfaceDimension || height > HvRdpLimits.MaxSurfaceDimension)
-            return;
-        DeleteSurfaceContext(surfaceId);
-    }
-
-    public void DeleteSurfaceContext(ushort surfaceId)
-    {
-        _history.Remove(surfaceId);
-        foreach (var key in _surfaces.Keys.Where(k => k.Surface == surfaceId).ToArray())
-            _surfaces.Remove(key);
-    }
-
-    public void DeleteEncodingContext(ushort surfaceId, uint contextId)
-    {
-        _surfaces.Remove((surfaceId, contextId));
-    }
-
-    // SurfaceReplay binds the sole public instance method to an eleven-parameter delegate.
-    public bool TryDecompress(ushort surfaceId, uint frameId, ReadOnlySpan<byte> src, Span<byte> dst,
-        int dstStride, bool dstHasAlpha, int surfaceWidth, int surfaceHeight, int destX, int destY, Region16 invalidRegion)
-        => TryDecompress(surfaceId, frameId, src, dst, dstStride, dstHasAlpha,
-            surfaceWidth, surfaceHeight, destX, destY, invalidRegion, 0);
-
-    internal bool TryDecompress(
-        ushort surfaceId,
-        uint frameId,
-        ReadOnlySpan<byte> src,
-        Span<byte> dst,
-        int dstStride,
-        bool dstHasAlpha,
-        int surfaceWidth,
-        int surfaceHeight,
-        int destX,
-        int destY,
-        Region16 invalidRegion, uint contextId)
-    {
-        invalidRegion.Clear();
-        _hadNonUpgradeTile = false;
-        _hadUpgradeTile = false;
-        LastFrameWasUpgradeOnly = false;
-        if (src.IsEmpty || dst.IsEmpty)
-            return false;
-        if (destX < 0 || destY < 0 || destX > ushort.MaxValue || destY > ushort.MaxValue)
-            return false;
-
-        var key = (surfaceId, contextId);
-        if (!_surfaces.TryGetValue(key, out ProgressiveSurfaceContext? surface) ||
-            surface.Width != surfaceWidth || surface.Height != surfaceHeight)
-        {
-            if (surfaceWidth <= 0 || surfaceHeight <= 0 || surfaceWidth > HvRdpLimits.MaxSurfaceDimension ||
-                surfaceHeight > HvRdpLimits.MaxSurfaceDimension ||
-                (surface is null && _surfaces.Count >= HvRdpLimits.MaxGfxSurfaces * 4)) return false;
-            bool known = _history.TryGetValue(surfaceId, out var history);
-            if (!known && _history.Count >= HvRdpLimits.MaxGfxSurfaces) return false;
-            var latest = known && history.Width == surfaceWidth && history.Height == surfaceHeight
-                ? history.Tiles : null;
-            surface = new ProgressiveSurfaceContext(surfaceId, surfaceWidth, surfaceHeight, latest,
-                latest is null ? null : history.Frame);
-        }
-
-        // Keep pre-update coefficients immutable. Each region references its own tile version.
-        if (surface.Frame.Id != frameId) surface.Frame.Tiles.Clear();
-        surface.Frame.Id = null;
-        _contextFlags = surface.ContextFlags;
-        var draws = _draws;
-        try
-        {
-            if (!ParseFrame(src, surface, dst.Length, dstStride, destX, destY, draws)) return false;
-            foreach (var draw in draws)
-            {
-                var r = draw.Rect;
-                for (int y = 0; y < r.Height; y++)
-                {
-                    var input = draw.Tile.Bgra.AsSpan((draw.SourceY + y) * 256 + draw.SourceX * 4, r.Width * 4);
-                    var output = dst.Slice((r.Top + y) * dstStride + r.Left * 4, r.Width * 4);
-                    if (!dstHasAlpha) input.CopyTo(output);
-                    else BgraRows.Copy(input, output, keepAlpha: true);
-                }
-                invalidRegion.UnionRect(r);
-            }
-            foreach (var (index, tile) in surface.Pending)
-                surface.Latest[index] = surface.Tiles[index] = tile;
-            surface.ContextFlags = _contextFlags;
-            surface.Frame.Id = frameId;
-            if (_history.TryGetValue(surfaceId, out var prior) && prior.Tiles != surface.Latest)
-                DeleteSurfaceContext(surfaceId);
-            _history[surfaceId] = (surfaceWidth, surfaceHeight, surface.Latest, surface.Frame);
-            _surfaces[key] = surface;
-            LastFrameWasUpgradeOnly = _hadUpgradeTile && !_hadNonUpgradeTile;
-            return true;
-        }
-        finally
-        {
-            if (surface.Frame.Id is null) surface.Frame.Tiles.Clear();
-            surface.Pending.Clear();
-            draws.Clear();
-            _regionTiles.Clear();
-        }
-    }
 
     private bool ParseFrame(ReadOnlySpan<byte> src, ProgressiveSurfaceContext surface, int dstLength,
         int dstStride, int destX, int destY, List<Blit> draws)
@@ -383,7 +264,7 @@ internal sealed partial class ProgressiveDecoder
                     if (xIdx >= surface.GridWidth || yIdx >= surface.GridHeight)
                         return false;
 
-                    ProgressiveTile tile = new();
+                    ProgressiveTile tile = RentTile();
                     tile.BlockType = tBlockType;
                     tile.QuantIdxY = qY;
                     tile.QuantIdxCb = qCb;
@@ -436,7 +317,7 @@ internal sealed partial class ProgressiveDecoder
                     if (xIdx >= surface.GridWidth || yIdx >= surface.GridHeight)
                         return false;
 
-                    ProgressiveTile tile = new();
+                    ProgressiveTile tile = RentTile();
                     tile.BlockType = tBlockType;
                     tile.QuantIdxY = qY;
                     tile.QuantIdxCb = qCb;
@@ -474,19 +355,6 @@ internal sealed partial class ProgressiveDecoder
         if (tPos != tilesEnd || count != numTiles)
             return false;
 
-        // Ensure trailing unused bytes in region (if any) are accounted for in subLen
-        for (int i = 0; i < _regionTiles.Count; i++)
-        {
-            ProgressiveTile tile = _regionTiles[i];
-            int zIdx = tile.YIdx * surface.GridWidth + tile.XIdx;
-            surface.AttachTile(zIdx, tile, tile.BlockType != WbtTileUpgrade && (tile.Flags & RfxTileDifference) != 0);
-            bool ok = tile.BlockType == WbtTileUpgrade
-                ? DecompressTileUpgrade(fullStream, tile)
-                : DecompressTileFirst(fullStream, tile);
-            if (!ok)
-                return false;
-        }
-
-        return true;
+        return DecodeRegion(fullStream, surface);
     }
 }

@@ -13,11 +13,13 @@ internal sealed unsafe partial class SurfaceStore
         public ushort Height;
         public void* Texture;
         public byte[]? CpuPixels;
+        public bool Opaque;
 
         public void Release()
         {
             SafeRelease(ref Texture);
             CpuPixels = null;
+            Opaque = false;
             Occupied = false;
             CacheKey = 0;
             Width = 0;
@@ -50,9 +52,8 @@ internal sealed unsafe partial class SurfaceStore
             EnsureCacheSlotCapacityLocked(cacheSlot);
 
             ref CacheSlot cs = ref _cache[cacheSlot];
-            bool needAlloc = _backend.IsHardwareD3D11
-                ? (cs.Texture == null || cs.Width != w || cs.Height != h)
-                : (cs.CpuPixels is null || cs.Width != w || cs.Height != h);
+            bool gpu = _backend.IsHardwareD3D11 && (s.CpuMirror is null || s.GpuAheadValid);
+            bool needAlloc = cs.Width != w || cs.Height != h || (gpu ? cs.Texture == null : cs.CpuPixels is null);
 
             if (needAlloc)
             {
@@ -71,7 +72,7 @@ internal sealed unsafe partial class SurfaceStore
                 _cacheBytes -= replaced;
                 cs.Release();
 
-                if (_backend.IsHardwareD3D11)
+                if (gpu)
                 {
                     if (!_backend.TryCreateCacheTexture(w, h, out cs.Texture))
                         return false;
@@ -86,73 +87,66 @@ internal sealed unsafe partial class SurfaceStore
                 cs.Height = (ushort)h;
             }
 
-            if (_backend.IsHardwareD3D11 && cs.Texture != null)
+            if (gpu)
             {
+                _backend.FlushUploadsLocked();
                 _backend.CopyRegion(cs.Texture, 0, 0, s.TexBgra, clamped);
-                cs.CacheKey = cacheKey;
-                cs.Occupied = true;
             }
-            else if (!_backend.IsHardwareD3D11 && cs.CpuPixels is not null && s.CpuMirror is not null)
+            else
             {
-                int rowBytes = w * 4;
-                for (int y = 0; y < h; y++)
-                {
-                    s.CpuMirror.AsSpan((clamped.Top + y) * s.CpuStride + clamped.Left * 4, rowBytes)
-                        .CopyTo(cs.CpuPixels.AsSpan(y * rowBytes, rowBytes));
-                }
-                cs.CacheKey = cacheKey;
-                cs.Occupied = true;
+                cs.Opaque = s.PixelFormat == GfxSurfacePixelFormat.Xrgb8888;
+                D3D11Backend.CopyPixelRows(s.CpuMirror.AsSpan(clamped.Top * s.CpuStride + clamped.Left * 4),
+                    s.CpuStride, cs.CpuPixels, w * 4, w, h, cs.Opaque);
             }
-
+            cs.CacheKey = cacheKey;
+            cs.Occupied = true;
             return true;
         }
     }
 
-    public void CacheToSurface(ushort cacheSlot, ushort surfaceId, ReadOnlySpan<(int X, int Y)> destPoints)
+    // The caller holds the pipeline lock while sampling the frame state.
+    internal void CacheToSurface(ushort cacheSlot, ushort surfaceId, ReadOnlySpan<(int X, int Y)> destPoints,
+        bool deferUpload)
     {
-        if (destPoints.IsEmpty)
-            return;
+        if (_disposed || cacheSlot >= _cache.Length || destPoints.IsEmpty) return;
 
-        lock (_lock)
+        GfxSurface? dst = FindSurfaceLocked(surfaceId);
+        ref CacheSlot cs = ref _cache[cacheSlot];
+        if (dst is null || !cs.Occupied || (!dst.HasContent && !dst.HasCopyDestination(destPoints))) return;
+
+        bool mirror = cs.CpuPixels is not null &&
+            (!_backend.IsHardwareD3D11 || _backend.CanWriteMirrorLocked(dst));
+        if (!mirror)
         {
-            if (_disposed || cacheSlot >= _cache.Length)
-                return;
+            if (!_backend.IsHardwareD3D11) return;
+            _backend.FlushUploadsLocked();
+        }
 
-            GfxSurface? dst = FindSurfaceLocked(surfaceId);
-            ref CacheSlot cs = ref _cache[cacheSlot];
-            if (dst is null || !cs.Occupied)
-                return;
+        foreach (var (dx, dy) in destPoints)
+        {
+            if ((uint)dx >= (uint)dst.Width || (uint)dy >= (uint)dst.Height)
+                continue;
 
-            for (int i = 0; i < destPoints.Length; i++)
+            int cw = Math.Min(cs.Width, dst.Width - dx);
+            int ch = Math.Min(cs.Height, dst.Height - dy);
+            var drect = new HvRdpRect(dx, dy, dx + cw, dy + ch);
+            if (mirror)
             {
-                var (dx, dy) = destPoints[i];
-                if (dx < 0 || dy < 0 || dx >= dst.Width || dy >= dst.Height)
-                    continue;
-
-                int cw = Math.Min(cs.Width, dst.Width - dx);
-                int ch = Math.Min(cs.Height, dst.Height - dy);
-                if (cw <= 0 || ch <= 0)
-                    continue;
-
-                if (_backend.IsHardwareD3D11 && cs.Texture != null)
-                {
-                    _backend.CopyRegion(dst.TexBgra, dx, dy, cs.Texture, new(0, 0, cw, ch));
-                    var drect = new HvRdpRect(dx, dy, dx + cw, dy + ch);
-                    dst.MarkGpuAhead(drect);
-                    dst.RecordDirty(drect);
-                }
-                else if (!_backend.IsHardwareD3D11 && cs.CpuPixels is not null && dst.CpuMirror is not null)
-                {
-                    int srcStride = cs.Width * 4;
-                    int rowBytes = cw * 4;
-                    for (int y = 0; y < ch; y++)
-                    {
-                        cs.CpuPixels.AsSpan(y * srcStride, rowBytes)
-                            .CopyTo(dst.CpuMirror.AsSpan((dy + y) * dst.CpuStride + dx * 4, rowBytes));
-                    }
-                    dst.RecordDirty(new HvRdpRect(dx, dy, dx + cw, dy + ch));
-                }
+                D3D11Backend.CopyPixelRows(cs.CpuPixels, cs.Width * 4,
+                    dst.CpuMirror.AsSpan(dy * dst.CpuStride + dx * 4), dst.CpuStride, cw, ch,
+                    opaque: !cs.Opaque && dst.PixelFormat == GfxSurfacePixelFormat.Xrgb8888);
+                _backend.UploadCpuRectLocked(dst, drect, deferUpload);
             }
+            else
+            {
+                _backend.TextureWriting?.Invoke(dst);
+                if (cs.CpuPixels is not null)
+                    _backend.UploadPixelsToTextureLocked(dst, dx, dy, cw, ch, cs.CpuPixels, cs.Width * 4, cs.Opaque);
+                else
+                    _backend.CopyRegion(dst.TexBgra, dx, dy, cs.Texture, new(0, 0, cw, ch));
+                dst.MarkGpuAhead(drect);
+            }
+            dst.RecordDirty(drect);
         }
     }
 

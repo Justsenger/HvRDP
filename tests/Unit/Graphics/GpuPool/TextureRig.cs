@@ -105,7 +105,7 @@ internal sealed unsafe class TextureRig : IDisposable
 
     internal ReadLock Open(HvRdpGpuFrame frame) => new(_device1, frame);
 
-    internal void VerifyPixels(ReadLock reader)
+    internal void VerifyPixels(ReadLock reader, uint[]? expected = null)
     {
         var desc = new D3D11_TEXTURE2D_DESC
         {
@@ -125,7 +125,10 @@ internal sealed unsafe class TextureRig : IDisposable
                 for (int y = 0; y < 24; y++)
                 {
                     var row = new ReadOnlySpan<uint>((byte*)map.pData + y * map.RowPitch, 32);
-                    Assert.IsFalse(row.ContainsAnyExcept(0xFF112233u), $"Wrong BGRA at row {y}");
+                    if (expected is null)
+                        Assert.IsFalse(row.ContainsAnyExcept(0xFF112233u), $"Wrong BGRA at row {y}");
+                    else
+                        Assert.IsTrue(row.SequenceEqual(expected.AsSpan(y * 32, 32)), $"Wrong BGRA at row {y}");
                 }
             }
             finally

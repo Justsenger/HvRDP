@@ -22,7 +22,7 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
 
     private uint _confirmedCapsVersion;
     private uint _confirmedCapsFlags;
-    private bool _inFrame;
+    private bool _inFrame { get => _publisher.FrameOpen; set => _publisher.FrameOpen = value; }
     private bool _frameHasNewContent;
     private bool _frameHasProgressiveUpgrade;
     private uint _activeFrameId;
@@ -97,6 +97,7 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
     {
         bool recreated;
         int lossCount;
+        Action[] callbacks;
         lock (_lock)
         {
             if (_disposed || generation != DeviceGeneration || !IsHardwareD3D11 || !IsDeviceLoss(status))
@@ -111,7 +112,9 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
             lossCount = _backend.DeviceLossCount;
             if (recreated)
                 ActivateDevice();
+            callbacks = _publisher.DirectCallbacks;
         }
+        _publisher.Notify(callbacks, false, null);
         IHvRdpDiagnosticSink.Report(
             _diagnostics,
             HvRdpDiagnosticKind.GraphicsDeviceLost,
@@ -150,6 +153,9 @@ internal sealed partial class GfxSurfacePipeline : IDisposable
     public bool SyncGpuToCpuIfNeeded(ulong nowMs) => _publisher.SyncGpuToCpuIfNeeded(nowMs);
     public IDisposable SubscribeGpuFrames(Action onGpuFrameAvailable, out IHvRdpGpuFrameReader reader) =>
         _publisher.SubscribeAcrossRecovery(onGpuFrameAvailable, out reader);
+
+    public IDisposable SubscribeDirectGpuFrames(Action onGpuFrameAvailable, out IHvRdpDirectGpuFrameReader reader) =>
+        _publisher.SubscribeDirectGpuFrames(onGpuFrameAvailable, out reader);
 
     public void SetConfirmedCaps(uint version, uint flags)
     {

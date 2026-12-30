@@ -25,6 +25,8 @@ internal sealed unsafe partial class D3D11Backend
     private void* _psSolidFill;
     private void* _psAvc420;
     private void* _psAvc444ToBgra;
+    private void* _psAvc444Diagnostic;
+    internal bool EnableYuv444DiagnosticTargets { get; set; }
     private void* _rsNone;
     private void* _paramsCb;
     private void* _samplingCb;
@@ -230,7 +232,7 @@ internal sealed unsafe partial class D3D11Backend
                 flags, [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0], out _dev, out _, out _ctx);
             if (Succeeded(hr) && _dev != null && _ctx != null)
             {
-                ReadDeviceIdentity();
+                if (!ReadDeviceIdentity()) return false;
                 if (adapter != null && Succeeded(Adapter1_GetDesc1(adapter, out DXGI_ADAPTER_DESC1 expected)) &&
                     _adapterLuid != expected.AdapterLuid.ToInt64())
                 {
@@ -261,15 +263,17 @@ internal sealed unsafe partial class D3D11Backend
         }
     }
 
-    private void ReadDeviceIdentity()
+    private bool ReadDeviceIdentity()
     {
         void* mt = null;
         void* dxgiDev = null;
         void* adapter = null;
         try
         {
-            if (Succeeded(QueryInterface(_dev, IID_ID3D10Multithread, out mt)) && mt != null)
-                Multithread_SetProtected(mt, true);
+            if (Failed(QueryInterface(_dev, IID_ID3D10Multithread, out mt)) || mt == null)
+                return false;
+            Multithread_SetProtected(mt, true);
+            if (!Multithread_GetProtected(mt)) return false;
 
             if (Succeeded(QueryInterface(_dev, IID_IDXGIDevice, out dxgiDev)) && dxgiDev != null &&
                 Succeeded(DxgiDevice_GetAdapter(dxgiDev, out adapter)) && adapter != null &&
@@ -279,6 +283,7 @@ internal sealed unsafe partial class D3D11Backend
                 _vendorId = desc.VendorId;
                 _deviceId = desc.DeviceId;
             }
+            return true;
         }
         finally
         {
@@ -295,7 +300,7 @@ internal sealed unsafe partial class D3D11Backend
             Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsScaleBgra, out _psScaleBgra)) ||
             Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsSolidFill, out _psSolidFill)) ||
             Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc420, out _psAvc420)) ||
-            Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc444ToBgra, out _psAvc444ToBgra)))
+            Failed(hr = Device_CreatePixelShader(_dev, HlslShaders.PsAvc444SingleTarget, out _psAvc444ToBgra)))
             return hr;
 
         D3D11_RASTERIZER_DESC rd = new()
@@ -343,11 +348,13 @@ internal sealed unsafe partial class D3D11Backend
         _deviceId = 0;
         _adapterLuid = 0;
         _stagingW = _stagingH = 0;
+        _uploads.Clear();
         SafeRelease(ref _stagingTex);
         SafeRelease(ref _probeTex);
         SafeRelease(ref _paramsCb);
         SafeRelease(ref _samplingCb);
         SafeRelease(ref _rsNone);
+        SafeRelease(ref _psAvc444Diagnostic);
         SafeRelease(ref _psAvc444ToBgra);
         SafeRelease(ref _psAvc420);
         SafeRelease(ref _psScaleBgra);

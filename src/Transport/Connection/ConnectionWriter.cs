@@ -126,6 +126,41 @@ internal sealed class ConnectionWriter(Func<Stream> getStream) : IDisposable, IA
     }
 
     /// <summary>
+    /// Atomically transmits an ordered sequence of MCS <c>SendDataRequest</c> PDUs under a single <see cref="_writeLock"/> hold
+    /// so concurrent outbound channel or ack traffic cannot interleave during activation or reactivation.
+    /// </summary>
+    internal async ValueTask WriteMcsSendDataBatchAsync(
+        ushort userChannelId,
+        ushort targetChannelId,
+        ReadOnlyMemory<byte>[] clearPayloads,
+        IRdpSecurityLayer? securityLayer,
+        CancellationToken cancellationToken)
+    {
+        Stream active = getStream();
+        await EnterWriteLockAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            foreach (ReadOnlyMemory<byte> clearPayload in clearPayloads)
+            {
+                ReadOnlySpan<byte> payload = clearPayload.Span;
+                Span<byte> body = _packet.AsSpan(15);
+                if (securityLayer is { IsEncrypted: true })
+                {
+                    int size = securityLayer.WrapSlowPathPayload(0, payload, body);
+                    payload = body[..size];
+                }
+                int length = McsSession.WriteSendDataRequestTpkt(userChannelId, targetChannelId, payload, _packet);
+                await active.WriteAsync(_packet.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+            }
+            await active.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <summary>
     /// Atomically encodes and encrypts (if Standard RDP Security is active) a FastPath input command under <see cref="_writeLock"/>.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]

@@ -9,16 +9,19 @@ internal sealed partial class SessionRuntime
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            int waitMs = await DispatcherDelayAsync().ConfigureAwait(false);
-            _ = await _dispatcherSignal.WaitAsync(waitMs, cancellationToken).ConfigureAwait(false);
-            _ = await DispatcherDelayAsync().ConfigureAwait(false);
+            int waitMs = await Graphics.PollAsync().ConfigureAwait(false);
+            long started = Environment.TickCount64;
+            waitMs = DispatcherDelay(waitMs);
             DrainPendingCallbacksOutsideLocks();
+            // Subscribers may take time. Keep the deadline computed by this poll.
+            if (waitMs >= 0)
+                waitMs = (int)Math.Max(0, waitMs - (Environment.TickCount64 - started));
+            _ = await _dispatcherSignal.WaitAsync(waitMs, cancellationToken).ConfigureAwait(false);
         }
     }
 
-    private async ValueTask<int> DispatcherDelayAsync()
+    private int DispatcherDelay(int waitMs)
     {
-        int waitMs = await Graphics.PollAsync().ConfigureAwait(false);
         ulong nowTickMs = (ulong)Environment.TickCount64;
         waitMs = MinTimeout(waitMs, _dispChannel?.GetWaitTimeoutMs(nowTickMs) ?? Timeout.Infinite);
         waitMs = MinTimeout(waitMs, _cliprdrChannel?.CheckTimeoutsAndGetWaitMs(nowTickMs) ?? Timeout.Infinite);

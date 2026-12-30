@@ -25,6 +25,7 @@ internal sealed unsafe partial class FramePublisher
         _lock = gate;
         _store = store;
         _backend = backend;
+        backend.TextureWriting = BeforeTextureWrite;
         _pool = new SharedTexturePool(backend.AdapterLuid);
         _compositor = compositor;
         _signalDispatcher = signalDispatcher;
@@ -33,6 +34,7 @@ internal sealed unsafe partial class FramePublisher
 
     internal void BeginResize(ulong nowMs, uint decoded)
     {
+        ClearDirectLocked();
         _awaitingFullResizeFrame = _pool.CurrentSequence > 0 || decoded > 0;
         _resizeDeferredPending = false;
         if (_awaitingFullResizeFrame) _resizeGateStartMs = nowMs;
@@ -46,6 +48,7 @@ internal sealed unsafe partial class FramePublisher
 
     internal void DropPending()
     {
+        ClearDirectLocked();
         _pool.DiscardPendingFrame();
         _awaitingFullResizeFrame = _resizeDeferredPending = false;
     }
@@ -58,11 +61,18 @@ internal sealed unsafe partial class FramePublisher
     }
 
     internal void ResetDevice(long luid) => _pool.ResetDevice(luid);
-    internal void UseCpu() => _pool.RequestCpuFallback();
+    internal void UseCpu()
+    {
+        ClearDirectLocked();
+        _pool.RequestCpuFallback();
+    }
 
     internal void Dispose()
     {
         _disposed = true;
+        ClearDirectLocked();
+        _directReaders.Clear();
+        DirectCallbacks = [];
         _pool.Dispose();
     }
 
@@ -116,7 +126,7 @@ internal sealed unsafe partial class FramePublisher
             _pool.OpenSubscriber(onGpuFrameAvailable);
             if (_store.HasMappedSurface)
             {
-                PublishOutputLocked((ulong)Environment.TickCount64, out pendingCallbacks, out wakeCpu, out gpuReadyDims);
+                PublishOutputLocked((ulong)Environment.TickCount64, out pendingCallbacks, out wakeCpu, out gpuReadyDims, forcePublish: true);
                 notifyImmediate = _pool.IsReadyForTake;
             }
         }
@@ -138,6 +148,12 @@ internal sealed unsafe partial class FramePublisher
         lock (_lock)
         {
             bool closedAll = _pool.CloseSubscriber(callback);
+            if (closedAll && _directReaders.Count != 0)
+            {
+                _pool.RetireUnusedSlots();
+                CancelGpuRetry();
+                return;
+            }
             if (closedAll && _store.HasMappedSurface)
             {
                 GfxSurface? s = _store.GetActiveMappingLocked();
@@ -151,18 +167,23 @@ internal sealed unsafe partial class FramePublisher
         }
     }
 
-    private ulong RequestCpuFromSubscriber()
+    private ulong RequestCpuFromSubscriber(DirectSubscription? requester = null)
     {
         ulong newEpoch;
         bool wakeCpu = false;
 
         lock (_lock)
         {
+            if (_disposed || requester?.Closed == true) return 0;
+            var output = PublishedMappingLocked();
+            ClearDirectLocked();
+            CancelGpuRetry();
             (newEpoch, long seq) = _pool.RequestCpuFallback();
-            if (!_disposed && _store.HasMappedSurface && !_awaitingFullResizeFrame)
+            if (!_awaitingFullResizeFrame && output is { HasContent: true } s)
             {
-                GfxSurface? s = _store.GetActiveMappingLocked();
-                if (s is { HasContent: true } && SubmitMappedFrameLocked(s))
+                if (FrameOpen && _directReaders.Count != 0)
+                    s.FrameDirtyFull = true; // Wait for the complete frame before changing delivery.
+                else if (SubmitMappedFrameLocked(s))
                 {
                     _store.ClearMappedDirtyLocked(s);
                     _syncedCpuSeq = seq;

@@ -206,6 +206,26 @@ public sealed unsafe class AvcColorAndAlignmentTests
             Pixel(s, x, y, Luma(x, y), U(x, y), V(x, y));
     });
 
+    [TestMethod, TestCategory("HardwareGpu")]
+    [DataRow(false, 0)]
+    [DataRow(true, 0)]
+    [DataRow(false, 1)]
+    [DataRow(false, 3)]
+    public void SingleAndDiagnosticTargetsMatchEveryBgraByte(bool v2, int lc) => WithSurface(64, 64, (d, s) =>
+    {
+        byte[] main = Picture(Luma, Gray, Gray), aux = Auxiliary(v2);
+        d.DecodeAvc444(s, v2, (byte)lc, [Full], main, [Full], aux);
+        Assert.IsTrue(s.HasContent && s.TexY444 == null && s.TexU444 == null && s.TexV444 == null);
+        Assert.IsTrue(d.ReadbackRectToCpuLocked(s, Full));
+        byte[] production = s.CpuMirror!.ToArray();
+        d.Fill(s, 0xff00ffff, [Full]);
+        d.EnableYuv444DiagnosticTargets = true;
+        d.DecodeAvc444(s, v2, (byte)lc, [Full], main, [Full], aux);
+        Assert.IsTrue(s.TexY444 != null && s.TexU444 != null && s.TexV444 != null);
+        Assert.IsTrue(d.ReadbackRectToCpuLocked(s, Full));
+        CollectionAssert.AreEqual(production, s.CpuMirror);
+    });
+
     private static byte[] ReadPlane(D3D11Backend d, void* texture)
     {
         Texture2D_GetDesc(texture, out var desc);
@@ -254,6 +274,7 @@ public sealed unsafe class AvcColorAndAlignmentTests
     [DataRow(true)]
     public void OddDamageNeverWritesExpandedNeighborsEvenOnTheNextFrame(bool v2) => WithSurface(64, 64, (d, s) =>
     {
+        d.EnableYuv444DiagnosticTargets = true;
         byte[] main = Picture(Luma, Gray, Gray), aux = Auxiliary(v2);
         d.DecodeAvc444(s, v2, 1, [Full], main, [], []);
         var decoder = s.MainDecoder;
@@ -292,6 +313,7 @@ public sealed unsafe class AvcColorAndAlignmentTests
     [DataRow(true)]
     public void AuxiliaryFirstKeepsHistoryButPublishesNothingUntilMainArrives(bool v2) => WithSurface(64, 64, (d, s) =>
     {
+        d.EnableYuv444DiagnosticTargets = true;
         byte[] main = Picture(Luma, Gray, Gray), aux = Auxiliary(v2);
         d.DecodeAvc444(s, v2, 2, [Full], aux, [], []);
         var decoder = s.MainDecoder;
@@ -344,6 +366,7 @@ public sealed unsafe class AvcColorAndAlignmentTests
     public void HeaderlessAuxiliaryUsesPrimaryParameterSetsAndNeverOverwritesMain(bool v2) =>
         WithSurface(64, 64, (d, s) =>
         {
+            d.EnableYuv444DiagnosticTargets = true;
             // 移去辅助 IDR 前的 SPS、PPS。参数集只能来自同一次双流提交的主图。
             byte[] aux = Auxiliary(v2);
             ReadOnlySpan<byte> idr = aux.AsSpan(19);

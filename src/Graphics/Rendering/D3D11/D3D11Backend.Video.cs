@@ -42,6 +42,7 @@ internal sealed unsafe partial class D3D11Backend
                     if (!CheckedRect.TryClamp(regionRects[i].Left, regionRects[i].Top, regionRects[i].Right, regionRects[i].Bottom, mw, mh, out HvRdpRect cr))
                         continue;
 
+                    TextureWriting?.Invoke(s);
                     DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
                     s.MarkGpuAhead(cr);
                     s.RecordDirty(cr);
@@ -78,6 +79,7 @@ internal sealed unsafe partial class D3D11Backend
                     if (!CheckedRect.TryClamp(regionRects[i].Left, regionRects[i].Top, regionRects[i].Right, regionRects[i].Bottom, mw, mh, out HvRdpRect cr))
                         continue;
 
+                    TextureWriting?.Invoke(s);
                     DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, 0);
                     s.MarkGpuAhead(cr);
                     painted = true;
@@ -138,7 +140,7 @@ internal sealed unsafe partial class D3D11Backend
         if (!sendMain && !sendAux) return;
 
         ushort codec = isV2 ? RdpgfxCodecIds.Avc444V2 : RdpgfxCodecIds.Avc444;
-        if (!EnsureSurfaceYuv444Locked(s))
+        if (s.RtvBgra == null || (EnableYuv444DiagnosticTargets && !EnsureSurfaceYuv444Locked(s)))
         {
             // 创建接口只返回布尔值。保留实际设备错误，不伪造创建纹理的 HRESULT。
             int status = DeviceStatus;
@@ -207,8 +209,7 @@ internal sealed unsafe partial class D3D11Backend
 
     private enum Avc444Pass : uint { Main, V1, V2, FixedV1 }
 
-    // 一次绘制同时输出 BGRA 和三个 R8 分量。主图只展开自己的 UV，辅助图直接从
-    // 同一对 NV12 取齐逆均值所需邻点。取样可跨脏边，写入和标脏都限于裁剪后的区域。
+    // Production samples NV12 directly. Only diagnostic draws export the three R8 planes.
     private void DrawAvc444Bgra(GfxSurface s, ReadOnlySpan<HvRdpRect> rects,
         uint width, uint height, uint alignedWidth, Avc444Pass pass)
     {
@@ -216,7 +217,9 @@ internal sealed unsafe partial class D3D11Backend
         void** targets = stackalloc void*[4] { s.RtvBgra, s.RtvY444, s.RtvU444, s.RtvV444 };
         void** inputs = stackalloc void*[4] { s.MainNv12.SrvY, s.MainNv12.SrvUV, s.AuxNv12.SrvY, s.AuxNv12.SrvUV };
         uint surfaceWidth = (uint)s.Width, surfaceHeight = (uint)s.Height;
-        DrawShaderBegin(_psAvc444ToBgra, 4, targets, pass == Avc444Pass.Main ? 2u : 4u, inputs, surfaceWidth, surfaceHeight);
+        bool diagnostic = EnableYuv444DiagnosticTargets;
+        DrawShaderBegin(diagnostic ? _psAvc444Diagnostic : _psAvc444ToBgra, diagnostic ? 4u : 1u,
+            targets, pass == Avc444Pass.Main ? 2u : 4u, inputs, surfaceWidth, surfaceHeight);
         try
         {
             BindSampling(width, height, alignedWidth, (uint)pass, pass == Avc444Pass.Main ? 0 : s.AuxNv12.Height);
@@ -224,6 +227,7 @@ internal sealed unsafe partial class D3D11Backend
             {
                 if (!CheckedRect.TryClamp(rect.Left, rect.Top, rect.Right, rect.Bottom, (int)width, (int)height, out var clipped))
                     continue;
+                TextureWriting?.Invoke(s);
                 DrawShaderQuad(clipped, surfaceWidth, surfaceHeight, 0, 0);
                 s.MarkGpuAhead(clipped);
                 s.RecordDirty(clipped);

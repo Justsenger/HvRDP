@@ -44,6 +44,7 @@ internal sealed unsafe partial class D3D11Backend
                 if (!CheckedRect.TryClamp(rects[i].Left, rects[i].Top, rects[i].Right, rects[i].Bottom, s.Width, s.Height, out HvRdpRect cr))
                     continue;
 
+                TextureWriting?.Invoke(s);
                 DrawShaderQuad(cr, (uint)s.Width, (uint)s.Height, 0, packed);
                 s.MarkGpuAhead(cr);
                 s.RecordDirty(cr);
@@ -111,6 +112,7 @@ internal sealed unsafe partial class D3D11Backend
             if (cw <= 0 || ch <= 0)
                 continue;
 
+            TextureWriting?.Invoke(dst);
             if (useScratch)
             {
                 D3D11_BOX tbox = new() { Left = 0, Top = 0, Front = 0, Right = (uint)cw, Bottom = (uint)ch, Back = 1 };

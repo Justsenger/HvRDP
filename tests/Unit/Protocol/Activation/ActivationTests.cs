@@ -228,4 +228,37 @@ public sealed class ActivationTests
         Assert.IsTrue(link.Session.Input.SupportsUnicodeInput);
         Assert.IsTrue(link.Session.Input.SynchronizeKeyboard(HvRdpKeyboardToggleState.None));
     }
+
+    [TestMethod]
+    public async Task FinalizationBatchBlocksConcurrentWritesAndDropsStaleIoAck()
+    {
+        var pause = new PausedWrite(3);
+        await using var link = new MemoryConnection(
+            [.. Indication([.. Deactivate(), .. Demand(Share + 1, 0x39)]), .. Disconnect()], output: pause);
+        link.Run.Activate(Parse(Demand()));
+        link.Run.Acknowledge(42);
+        Assert.IsTrue(link.Run.Outbound.TryDequeue(out var staleAck));
+        Task<bool> receive = link.Router.ReceiveAsync(link);
+        try
+        {
+            await pause.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Stale ack queued before DeactivateAll must be dropped while deactivated.
+            await link.Run.WriteChannelAsync(staleAck, CancellationToken.None);
+            // Concurrent MCS send must block until all 5 activation finalization PDUs finish.
+            Task concurrent = link.Run.Writer.WriteMcsSendDataAsync(
+                link.Run.UserId, link.Run.IoId, 0, new byte[] { 1, 2, 3, 4 }, link.Run.Security, CancellationToken.None).AsTask();
+            await Task.Delay(30);
+            Assert.IsFalse(concurrent.IsCompleted);
+            pause.Release.TrySetResult();
+            await receive.WaitAsync(TimeSpan.FromSeconds(5));
+            await concurrent.WaitAsync(TimeSpan.FromSeconds(5));
+            // Stale ack with old ShareId must also be dropped after reactivation completes.
+            await link.Run.WriteChannelAsync(staleAck, CancellationToken.None);
+        }
+        finally { pause.Release.TrySetResult(); }
+        var frames = Frames(pause);
+        Assert.HasCount(6, frames);
+        var bodies = frames.Take(5).Select(frame => SentBody(frame)).ToArray();
+        CollectionAssert.AreEqual(new byte[] { 0x1F, 0x14, 0x14, 0x27 }, bodies.Skip(1).Select(b => b[14]).ToArray());
+    }
 }

@@ -45,6 +45,52 @@ public sealed class ClearLayerTests
             f.Bytes, f.Stride, keep, Left, Top, f.Right, f.Bottom);
 
     [TestMethod]
+    public void ReplacingGlyphReusesStorageAndBadResidualLeavesPixelsIntact()
+    {
+        var decoder = new ClearCodecDecoder();
+        var pixels = new byte[32 * 4];
+        bool Run(byte[] packet, int width) =>
+            decoder.TryDecompress(packet, width, 1, pixels, width * 4, false, 0, 0, width, 1);
+        Assert.IsTrue(Run(Packet(0, [11, 22, 33, 32], glyph: 1), 32));
+        byte[] replacement = Packet(1, [3, 4, 5, 16], glyph: 1);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        bool ok = Run(replacement, 16);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.IsTrue(ok);
+        Assert.AreEqual(0L, allocated);
+        Array.Clear(pixels);
+        Assert.IsTrue(Run(Glyph(2, 1), 16));
+        for (int i = 0; i < 16; i++)
+            Assert.IsTrue(pixels.AsSpan(i * 4, 4).SequenceEqual(new byte[] { 3, 4, 5, 255 }));
+        byte[] expected = pixels.ToArray();
+        Assert.IsFalse(Run(Packet(3, [7, 6, 5, 8, 1, 2, 3, 255, 0]), 16));
+        CollectionAssert.AreEqual(expected, pixels);
+        Assert.IsFalse(Run(Packet(3, [9, 8, 7, 16], bands: [0]), 16));
+        CollectionAssert.AreEqual(expected, pixels);
+    }
+
+    [TestMethod]
+    public void RecycledColumnsRetainAlphaAndRollbackTheLastSuccessfulVersion()
+    {
+        var decoder = new ClearCodecDecoder();
+        for (int seq = 0; seq < 6; seq++)
+        {
+            var f = new GuardedFrame(1, 4);
+            bool keep = seq % 2 == 0;
+            byte[] literal = [1, 3, (byte)seq, 3, 4, 7, 8, 9];
+            Assert.IsTrue(Decode(decoder, Packet(seq, bands: Band(0, 1, 4, literal), reset: true), f, keep));
+            f.Paint((_, y) => y switch { 1 => Bgra(seq, 3, 4), 2 => Bgra(7, 8, 9), _ => Bgra(10, 20, 30) }, keep);
+            f.Verify();
+            var bad = Packet(seq + 1, bands: [.. Band(0, 1, 4, [0, 1, 44, 33, 22]), 0], reset: true);
+            Assert.IsFalse(Decode(decoder, bad, new GuardedFrame(1, 4)));
+        }
+        var replay = new GuardedFrame(1, 4);
+        Assert.IsTrue(Decode(decoder, Packet(6, bands: Band(0, 1, 4, [0, 128])), replay));
+        replay.Paint((_, y) => y switch { 1 => Bgra(5, 3, 4), 2 => Bgra(7, 8, 9), _ => Bgra(10, 20, 30) }, false);
+        replay.Verify();
+    }
+
+    [TestMethod]
     [DataRow(1)]
     [DataRow(2)]
     [DataRow(3)]
@@ -318,7 +364,9 @@ public sealed class ClearLayerTests
         var f = new GuardedFrame(1, 1);
         Assert.IsTrue(Decode(d, Packet(254, bands: Band(0, 1, 1, [0, 1, 1, 2, 3])), f));
         byte[] rejected = Packet(255, bands: Band(0, 1, 1, [0, 1, 4, 5, 6]), sub: [0], reset: true);
+        byte[] before = f.Bytes.ToArray();
         Assert.IsFalse(Decode(d, rejected, f));
+        Assert.IsTrue(f.Bytes.SequenceEqual(before));
         Assert.IsTrue(Decode(d, Packet(255, bands: Band(0, 1, 1, Reference(small, 0))), f));
         f.Set(0, 0, Bgra(1, 2, 3));
         f.Verify();

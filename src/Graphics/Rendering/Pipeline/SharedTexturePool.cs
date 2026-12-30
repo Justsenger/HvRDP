@@ -79,18 +79,43 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         }
     }
 
-    public long AdvanceSequenceOnly()
+    internal ulong CurrentEpoch
     {
-        lock (_poolLock)
-            return ++_gpuSequence;
+        get { lock (_poolLock) return _epoch; }
     }
 
-    public void GetDeliveryMode(int outWidth, int outHeight, out bool useGpu, out bool needsResize)
+    public long AdvanceSequenceOnly(bool resized = false)
+    {
+        lock (_poolLock)
+        {
+            if (resized) _epoch++;
+            return ++_gpuSequence;
+        }
+    }
+
+    // Under the outer pipeline lock. A Direct subscriber needs no shared slots.
+    internal void OpenDirect()
+    {
+        lock (_poolLock) _cpuForced = false;
+        RetireUnusedSlots();
+    }
+
+    internal void RetireUnusedSlots()
+    {
+        lock (_poolLock)
+        {
+            if (_openCount != 0 || _poolWidth == 0 || _disposed) return;
+        }
+        ResetDevice(_adapterLuid);
+    }
+
+    public bool GetDeliveryMode(int outWidth, int outHeight, out bool useGpu, out bool needsResize)
     {
         lock (_poolLock)
         {
             useGpu = !_disposed && _openCount > 0 && !_cpuForced;
             needsResize = _replace || _poolWidth != outWidth || _poolHeight != outHeight;
+            return !_disposed && !_cpuForced;
         }
     }
 
@@ -283,7 +308,7 @@ internal sealed unsafe partial class SharedTexturePool : IDisposable
         bool isRefinement = false)
     {
         callbacksToInvoke = null;
-        // 映射和缩放已由画布完成。局部写入轮换槽会把上一帧的边角一并发布。
+        // Mapping and scaling are performed on the canvas; rotating slots always copy full frame.
         if (d3dContext == null || srcTexBgra == null || originX != 0 || originY != 0 ||
             surfWidth != outWidth || surfHeight != outHeight || outWidth != _poolWidth || outHeight != _poolHeight)
             return false;

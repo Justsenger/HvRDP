@@ -111,6 +111,76 @@ public sealed class ZgfxTests
     }
 
     [TestMethod]
+    public void RandomTokenSequencesMatchScalarHistoryAcrossWrapAndRawAlignment()
+    {
+        var random = new Random(1708);
+        var seed = new byte[Ring - 8];
+        random.NextBytes(seed);
+        Decodes(Raw(seed), seed);
+        var history = new List<byte>(seed);
+        for (int pass = 0; pass < 120; pass++)
+        {
+            int start = history.Count;
+            var bits = new ZgfxBits();
+            int prefix = pass % 8;
+            for (int i = 0; i < prefix; i++)
+            {
+                byte b = (byte)random.Next(256);
+                history.Add(b);
+                bits.Put(b, 9);
+            }
+            bits.Put(17, 5);
+            bits.Put(0, 5);
+            bits.Put(9, 15);
+            bits.Put(0, (8 - ((prefix * 9 + 25) & 7)) & 7);
+            for (int i = 0; i < 9; i++)
+            {
+                byte b = (byte)random.Next(256);
+                history.Add(b);
+                bits.Put(b, 8);
+            }
+            for (int i = 0; i < 64; i++)
+            {
+                if (random.Next(4) == 0)
+                {
+                    byte b = (byte)random.Next(256);
+                    history.Add(b);
+                    bits.Put(b, 9);
+                    continue;
+                }
+                int distance = i % 7 == 0 ? Ring - random.Next(32) : random.Next(1, 32);
+                int count = random.Next(3, 80);
+                bits.Copy(distance, count);
+                for (int j = 0; j < count; j++) history.Add(history[^distance]);
+            }
+            Decodes(bits.Finish(pass % 2 == 0), System.Runtime.InteropServices.CollectionsMarshal.AsSpan(history)[start..]);
+        }
+    }
+
+    [TestMethod]
+    public void MissingPrefixesAndTruncatedCodesCannotBorrowPaddingBits()
+    {
+        for (int suffix = 0; suffix < 16; suffix++)
+        {
+            var invalid = new ZgfxBits();
+            invalid.Put(0b10000, 5);
+            invalid.Put(suffix, 4);
+            Fails(invalid.Finish());
+        }
+        foreach (int value in new[] { 0, 1, 77, 255 })
+        for (int used = 1; used < 9; used++)
+        {
+            var cut = new ZgfxBits();
+            cut.Put(value >> (9 - used), used);
+            Fails(cut.Finish(ones: true));
+        }
+        var missing = new ZgfxBits();
+        missing.Put(383, 9);
+        Fails(missing.Finish());
+        Fails([0xE0, 0x20, 0x00, 9]);
+    }
+
+    [TestMethod]
     [DataRow(65535)]
     [DataRow(65536)]
     [DataRow(65537)]

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using HvRDP.Memory;
 using static HvRDP.Graphics.D3D11ComInterop;
@@ -11,7 +10,7 @@ namespace HvRDP.Graphics;
 internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncDisposable
 {
     // One pending inbound continuation and one dispatcher request at most.
-    private readonly BlockingCollection<Action> _next = new(2);
+    private readonly WorkerQueue _next = new(2);
     private Thread? _thread;
     private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -46,8 +45,7 @@ internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncD
         bool initialized = EnsureLoaded() && CoInitializeEx(COINIT_MULTITHREADED) is S_OK or S_FALSE;
         try
         {
-            foreach (var resume in _next.GetConsumingEnumerable())
-                resume();
+            _next.Drain();
             _done.SetResult();
         }
         catch (Exception error)
@@ -56,6 +54,7 @@ internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncD
         }
         finally
         {
+            _next.Complete();
             if (initialized) CoUninitialize();
         }
     }
@@ -63,7 +62,7 @@ internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncD
     // Only called once, after the reader and all other session loops have stopped.
     public async ValueTask DisposeAsync()
     {
-        _next.CompleteAdding();
+        _next.Complete();
         try
         {
             await _done.Task.ConfigureAwait(false);
@@ -75,7 +74,6 @@ internal sealed class GraphicsReceiveThread : ICriticalNotifyCompletion, IAsyncD
             {
                 if (thread is not null && Thread.CurrentThread != thread)
                     thread.Join();
-                _next.Dispose();
             }).ConfigureAwait(false);
         }
     }

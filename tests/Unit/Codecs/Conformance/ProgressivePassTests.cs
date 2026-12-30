@@ -8,7 +8,7 @@ using static HvRDP.Tests.CodecsConformance.Samples;
 namespace HvRDP.Tests.CodecsConformance;
 
 [TestClass]
-public sealed class ProgressivePassTests
+public sealed partial class ProgressivePassTests
 {
     private static byte[] First(short[] y, int extra, int x = 0, int row = 0, bool delta = false)
     {
@@ -185,6 +185,52 @@ public sealed class ProgressivePassTests
         Assert.IsFalse(accepted, $"Only {bits - 1} RAW bits for {bits} refinements, dirty={dirty.Count}");
         Assert.IsTrue(dirty.IsEmpty);
         CheckTile(f, coefficients.Select(c => (short)(64 * c)).ToArray(), extrapolate, 1);
+    }
+
+    [TestMethod]
+    public void ReusedTilesKeepSeparateContextAndLatestHistoryAcrossRejectedPackets()
+    {
+        var d = new ProgressiveDecoder();
+        byte[] pixels = new byte[16384];
+        var dirty = new Region16();
+        bool Draw(uint context, byte[] packet) =>
+            d.TryDecompress(1, 7, packet, pixels, 256, false, 64, 64, 0, 0, dirty, context);
+
+        byte[] first = Frame(false, 1, [First(new short[4096], 1)]);
+        byte[] overwrite = Frame(false, 0, [Constant(160)]);
+        byte[] malformed = [.. Frame(false, 0, [Constant(205), Constant(210)]), 0];
+        Assert.IsTrue(Draw(1, first));
+        for (int i = 0; i < 20; i++)
+        {
+            Assert.IsTrue(Draw(2, overwrite));
+            Assert.IsFalse(Draw(2, malformed));
+            Assert.AreEqual((byte)160, pixels[0]);
+        }
+        d.DeleteEncodingContext(1, 2);
+        Assert.IsTrue(Draw(3, Frame(false, 0, [Constant(130, delta: true)])));
+        Assert.AreEqual((byte)162, pixels[0]);
+        Assert.IsTrue(Draw(1, Frame(false, 0, [Upgrade(0, new byte[4], Enumerable.Repeat((byte)255, 8).ToArray())])));
+        Assert.AreEqual((byte)129, pixels[0]);
+        d.DeleteSurfaceContext(1);
+        Assert.IsTrue(Draw(3, Frame(false, 0, [Constant(130, delta: true)])));
+        Assert.AreEqual((byte)130, pixels[0]);
+    }
+
+    [TestMethod]
+    public void RepeatedTileUpdatesAndRegionUnionsDoNotAllocateAfterWarmup()
+    {
+        var d = new ProgressiveDecoder();
+        var dirty = new Region16();
+        var f = new GuardedFrame(64, 64);
+        byte[] packet = Frame(false, 0, [Constant(153), Constant(131, delta: true)],
+            [new(0, 0, 7, 30), new(13, 2, 48, 37), new(5, 25, 22, 55)]);
+        for (uint i = 0; i < 12; i++) Assert.IsTrue(Decode(d, i, packet, f, dirty));
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        bool success = true;
+        for (uint i = 12; i < 44; i++) success &= Decode(d, i, packet, f, dirty);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+        Assert.IsTrue(success);
+        Assert.AreEqual(0L, allocated);
     }
 
     private static byte[] Constant(int gray, int x = 0, int y = 0, bool delta = false)

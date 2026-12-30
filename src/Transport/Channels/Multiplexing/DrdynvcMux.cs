@@ -30,7 +30,8 @@ internal sealed class DrdynvcMux : IStaticChannelHandler
         public string Name { get; } = name;
         public IDynamicChannelInstance Instance { get; } = instance;
         public ulong Token { get; } = token;
-        public ZgfxDecompressor Decompressor { get; } = new();
+        private ZgfxDecompressor? _decompressor;
+        public ZgfxDecompressor Decompressor => _decompressor ??= new();
         public byte[]? ReassemblyBuffer;
         public int DeclaredLength;
         public int ReceivedLength;

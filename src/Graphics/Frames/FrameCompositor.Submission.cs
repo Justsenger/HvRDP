@@ -193,8 +193,7 @@ internal sealed unsafe partial class FrameCompositor
                 _pending.ValidPixelSeq = 0;
                 _pending.ValidWidth = 0;
                 _pending.ValidHeight = 0;
-                new Span<byte>(_pending.Pixels, deskBytes).Clear();
-                FillOpaqueAlphaRect(_pending.Pixels, deskStride, fullRect);
+                new Span<uint>(_pending.Pixels, deskBytes / 4).Fill(0xff000000u);
                 _pendingFull = true;
                 _pendingWidth = desktopWidth;
                 _pendingHeight = desktopHeight;
@@ -219,11 +218,9 @@ internal sealed unsafe partial class FrameCompositor
                     int srcY = bottomUp ? (subRectSourceHeight - 1 - (offsetY + r)) : (offsetY + r);
                     byte* srcRow = srcBase + (long)srcY * subRectStride + (long)offsetX * 4;
                     byte* dstRow = _pending.Pixels + (long)(clamped.Top + r) * deskStride + (long)clamped.Left * 4;
-                    Buffer.MemoryCopy(srcRow, dstRow, rowBytes, rowBytes);
+                    CopyOpaque(srcRow, dstRow, rowBytes);
                 }
             }
-
-            FillOpaqueAlphaRect(_pending.Pixels, deskStride, clamped);
 
             if (!_pendingFull)
             {

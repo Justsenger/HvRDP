@@ -243,7 +243,9 @@ public sealed class SoftwareCodecTests
     }
 
     [TestMethod, TestCategory("HardwareGpu")]
-    public void D3D11Hybrid_ClearCodecPartialAndCaProgressiveLShapeClip_PreserveGpuOnlyPixelsExact()
+    [DataRow(true)]
+    [DataRow(false)]
+    public void D3D11Hybrid_ClearCodecPartialAndCaProgressiveLShapeClip_PreserveGpuOnlyPixelsExact(bool gpuOnly)
     {
         // Lazy readback for ClearCodec (zero residual bytes and GLYPH_INDEX/GLYPH_HIT)
         // and an L-shaped Progressive upload must preserve the yellow GPU-only notch.
@@ -278,10 +280,20 @@ public sealed class SoftwareCodecTests
         pipeline.WireToSurfaceSoftwareCodec(0, RdpgfxCodecIds.ClearCodec, GfxSurfacePixelFormat.Xrgb8888, new HvRdpRect(0, 0, 64, 64), pktInit);
         _ = pipeline.EndFrame(1, 110);
 
-        // Frame 2: GPU-only SolidFill green [8..32, 8..32] + SurfaceToSurface move -> [24..48, 16..40]
+        // A fill on a current mirror now stays on the CPU. Also exercise true
+        // GPU-only changes from a separate surface to retain the hybrid coverage.
+        var backend = GpuMemory.Inspect.Read<D3D11Backend>(pipeline, "_backend");
+        if (gpuOnly) Assert.IsTrue(pipeline.CreateSurface(1, 64, 64, GfxSurfacePixelFormat.Xrgb8888));
+        void Fill(byte blue, byte green, byte red, HvRdpRect rect)
+        {
+            pipeline.SolidFill(gpuOnly ? (ushort)1 : (ushort)0, blue, green, red, [rect]);
+            if (gpuOnly) pipeline.SurfaceToSurface(1, 0, rect, [(rect.Left, rect.Top)]);
+        }
+
+        // Frame 2: green [8..32, 8..32] + SurfaceToSurface move -> [24..48, 16..40]
         var greenR = new HvRdpRect(8, 8, 32, 32);
         pipeline.StartFrame(2, 2);
-        pipeline.SolidFill(0, 0x20, 0xE0, 0x30, [greenR]);
+        Fill(0x20, 0xE0, 0x30, greenR);
         pipeline.SurfaceToSurface(0, 0, greenR, [(24, 16)]);
         _ = pipeline.EndFrame(2, 120);
 
@@ -308,6 +320,7 @@ public sealed class SoftwareCodecTests
         pipeline.WireToSurfaceSoftwareCodec(0, RdpgfxCodecIds.ClearCodec, GfxSurfacePixelFormat.Xrgb8888, new HvRdpRect(28, 20, 44, 36), pktBand);
         pipeline.WireToSurfaceSoftwareCodec(0, RdpgfxCodecIds.ClearCodec, GfxSurfacePixelFormat.Xrgb8888, new HvRdpRect(0, 44, 16, 60), pktHit);
         _ = pipeline.EndFrame(3, 130);
+        Assert.AreEqual(gpuOnly, backend.HardwareReadbackCount > 0);
 
         Assert.AreNotEqual(0u, codecMask & RdpgfxObservedCodecBits.ClearCodec);
         Assert.IsTrue(pipeline.SyncGpuToCpuIfNeeded(135));
@@ -335,10 +348,12 @@ public sealed class SoftwareCodecTests
             [new HvRdpRect(0, 0, 64, 32), new HvRdpRect(0, 32, 32, 64)],
             frameIndex: 4);
 
+        int prior = backend.HardwareReadbackCount;
         pipeline.StartFrame(4, 4);
-        pipeline.SolidFill(0, 0x10, 0xF0, 0xF0, [new HvRdpRect(32, 32, 64, 64)]); // Yellow notch on GPU
+        Fill(0x10, 0xF0, 0xF0, new(32, 32, 64, 64));
         pipeline.WireToSurfaceSoftwareCodec(0, RdpgfxCodecIds.CaProgressive, GfxSurfacePixelFormat.Xrgb8888, new HvRdpRect(0, 0, 64, 64), progPkt);
         _ = pipeline.EndFrame(4, 145);
+        Assert.AreEqual(prior + (gpuOnly ? 1 : 0), backend.HardwareReadbackCount);
 
         Assert.AreNotEqual(0u, codecMask & RdpgfxObservedCodecBits.Progressive);
         Assert.IsTrue(pipeline.SyncGpuToCpuIfNeeded(150));

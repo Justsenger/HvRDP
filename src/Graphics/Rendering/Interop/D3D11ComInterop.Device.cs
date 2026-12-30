@@ -154,6 +154,9 @@ internal static unsafe partial class D3D11ComInterop
     public static void Multithread_SetProtected(void* mt, bool enabled)
         => _ = ((delegate* unmanaged[Stdcall]<void*, int, int>)Vtbl(mt)[5])(mt, enabled ? 1 : 0);
 
+    internal static bool Multithread_GetProtected(void* mt)
+        => ((delegate* unmanaged[Stdcall]<void*, int>)Vtbl(mt)[6])(mt) != 0;
+
     // ID3D11Device / ID3D11Device1
 
     public static int Device_CreateBuffer(void* dev, in D3D11_BUFFER_DESC desc, out void* buffer)

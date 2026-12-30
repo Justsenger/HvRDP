@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace HvRDP.Codecs;
 
@@ -95,6 +97,7 @@ internal sealed partial class ClearCodecDecoder
                     {
                         SaveBar(vBarIndex, false);
                         EnsureVBarCapacity(ref hitEntry, vBarHeight);
+                        BgraRows.Fill(hitEntry.Pixels.AsSpan(0, vBarHeight * 4), 0, false);
                         hitEntry.Count = vBarHeight;
                     }
                 }
@@ -153,17 +156,18 @@ internal sealed partial class ClearCodecDecoder
                     int count = Math.Min(finalEntry.Count, Math.Min(height - yStart, dstHeight - yDstRel));
                     int colX = xDstRel + i;
 
-                    ReadOnlySpan<byte> srcPixels = finalEntry.Pixels!;
-                    for (int y = 0; y < count; y++)
+                    if (!CheckedRect.TryComputeBufferWindow(colX, yDstRel, 1, count, dstStride, dst.Length, out _, out _))
+                        return false;
+
+                    ReadOnlySpan<uint> colors = MemoryMarshal.Cast<byte, uint>(finalEntry.Pixels.AsSpan(0, count * 4));
+                    ref byte start = ref dst[yDstRel * dstStride + colX * 4];
+                    for (int y = 0; y < colors.Length; y++)
                     {
-                        int rowY = yDstRel + y;
-
-                        int dstOff = rowY * dstStride + colX * 4;
-                        if (dstOff < 0 || dstOff + 4 > dst.Length)
-                            return false;
-
-                        srcPixels.Slice(y * 4, 3).CopyTo(dst[dstOff..]);
-                        if (!dstHasAlpha) dst[dstOff + 3] = 255;
+                        ref byte pixel = ref Unsafe.Add(ref start, y * dstStride);
+                        uint color = colors[y];
+                        if (dstHasAlpha)
+                            color = (color & 0x00FFFFFF) | (Unsafe.ReadUnaligned<uint>(ref pixel) & 0xFF000000);
+                        Unsafe.WriteUnaligned(ref pixel, color);
                     }
                 }
             }

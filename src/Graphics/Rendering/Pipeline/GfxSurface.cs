@@ -35,7 +35,9 @@ internal sealed unsafe class GfxSurface : IDisposable
     public Nv12GpuTexture HevcNv12;
 
     public byte[]? CpuMirror;
+    internal bool CpuMirrorNeedsAlphaFix;
     public int CpuStride;
+    internal List<HvRdpRect>? PendingUpload;
     public bool GpuAheadValid;
     public HvRdpRect GpuAheadBox;
 
@@ -55,6 +57,14 @@ internal sealed unsafe class GfxSurface : IDisposable
     public int PaintMinY = int.MaxValue;
     public int PaintMaxX;
     public int PaintMaxY;
+
+    // Check on a fresh destination before allocating a full-size CPU mirror.
+    internal bool HasCopyDestination(ReadOnlySpan<(int X, int Y)> points)
+    {
+        foreach (var (x, y) in points)
+            if ((uint)x < (uint)Width && (uint)y < (uint)Height) return true;
+        return false;
+    }
 
     public void MarkGpuAhead(HvRdpRect rect)
     {
@@ -134,6 +144,7 @@ internal sealed unsafe class GfxSurface : IDisposable
         SafeRelease(ref SrvBgra);
         SafeRelease(ref RtvBgra);
         SafeRelease(ref TexBgra);
+        PendingUpload = null;
         CpuMirror = null;
         CpuStride = 0;
         SharedV1Stream = null;

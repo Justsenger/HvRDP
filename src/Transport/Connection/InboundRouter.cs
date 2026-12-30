@@ -200,6 +200,7 @@ internal sealed class InboundRouter(ConnectionRun run, Func<ushort, GraphicsRece
                 switch (slowPdu.Kind)
                 {
                     case SlowPathDataPduKind.DeactivateAll:
+                        Volatile.Write(ref run.ShareDeactivated, 1);
                         run.SetInputFlags(0);
                         updateBridge.ResetFrame();
                         fastPath.Reset();
@@ -207,6 +208,7 @@ internal sealed class InboundRouter(ConnectionRun run, Func<ushort, GraphicsRece
 
                     case SlowPathDataPduKind.DemandActive:
                         currentShareId = slowPdu.DemandActive.ShareId;
+                        Volatile.Write(ref run.ShareDeactivated, 1);
                         Volatile.Write(ref run.ShareId, currentShareId);
                         run.SetInputFlags(0);
                         updateBridge.ResetFrame();

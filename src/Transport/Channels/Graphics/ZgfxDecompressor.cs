@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace HvRDP.Channels;
 
@@ -67,6 +69,19 @@ internal sealed class ZgfxDecompressor
         new(9, 382, 24, 1, 17094304),
     ];
 
+    private static readonly ZgfxToken[] s_prefix = BuildPrefixTable();
+
+    private static ZgfxToken[] BuildPrefixTable()
+    {
+        var table = new ZgfxToken[512];
+        foreach (var token in s_tokenTable)
+        {
+            int pad = 9 - token.PrefixLength;
+            table.AsSpan(token.PrefixCode << pad, 1 << pad).Fill(token);
+        }
+        return table;
+    }
+
     private readonly byte[] _history = new byte[HistoryBufferSize];
     private readonly byte[] _segmentOutput = new byte[MaxSegmentOutputBytes];
     private byte[] _concatScratch = new byte[65536];
@@ -98,7 +113,7 @@ internal sealed class ZgfxDecompressor
                 HistoryRingWrite(output);
                 return true;
             }
-            if (!TryDecompressSegment(s, out int segBytes))
+            if (!TryDecompressSegment(s, _segmentOutput, out int segBytes))
                 return false;
 
             output = _segmentOutput.AsSpan(0, segBytes);
@@ -131,15 +146,12 @@ internal sealed class ZgfxDecompressor
                 if (segSize > (uint)s.Length)
                     return false;
 
-                if (!TryDecompressSegment(s[..(int)segSize], out int segOutCount))
+                int capacity = Math.Min(MaxSegmentOutputBytes, (int)uncompressedSize - used);
+                if (!TryDecompressSegment(s[..(int)segSize], _concatScratch.AsSpan(used, capacity), out int segOutCount))
                     return false;
 
                 s = s[(int)segSize..];
 
-                if (segOutCount > (int)uncompressedSize - used)
-                    return false;
-
-                _segmentOutput.AsSpan(0, segOutCount).CopyTo(_concatScratch.AsSpan(used));
                 used += segOutCount;
             }
 
@@ -153,7 +165,7 @@ internal sealed class ZgfxDecompressor
         return false;
     }
 
-    private bool TryDecompressSegment(ReadOnlySpan<byte> segment, out int outputCount)
+    private bool TryDecompressSegment(ReadOnlySpan<byte> segment, Span<byte> destination, out int outputCount)
     {
         outputCount = 0;
         if (segment.Length < 1)
@@ -164,11 +176,11 @@ internal sealed class ZgfxDecompressor
 
         if ((flags & PacketCompressed) == 0)
         {
-            if (payload.Length > MaxSegmentOutputBytes)
+            if (payload.Length > destination.Length)
                 return false;
 
             HistoryRingWrite(payload);
-            payload.CopyTo(_segmentOutput);
+            payload.CopyTo(destination);
             outputCount = payload.Length;
             return true;
         }
@@ -187,114 +199,88 @@ internal sealed class ZgfxDecompressor
 
         while (bitReader.BitsRemaining > 0)
         {
-            uint haveBits = 0;
-            uint inPrefix = 0;
-            bool matchedToken = false;
-
-            for (int opIndex = 0; opIndex < s_tokenTable.Length; opIndex++)
+            ref readonly var tok = ref s_prefix[bitReader.PeekPrefix()];
+            if (tok.PrefixLength == 0 || !bitReader.TryGetBits(tok.PrefixLength + tok.ValueBits, out uint code))
+                return false;
+            uint valBits = code & ((1u << tok.ValueBits) - 1);
+            if (tok.TokenType == 0)
             {
-                ZgfxToken tok = s_tokenTable[opIndex];
-                while (haveBits < tok.PrefixLength)
+                // Literal token
+                if (outPos >= destination.Length)
+                    return false;
+
+                byte literal = (byte)(tok.ValueBase + valBits);
+                _history[_historyIndex] = literal;
+                if (_historyFilled < HistoryBufferSize)
+                    _historyFilled++;
+                if (++_historyIndex == HistoryBufferSize)
+                    _historyIndex = 0;
+
+                destination[outPos++] = literal;
+            }
+            else
+            {
+                uint distance = tok.ValueBase + valBits;
+                if (distance != 0)
                 {
-                    if (!bitReader.TryGetBits(1, out uint bit))
-                        return false;
-                    inPrefix = (inPrefix << 1) | bit;
-                    haveBits++;
-                }
-
-                if (inPrefix != tok.PrefixCode)
-                    continue;
-
-                matchedToken = true;
-                if (tok.TokenType == 0)
-                {
-                    // Literal token
-                    if (!bitReader.TryGetBits(tok.ValueBits, out uint valBits))
-                        return false;
-                    if (outPos >= MaxSegmentOutputBytes)
+                    // LZ77 History Match
+                    if (!bitReader.TryGetBits(1, out uint lenBit0))
                         return false;
 
-                    byte literal = (byte)(tok.ValueBase + valBits);
-                    _history[_historyIndex] = literal;
-                    if (_historyFilled < HistoryBufferSize)
-                        _historyFilled++;
-                    if (++_historyIndex == HistoryBufferSize)
-                        _historyIndex = 0;
-
-                    _segmentOutput[outPos++] = literal;
-                }
-                else
-                {
-                    if (!bitReader.TryGetBits(tok.ValueBits, out uint distExtra))
-                        return false;
-
-                    uint distance = tok.ValueBase + distExtra;
-                    if (distance != 0)
+                    uint matchCount;
+                    if (lenBit0 == 0)
                     {
-                        // LZ77 History Match
-                        if (!bitReader.TryGetBits(1, out uint lenBit0))
-                            return false;
-
-                        uint matchCount;
-                        if (lenBit0 == 0)
-                        {
-                            matchCount = 3;
-                        }
-                        else
-                        {
-                            matchCount = 4;
-                            int extraBits = 2;
-                            if (!bitReader.TryGetBits(1, out uint contBit))
-                                return false;
-
-                            while (contBit == 1)
-                            {
-                                if (extraBits >= 16)
-                                    return false;
-                                matchCount <<= 1;
-                                extraBits++;
-                                if (!bitReader.TryGetBits(1, out contBit))
-                                    return false;
-                            }
-
-                            if (!bitReader.TryGetBits(extraBits, out uint lenExtra))
-                                return false;
-                            matchCount += lenExtra;
-                        }
-
-                        if (matchCount > (uint)(MaxSegmentOutputBytes - outPos))
-                            return false;
-                        if (distance > (uint)_historyFilled)
-                            return false;
-
-                        Span<byte> matchDest = _segmentOutput.AsSpan(outPos, (int)matchCount);
-                        HistoryRingRead((int)distance, matchDest);
-                        HistoryRingWrite(matchDest);
-                        outPos += (int)matchCount;
+                        matchCount = 3;
                     }
                     else
                     {
-                        // Unencoded byte run aligned to next byte boundary
-                        if (!bitReader.TryGetBits(15, out uint rawCount))
+                        matchCount = 4;
+                        int extraBits = 2;
+                        if (!bitReader.TryGetBits(1, out uint contBit))
                             return false;
 
-                        bitReader.AlignToByte();
-                        if (rawCount > (uint)(MaxSegmentOutputBytes - outPos))
-                            return false;
-                        if (!bitReader.TryReadAlignedBytes((int)rawCount, out ReadOnlySpan<byte> rawSlice))
-                            return false;
+                        while (contBit == 1)
+                        {
+                            if (extraBits >= 16)
+                                return false;
+                            matchCount <<= 1;
+                            extraBits++;
+                            if (!bitReader.TryGetBits(1, out contBit))
+                                return false;
+                        }
 
-                        rawSlice.CopyTo(_segmentOutput.AsSpan(outPos));
-                        HistoryRingWrite(rawSlice);
-                        outPos += (int)rawCount;
+                        if (!bitReader.TryGetBits(extraBits, out uint lenExtra))
+                            return false;
+                        matchCount += lenExtra;
                     }
+
+                    if (matchCount > (uint)(destination.Length - outPos))
+                        return false;
+                    if (distance > (uint)_historyFilled)
+                        return false;
+
+                    Span<byte> matchDest = destination.Slice(outPos, (int)matchCount);
+                    HistoryRingRead((int)distance, matchDest);
+                    HistoryRingWrite(matchDest);
+                    outPos += (int)matchCount;
                 }
+                else
+                {
+                    // Unencoded byte run aligned to next byte boundary
+                    if (!bitReader.TryGetBits(15, out uint rawCount))
+                        return false;
 
-                break;
+                    bitReader.AlignToByte();
+                    if (rawCount > (uint)(destination.Length - outPos))
+                        return false;
+                    if (!bitReader.TryReadAlignedBytes((int)rawCount, out ReadOnlySpan<byte> rawSlice))
+                        return false;
+
+                    rawSlice.CopyTo(destination.Slice(outPos));
+                    HistoryRingWrite(rawSlice);
+                    outPos += (int)rawCount;
+                }
             }
-
-            if (!matchedToken)
-                return false;
         }
 
         outputCount = outPos;
@@ -322,7 +308,7 @@ internal sealed class ZgfxDecompressor
 
         if (_historyIndex + count <= HistoryBufferSize)
         {
-            src.CopyTo(_history.AsSpan(_historyIndex, count));
+            CopyMatch(src, _history.AsSpan(_historyIndex, count));
             _historyIndex += count;
             if (_historyIndex == HistoryBufferSize)
                 _historyIndex = 0;
@@ -336,15 +322,40 @@ internal sealed class ZgfxDecompressor
         }
     }
 
+    // History and output are disjoint. Cover short matches with two possibly overlapping stores.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CopyMatch(ReadOnlySpan<byte> src, Span<byte> dst)
+    {
+        int n = src.Length;
+        if (n >= 4 && n <= 8)
+        {
+            ref byte from = ref MemoryMarshal.GetReference(src);
+            ref byte to = ref MemoryMarshal.GetReference(dst);
+            Unsafe.WriteUnaligned(ref to, Unsafe.ReadUnaligned<uint>(ref from));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref to, n - 4), Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref from, n - 4)));
+        }
+        else if (n == 3)
+        {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
+        else
+        {
+            src.CopyTo(dst);
+        }
+    }
+
     private void HistoryRingRead(int distance, Span<byte> dst)
     {
         int bytesLeft = dst.Length;
-        int index = (_historyIndex + HistoryBufferSize - distance) % HistoryBufferSize;
+        int index = _historyIndex - distance;
+        if (index < 0) index += HistoryBufferSize;
         int firstChunk = Math.Min(bytesLeft, distance);
 
         if (index + firstChunk <= HistoryBufferSize)
         {
-            _history.AsSpan(index, firstChunk).CopyTo(dst[..firstChunk]);
+            CopyMatch(_history.AsSpan(index, firstChunk), dst);
         }
         else
         {
@@ -383,50 +394,66 @@ internal sealed class ZgfxDecompressor
         private readonly ReadOnlySpan<byte> _data;
         private int _bytePos;
         private int _bitsRemaining;
-        private uint _bitAccum;
-        private int _bitsInAccum;
+        private ulong _bits;
+        private int _avail;
 
         public ZgfxBitReader(ReadOnlySpan<byte> data, int totalBits)
         {
             _data = data;
-            _bytePos = 0;
             _bitsRemaining = totalBits;
-            _bitAccum = 0;
-            _bitsInAccum = 0;
         }
 
         public readonly int BitsRemaining => _bitsRemaining;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void Fill()
+        {
+            if (_data.Length - _bytePos >= 4)
+            {
+                _bits |= (ulong)BinaryPrimitives.ReadUInt32BigEndian(_data[_bytePos..]) << (32 - _avail);
+                _avail += 32;
+                _bytePos += 4;
+            }
+            else
+            {
+                while (_bytePos < _data.Length)
+                {
+                    _bits |= (ulong)_data[_bytePos++] << (56 - _avail);
+                    _avail += 8;
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int PeekPrefix()
+        {
+            if (_avail < 9) Fill();
+            // Short prefixes are replicated. Consumption still checks the logical tail.
+            return (int)(_bits >> 55);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryGetBits(int nbits, out uint value)
         {
-            value = 0;
-            if (nbits == 0)
-                return true;
-            if (nbits < 0 || nbits > 25 || _bitsRemaining < nbits)
-                return false;
-
-            while (_bitsInAccum < nbits)
+            if (_bitsRemaining < nbits)
             {
-                _bitAccum <<= 8;
-                if (_bytePos < _data.Length)
-                    _bitAccum += _data[_bytePos++];
-                _bitsInAccum += 8;
+                value = 0;
+                return false;
             }
-
+            if (_avail < nbits) Fill();
+            value = (uint)(_bits >> (64 - nbits));
+            _bits <<= nbits;
+            _avail -= nbits;
             _bitsRemaining -= nbits;
-            _bitsInAccum -= nbits;
-            value = _bitAccum >> _bitsInAccum;
-            _bitAccum &= _bitsInAccum == 0 ? 0u : ((1u << _bitsInAccum) - 1u);
             return true;
         }
 
         public void AlignToByte()
         {
-            _bitsRemaining -= _bitsInAccum;
-            if (_bitsRemaining < 0)
-                _bitsRemaining = 0;
-            _bitsInAccum = 0;
-            _bitAccum = 0;
+            _bytePos -= _avail / 8;
+            _bitsRemaining = Math.Max(0, _bitsRemaining - (_avail & 7));
+            _avail = 0;
+            _bits = 0;
         }
 
         public bool TryReadAlignedBytes(int count, out ReadOnlySpan<byte> slice)

@@ -56,6 +56,7 @@ internal sealed unsafe partial class SurfaceStore(object _lock, D3D11Backend _ba
 
     internal void FreeAllSurfacesLocked()
     {
+        _backend.DiscardUploadsLocked();
         for (int i = 0; i < _surfaces.Count; i++)
         {
             _softwareCodecs?.DeleteSurfaceContext(_surfaces[i].SurfaceId);
@@ -108,6 +109,7 @@ internal sealed unsafe partial class SurfaceStore(object _lock, D3D11Backend _ba
                 _softwareCodecs?.DeleteSurfaceContext(existing.SurfaceId);
                 _ = _surfaces.Remove(existing);
                 UnmapLocked(existing);
+                _backend.DiscardUploadLocked(existing);
                 existing.Dispose();
             }
 
@@ -159,6 +161,7 @@ internal sealed unsafe partial class SurfaceStore(object _lock, D3D11Backend _ba
                     _surfaceBytes -= BgraBytes(victim.Width, victim.Height);
                     _surfaces.RemoveAt(i);
                     UnmapLocked(victim);
+                    _backend.DiscardUploadLocked(victim);
                     victim.Dispose();
                     break;
                 }
